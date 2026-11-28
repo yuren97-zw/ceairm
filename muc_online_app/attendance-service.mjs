@@ -484,7 +484,14 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
     while(classifyCache.size>CLASSIFY_CACHE_MAX)classifyCache.delete(classifyCache.keys().next().value);
     return day;
    };
-   const days=dates.map(date=>capAttendanceDay(makeDay(date),accumulation.forDate(date))),contextDays=contextDates.map(date=>capAttendanceDay(makeDay(date),accumulation.forDate(date)));
+   const viewDay=date=>{
+    const day=capAttendanceDay(makeDay(date),accumulation.forDate(date));
+    if(detailLevel==='summary')return day;
+    const correctedRest=day.scheduleInterpretation?.kind==='rest_punch_not_work_schedule';
+    day.scheduledShift=p.identityIssue?null:correctedRest?'休息':reliableScheduledShift(day.input);
+    return day;
+   };
+   const days=dates.map(viewDay),contextDays=contextDates.map(viewDay);
    const counts={};for(const d of days)counts[d.category]=(counts[d.category]||0)+1;
    const computed=days.filter(d=>d.overtime.seconds!==null);
    return {...p,days,contextDays,counts,missingPointsByDate:Object.fromEntries(days.filter(d=>d.missingPunchPoints?.length).map(d=>[d.date,d.missingPunchPoints])),overtimeSeconds:computed.length?computed.reduce((n,d)=>n+d.overtime.seconds,0):null,computedDays:computed.length,uncomputableDays:days.filter(d=>d.overtime.status==='无法计算'&&!['未来日期','未同步'].includes(d.category)).length};

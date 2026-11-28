@@ -209,8 +209,61 @@ test('historical morning rest reads prior month night schedule consistently in d
  for(const day of [prev,rest])f.db.prepare('insert into attendance_days values(?,?,?,?,?,?,?)').run('p1',day.date,JSON.stringify(day),JSON.stringify({category:'待核对'}),'unchanged','2026-09-02T00:00:00Z','fixture');
  const stored=f.db.prepare('select * from attendance_days').all();
  const full=f.service.snapshot(reader,{month:'2026-09',personId:'p1'}),compact=f.service.snapshot(reader,{month:'2026-09',personId:'p1'},'attendance.read',{detailLevel:'compact'}),summary=f.service.snapshot(admin,{month:'2026-09'},'attendance.stats.read',{detailLevel:'summary'});
- for(const result of [full,compact])assert.equal(result.people[0].days[0].category,'休息');assert.equal(summary.people.find(p=>p.personId==='p1').counts['休息'],1);
+ for(const result of [full,compact]){
+  const day=result.people[0].days[0];
+  assert.equal(day.category,'休息');
+  assert.equal(day.scheduledShift,'休息');
+  assert.ok(day.punchDetails.some(p=>!p.planned&&p.actual===rest.punches[0].actual));
+ }
+ assert.equal(summary.people.find(p=>p.personId==='p1').counts['休息'],1);
  const matrix=exportTables(full).find(([name])=>name==='逐日明细（横版）')[1];assert.equal(matrix[1][3],'休息');assert.equal(f.calls,0);assert.deepEqual(f.db.prepare('select * from attendance_days').all(),stored);f.service.stop();f.db.close();
+});
+
+test('scheduled shift in full and compact details and exports is independent of attendance results',async()=>{
+ const {exportTables,exportHtml}=await import('../attendance-export.mjs');
+ const {classifyDay}=await import('../attendance-rules.mjs');
+ const {capAttendanceDay}=await import('../attendance-accumulation.mjs');
+ const f=fixture();
+ const plan=(date,end,changes={})=>{
+  const points=[{type:'OnDuty',planned:Date.parse(date+'T08:30:00+08:00')},{type:'OffDuty',planned:Date.parse(end+'+08:00')}];
+  return {date,covered:true,points,punches:points.map(p=>({...p,actual:p.planned,source:'USER'})),approvals:[],...changes};
+ };
+ const inputs=[
+  plan('2026-10-15','2026-10-15T19:40:00'),
+  plan('2026-10-16','2026-10-17T08:30:00'),
+  plan('2026-10-17','2026-10-18T08:15:00',{punches:[]}),
+  plan('2026-10-18','2026-10-18T19:40:00',{rest:true,scheduleConflict:true}),
+  {date:'2026-10-19',covered:true,rest:true,points:[],punches:[],approvals:[]},
+  plan('2026-10-20','2026-10-20T19:40:00',{points:[{type:'OnDuty',planned:Date.parse('2026-10-20T08:30:00+08:00')}],punches:[]}),
+  plan('2026-10-22','2026-10-22T23:30:00',{punches:[]}),
+ ];
+ const readAt=new Date(clock()).toISOString();
+ for(const input of inputs)f.db.prepare('insert into attendance_days values(?,?,?,?,?,?,?)')
+  .run('p1',input.date,JSON.stringify(input),'{}',input.date,readAt,'fixture');
+ const filters={month:'2026-10',personId:'p1'};
+ const full=f.service.snapshot(reader,filters),compact=f.service.snapshot(reader,filters,'attendance.read',{detailLevel:'compact'});
+ const expected=['白班','24小时班','夜班',null,'休息',null,'白班'];
+ for(const snapshot of [full,compact]){
+  const days=inputs.map(({date})=>snapshot.people[0].days.find(d=>d.date===date));
+  assert.deepEqual(days.map(d=>d.scheduledShift),expected);
+  for(const [index,day] of days.entries()){
+   const classified=capAttendanceDay(classifyDay(inputs[index],clock(),readAt),null);
+   assert.deepEqual([day.category,day.shift,day.overtime],[classified.category,classified.shift,classified.overtime]);
+  }
+  assert.equal(days[2].category,'缺卡');
+  assert.equal(days[6].category,'尚未到下班时间');
+  assert.equal(snapshot.people[0].days[0].scheduledShift,null);
+ }
+ const tables=exportTables(full),detail=tables.find(([name])=>name==='逐日明细')[1];
+ for(const [index,input] of inputs.entries()){
+  const row=detail.find(r=>r[4]===input.date);
+  assert.equal(row[detail[0].indexOf('班次')],expected[index]??'—');
+ }
+ const night=tables.find(([name])=>name==='夜班值班统计表')[1];
+ assert.equal(night[1].at(-2),25);
+ assert.match(exportHtml(full),/"scheduledShift":"夜班"/);
+ assert.equal(f.calls,0);
+ f.service.stop();f.db.close();
 });
 test('single cap invalidates cached monthly and self snapshots, preserves facts and matches exports',async()=>{
  const {exportTables,exportHtml}=await import('../attendance-export.mjs');const f=fixture();
