@@ -152,7 +152,7 @@ export function mountAttendanceView(host,data,options={}){
   }else if(ui.tab==='matrix')content.innerHTML=rowsTable(['姓名／工号',...data.dates.map(d=>`${Number(d.slice(8))}<small>${new Date(d+'T00:00:00Z').toLocaleDateString('zh-CN',{weekday:'short',timeZone:'UTC'})}</small>`)],paged.map(p=>[personButton(p),...p.days.map(d=>detailButton(p,d))]),{compactIdentity:true});
   else if(ui.tab==='person'){
    const p=ps.find(p=>p.personId===ui.personId)||ps[0];
-   content.innerHTML=p?rowsTable(['日期','类别','班次','出差用途','计划上班','有效实际上班','计划下班','有效实际下班','当日加班','计算状态'],p.days.map(d=>[d.date,detailButton(p,d),esc(d.shift||'—'),esc(d.purposes.map(a=>a.category||a.status).join('；')||'—'),...summaryCells(d),duration(d.overtime.seconds),esc(d.overtime.status)])):'<p class="att-empty">暂无人员</p>';
+   content.innerHTML=p?rowsTable(['日期','类别','班次','当日加班','计划上班','有效实际上班','计划下班','有效实际下班','出差用途','计算状态'],p.days.map(d=>[d.date,detailButton(p,d),esc(d.shift||'—'),duration(d.overtime.seconds),...summaryCells(d),esc(d.purposes.map(a=>a.category||a.status).join('；')||'—'),esc(d.overtime.status)])):'<p class="att-empty">暂无人员</p>';
   }else if(ui.tab==='issues')content.innerHTML=`<button type="button" data-toggle-resolved aria-pressed="${ui.showResolved}">${ui.showResolved?'仅看剩余异常':'包括已抵消'}</button>`+rowsTable(['姓名／工号','日期','类别','原因','问题','处理结果','审批人'],issues.slice((ui.page-1)*100,ui.page*100).map(({p,d})=>[personButton(p),d.date,detailButton(p,d),esc(d.reason),esc([...d.issues,d.syncError].filter(Boolean).join('；')),...attendanceProcessingCells(d,esc)]));
   else if(ui.tab==='sync'&&!status)content.innerHTML=`<p role="status">${esc(options.statusError||'正在读取同步状态…')}</p>`;
   else if(ui.tab==='sync'){

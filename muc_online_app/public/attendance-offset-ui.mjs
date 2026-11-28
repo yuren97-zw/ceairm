@@ -168,10 +168,70 @@ export async function openPersonalAttendance(api,kind,onChange=()=>{},onOpenDay=
   ensureAttendanceBadgeStyles(document);dialog.classList.add('offset-table-sheet');
   if(kind==='accumulation')dialog.classList.add('offset-accumulation-sheet');
   body.innerHTML=`${kind==='schedule'?'':`<small>${esc(kind==='accumulation'?exchangeRuleText(data.exchangeRule):data.note||'按归属工作日展示；时间差额不是已批准加班时长。')}</small>`}${homeAttendanceTable(days,kind,{canApply:data.offsetWritesEnabled})}<p role="alert"></p>`;
-  body.onclick=async event=>{const target=event.target.closest('[data-open-day]');if(target&&onOpenDay){target.disabled=true;try{await onOpenDay({personId:data.personId||data.people?.[0]?.personId,date:target.dataset.openDay});}catch(error){if(dialog.open){body.querySelector('[role=alert]').textContent=error.message;target.disabled=false;}}return;}const b=event.target.closest('[data-apply]');if(!b)return;const day=days.find(d=>d.date===b.dataset.apply);let selection,balance;try{[selection,balance]=await Promise.all([api('/attendance/offsets/approval-candidates'),api('/attendance/offsets/balance')]);}catch(error){body.querySelector('[role=alert]').textContent=error.message;return;}if(!dialog.open)return;const form=openOffsetSheet('本人申请抵消',`<form><p>当前账期可用次数：${balance.available??'待核算'}。每个事项占用1次，提交后冻结。</p>${availableOffsetItems(day).map(i=>`<label><input type="checkbox" name="item" data-kind="${esc(i.type)}" value="${esc(i.eventId)}">${esc(i.type==='day_off_missing'?'白班下班缺卡':'白班早退')} · 1次</label>`).join('')}<textarea required name="note" maxlength="2000" placeholder="申请说明"></textarea><p class="offset-route-hint" hidden>所选事项均为缺卡：提交后由系统按规则路由（普通员工→异常日值班班组长；班组长／干部本人→其他干部共同审批），无需选择审批人。</p><label class="offset-approver">审批人<select name="assigneeUserId" required><option value="">请选择审批人</option>${selection.candidates.map(c=>`<option value="${esc(c.id)}" ${c.id===selection.defaultUserId?'selected':''}>${esc(c.name)}${c.employeeNo?'／'+esc(c.employeeNo):''}${c.recommended?'（同排班班组长）':''}</option>`).join('')}</select><small>${selection.defaultUserId?'根据'+esc(selection.date)+'当日排班 '+esc(selection.shift)+' 推荐，可修改':selection.candidates.length?'未能唯一确定同排班班组长，请选择审批人':'暂无可用审批人，请联系管理员'}</small></label><p role="alert"></p><footer><button type="submit" >确认并冻结次数</button></footer></form>`),key=offsetOperationId();
-  const refreshRouteHint=()=>{const checked=[...form.querySelectorAll('[name=item]:checked')];const missingOnly=checked.length>0&&checked.every(v=>v.dataset.kind==='day_off_missing');const approver=form.querySelector('.offset-approver');const hint=form.querySelector('.offset-route-hint');if(approver)approver.hidden=missingOnly;if(hint)hint.hidden=!missingOnly;};
-  form.querySelectorAll('[name=item]').forEach(box=>box.addEventListener('change',refreshRouteHint));refreshRouteHint();
-   form.querySelector('form').onsubmit=async e=>{e.preventDefault();const submit=form.querySelector('[type=submit]');submit.disabled=true;try{await api('/attendance/offsets/requests',{method:'POST',headers:{'Idempotency-Key':key},body:{events:[...form.querySelectorAll('[name=item]:checked')].map(v=>v.value),note:form.querySelector('textarea').value,assigneeUserId:form.querySelector('.offset-approver').hidden?'':form.querySelector('[name=assigneeUserId]').value}});form.close();dialog.close();onChange();}catch(error){form.querySelector('[role=alert]').textContent=error.message;submit.disabled=false;}};
+  body.onclick=async event=>{
+   const target=event.target.closest('[data-open-day]');
+   if(target&&onOpenDay){
+    target.disabled=true;
+    try{await onOpenDay({personId:data.personId||data.people?.[0]?.personId,date:target.dataset.openDay});}
+    catch(error){if(dialog.open){body.querySelector('[role=alert]').textContent=error.message;target.disabled=false;}}
+    return;
+   }
+   const button=event.target.closest('[data-apply]');
+   if(!button)return;
+   const day=days.find(d=>d.date===button.dataset.apply),items=availableOffsetItems(day),key=offsetOperationId();
+   let balance;
+   button.disabled=true;
+   try{balance=await api('/attendance/offsets/balance');}
+   catch(error){if(dialog.open)body.querySelector('[role=alert]').textContent=error.message;return;}
+   finally{button.disabled=false;}
+   if(!dialog.open)return;
+   const form=openOffsetSheet('本人申请抵消',`<form><p>当前账期可用次数：${balance.available??'待核算'}。每个事项占用1次，提交后冻结。</p>${items.map(i=>`<label><input type="checkbox" name="item" data-kind="${esc(i.type)}" value="${esc(i.eventId)}">${esc(i.type==='day_off_missing'?'白班下班缺卡':'白班早退')} · 1次</label>`).join('')}<textarea required name="note" maxlength="2000" placeholder="申请说明"></textarea><label class="offset-approver">审批人<select name="assigneeUserId" required disabled><option value="">请先选择事项</option></select><small aria-live="polite"></small></label><p role="alert"></p><footer><button type="submit" disabled>确认并冻结次数</button></footer></form>`);
+   const select=form.querySelector('[name=assigneeUserId]'),hint=form.querySelector('.offset-approver small'),submit=form.querySelector('[type=submit]'),alert=form.querySelector('[role=alert]');
+   const checked=()=>[...form.querySelectorAll('[name=item]:checked')];
+   const selections=new Map(),choices=new Map();
+   let mode=null,sequence=0,submitting=false;
+   select.onchange=()=>{choices.set(mode,select.value);submit.disabled=!select.value||submitting;};
+   async function refreshApprovers({reload=false}={}){
+    const selected=checked();
+    const next=selected.length?(selected.every(item=>item.dataset.kind==='day_off_missing')?'missing':'legacy'):null;
+    if(next===mode&&!reload&&!select.disabled)return;
+    mode=next;
+    const current=++sequence;
+    select.disabled=true;submit.disabled=true;
+    select.innerHTML=`<option value="">${next?'正在读取审批人…':'请先选择事项'}</option>`;
+    hint.textContent='';
+    if(!next)return;
+    if(reload){selections.delete(next);choices.set(next,'');}
+    const query=next==='missing'?'?'+new URLSearchParams({workDate:day.date,formKey:key}):'';
+    if(!selections.has(next))selections.set(next,api('/attendance/offsets/approval-candidates'+query).catch(error=>{selections.delete(next);throw error;}));
+    try{
+     const selection=await selections.get(next);
+     if(!form.open||current!==sequence)return;
+     select.innerHTML='<option value="">请选择审批人</option>'+selection.candidates.map(c=>`<option value="${esc(c.id)}">${esc(c.name)}${c.employeeNo?'／'+esc(c.employeeNo):''}${c.recommended?'（推荐）':''}</option>`).join('');
+     select.value=choices.get(next)??selection.defaultUserId??'';
+     select.disabled=!selection.candidates.length;
+     submit.disabled=!select.value||submitting;
+     hint.textContent=!selection.candidates.length?'暂无符合资格的审批人，请联系管理员':selection.defaultUserId?`${selection.date} ${selection.shift}推荐，可改选`:'请从名单中选择审批人';
+    }catch(error){
+     if(form.open&&current===sequence){select.innerHTML='<option value="">审批人读取失败</option>';hint.textContent=error.message+'。请重新勾选事项后重试。';}
+    }
+   }
+   form.querySelectorAll('[name=item]').forEach(box=>box.addEventListener('change',()=>refreshApprovers()));
+   form.querySelector('form').onsubmit=async e=>{
+    e.preventDefault();
+    if(submitting||!select.value||!checked().length)return;
+    submitting=true;submit.disabled=true;
+    const payload={events:checked().map(v=>v.value),note:form.querySelector('textarea').value,assigneeUserId:select.value};
+    form.querySelectorAll('[name=item]').forEach(box=>{box.disabled=true;});select.disabled=true;
+    try{await api('/attendance/offsets/requests',{method:'POST',headers:{'Idempotency-Key':key},body:payload});form.close();dialog.close();onChange();}
+    catch(error){
+     if(!form.open)return;
+     alert.textContent=error.message;submitting=false;
+     form.querySelectorAll('[name=item]').forEach(box=>{box.disabled=false;});
+     if(error.message.includes('请选择当前有资格审批的人员'))await refreshApprovers({reload:true});
+     else{select.disabled=false;submit.disabled=false;}
+    }
+   };
   };
  }catch(e){if(dialog.open)body.textContent=e.message;}
 }
