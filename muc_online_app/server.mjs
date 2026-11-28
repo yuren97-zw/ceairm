@@ -8417,7 +8417,7 @@ async function routeRequestMain(req, res) {
       if(method==='GET'&&path==='/balance')return send(res,200,offsetService.balance(actor,month));
       if(method==='GET'&&path==='/ledger')return send(res,200,offsetService.ledger(actor,month));
       if(method==='GET'&&path==='/routing-issues')return send(res,200,offsetService.routingIssues(actor));
-      if(method==='GET'&&path==='/approval-candidates')return send(res,200,offsetService.approvalCandidates(actor));
+      if(method==='GET'&&path==='/approval-candidates')return send(res,200,offsetService.approvalCandidates(actor,{workDate:url.searchParams.get('workDate'),formKey:url.searchParams.get('formKey')}));
       if(method==='GET'&&path==='/responsibility-candidates')return send(res,200,offsetService.responsibilityCandidates(actor));
       if(method==='GET'&&path==='/state')return send(res,200,offsetService.state(actor));
       if(method==='GET'&&path==='/rules')return send(res,200,offsetService.monthlyRules(actor));

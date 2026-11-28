@@ -3,7 +3,7 @@ import {installAccumulation,singleCapHoursToSeconds} from './attendance-accumula
 import {randomUUID,createHash} from 'node:crypto';
 import {createOffsetRegister} from './attendance-offset-register.mjs';
 import {createActionTaskService} from './action-task-service.mjs';
-import {resolveOffsetFacts,accumulatedCoverage,exchangeSeconds,offsetDayLabel} from './attendance-offset-facts.mjs';
+import {resolveOffsetFacts,accumulatedCoverage,exchangeSeconds,offsetDayLabel,reliableScheduledShift} from './attendance-offset-facts.mjs';
 import {monthDates,dayOf,stamp,classifyDay,plannedShift} from './attendance-rules.mjs';
 import {classifyPosition} from './identity-classification.mjs';
 const fail=(message,status=400)=>Object.assign(Error(message),{status});
@@ -24,9 +24,32 @@ export function createOffsetService({db,clock=Date.now,hasPermission,actionScope
  if(monthClose)db.exec(fs.readFileSync(new URL('./migrations/070_attendance_month_close.sql',import.meta.url),'utf8'));
  const CADRE_POSITIONS=['主任','副主任','助理','书记'];
  const routeOf=row=>{try{const parsed=JSON.parse(row.responsibility_json||'{}');return parsed.route_kind||parsed.status||'applicant_selected';}catch{return 'applicant_selected';}};
- const personOfPosition=personId=>db.prepare('select position_code,employment_status from personnel where id=?').get(personId||'');
+ const personOfPosition=personId=>db.prepare('select position_code,employment_status,department_id,data_status from personnel where id=?').get(personId||'');
  const isCadrePerson=personId=>{const person=personOfPosition(personId);return CADRE_POSITIONS.includes(person?.position_code)&&!['离职','停职'].includes(person?.employment_status||'');};
  const isTeamLeaderPerson=personId=>{const person=personOfPosition(personId);return person?.position_code==='班组长'&&!['离职','停职'].includes(person?.employment_status||'');};
+ function missingApproverSelection(user,date,formKey,source){
+  const applicant=personOfPosition(user.personId);
+  const worker=classifyPosition(applicant?.position_code).identity==='worker';
+  const now=clock(),shift=reliableScheduledShift(source?.input);
+  const candidates=[];
+  for(const id of new Set(listApproverIds())){
+   const candidate=loadUser(id);
+   if(!candidate?.personId||candidate.id===user.id||candidate.personId===user.personId||(candidate.status&&candidate.status!=='active')||!hasPermission(candidate,'attendance.offset.approve'))continue;
+   const person=personOfPosition(candidate.personId);
+   if(!person||person.data_status==='deleted'||['离职','停职'].includes(person.employment_status))continue;
+   const position=classifyPosition(person.position_code).identity;
+   if(worker?position!=='team_leader':position!=='cadre'||!applicant?.department_id||applicant.department_id!==person.department_id)continue;
+   const day=shift?readDays(candidate.personId,date,date).find(row=>row.date===date):null;
+   const observedAt=stamp(day?.sourceReadAt);
+   const recommended=Boolean(day&&reliableScheduledShift(day.input)===shift&&observedAt&&observedAt>=Math.max(...day.input.points.map(point=>point.planned))&&classifyDay(day.input,now,observedAt,{includePunchDetails:false}).category===shift);
+   candidates.push({id:candidate.id,personId:candidate.personId,name:candidate.name,employeeNo:candidate.employeeNo,recommended});
+  }
+  candidates.sort((a,b)=>Number(b.recommended)-Number(a.recommended)||String(a.name).localeCompare(String(b.name),'zh-CN'));
+  // The random form key keeps the pick stable through refreshes and lets submission reproduce it.
+  const recommended=candidates.filter(candidate=>candidate.recommended).map(candidate=>candidate.id).sort();
+  const index=recommended.length?parseInt(hash([user.personId,date,formKey]).slice(0,12),16)%recommended.length:0;
+  return {date,shift,candidates,defaultUserId:recommended[index]??null};
+ }
  const insertRouteCandidates=(id,kind,candidates)=>{const insert=db.prepare('insert into attendance_offset_candidates(request_id,user_id,route_kind,reachable,reason,created_at) values(?,?,?,?,?,?) on conflict(request_id,user_id) do update set reachable=excluded.reachable,reason=excluded.reason');for(const candidate of candidates)insert.run(id,candidate.userId,kind,candidate.reachable?1:0,candidate.reason||null,at());};
  const monthlyRule=sourceMonth=>sourceMonth>='2026-10'?db.prepare('select * from attendance_monthly_exchange_rules where source_month<=? order by source_month desc,created_at desc,id desc').get(sourceMonth):null;
  const allPeople=()=>[...new Set(listPeople())];
@@ -258,9 +281,16 @@ export function createOffsetService({db,clock=Date.now,hasPermission,actionScope
    requirePermission(user,'attendance.offset.responsibility.manage');
    return db.prepare("select id,person_id,assignee_user_id,version,created_at,status from attendance_offset_requests where status='pending' order by created_at,id").all().filter(row=>actionScopeAllows(user,'attendance.offset.responsibility.manage',row.person_id)&&!assigneeAllowed(loadUser(row.assignee_user_id),row)).map(row=>({...row,reason:'原受派账号不可用、无审批权限或存在本人审批冲突；需要明确授权转办'}));
   },
-  approvalCandidates(user){
+  approvalCandidates(user,{workDate=null,formKey=null}={}){
    requirePermission(user,'attendance.offset.submit');
    if(!user.personId)throw fail('账号尚未绑定人员',409);
+   if(workDate!==null){
+    const today=dayOf(clock());
+    if(!monthDates(activeMonth()).includes(workDate)||workDate>today||!formKey||formKey.length>160)throw fail('缺卡审批日期或表单标识无效');
+    const source=readDays(user.personId,workDate,workDate).find(day=>day.date===workDate);
+    if(!source||!resolveOffsetFacts(user.personId,source.input,{now:clock(),sourceReadAt:source.sourceReadAt}).items.some(item=>item.type==='day_off_missing'))throw fail('该日期无可核实的本人下班缺卡事项',409);
+    return missingApproverSelection(user,workDate,formKey,source);
+   }
    const date=dayOf(clock());
    const shiftFor=personId=>{const input=readDays(personId,date,date).find(d=>d?.date===date)?.input;return input?.covered&&!input.rest&&!input.scheduleConflict&&!input.identityIssue?plannedShift(input.points):null;};
    const shift=shiftFor(user.personId);
@@ -562,41 +592,20 @@ export function createOffsetService({db,clock=Date.now,hasPermission,actionScope
     // Cross-day batching policy is unresolved: allow multiple independent points on one day only.
     if(new Set(events.map(e=>e.work_date)).size!==1)throw fail('跨日合并政策尚未启用',409);
     for(const event of events){const src=sourceItem(event);if(src.status!=='active'||src.evidenceHash!==event.evidence_hash)throw fail('异常依据已变化，请重新核对',409);}
-    // B4 路由（V1.1 §6.1）：缺卡单按申请人提交时身份分类（D01）路由；早退/混合申请维持申请人自选（D03）。
-    const applicantClass=classifyPosition(personOfPosition(user.personId).position_code).identity;
+    const workDate=events[0].work_date;
+    const applicantClass=classifyPosition(personOfPosition(user.personId)?.position_code).identity;
     const missingOnly=events.every(event=>event.kind==='day_off_missing');
-    let route;
-    if(missingOnly&&applicantClass==='worker'){
-      const workDate=events[0].work_date;
-      const verified=register.responsibility(user.personId,workDate);
-      if(verified.status==='verified'&&verified.assignee_user_id&&listApproverIds().includes(verified.assignee_user_id)){
-        const leader=loadUser(verified.assignee_user_id);
-        if(leader&&leader.status!=='disabled'&&leader.personId!==user.personId&&hasPermission(leader,'attendance.offset.approve'))
-          route={kind:'duty_team_leader',assignee:leader,basis:'shift_responsibilities',candidates:[{userId:leader.id,reachable:true}],shift:null,applicationDate:dayOf(clock())};
-      }
-      if(!route){
-        const shiftOf=pid=>{const input=readDays(pid,workDate,workDate).find(d=>d?.date===workDate)?.input;return input?.covered&&!input.rest&&!input.scheduleConflict&&!input.identityIssue?plannedShift(input.points):null;};
-        const applicantShift=shiftOf(user.personId);
-        const leaders=listApproverIds().map(id=>loadUser(id)).filter(u=>u&&u.status!=='disabled'&&u.personId&&u.personId!==user.personId&&hasPermission(u,'attendance.offset.approve')).map(u=>({user:u,shift:u.personId?shiftOf(u.personId):null}));
-        const sameShift=leaders.filter(c=>applicantShift&&c.shift===applicantShift&&isTeamLeaderPerson(c.user.personId));
-        if(sameShift.length===1)route={kind:'duty_team_leader',assignee:sameShift[0].user,basis:'same_shift_inference',candidates:[{userId:sameShift[0].user.id,reachable:true}],shift:applicantShift,applicationDate:dayOf(clock())};
-        else throw fail(`无法唯一确定异常日（${workDate}）值班班组长（${sameShift.length?`同班次 ${sameShift.length} 人`:'无同班次在岗班组长'}），请先由管理员核实当班责任后再提交`,409);
-      }
-    }else if(missingOnly){
-      const pool=listApproverIds().map(id=>loadUser(id)).filter(u=>u&&u.status!=='disabled'&&u.personId&&u.personId!==user.personId).filter(u=>isCadrePerson(u.personId));
-      if(!pool.length)throw fail('车间暂无其他在职干部可审批班组长/干部缺卡，请先由管理员补充干部信息',409);
-      route={kind:'cadre_pool',assignee:null,candidates:pool.map(u=>{const reachable=hasPermission(u,'attendance.offset.approve');return {userId:u.id,reachable,reason:reachable?null:'缺 attendance.offset.approve 权限，无法收到待办'};}),shift:null,applicationDate:dayOf(clock())};
-    }else{
-      const selection=this.approvalCandidates(user),selected=selection.candidates.find(c=>c.id===body.assigneeUserId);
-      if(!selected)throw fail('请选择有效且有审批权限的审批人',409);
-      route={kind:'applicant_selected',assignee:selected,candidates:[{userId:selected.id,reachable:true}],selection};
-    }
-    const responsibility={status:route.kind,route_kind:route.kind,applicant_class:applicantClass,work_date:events[0].work_date,applicationDate:route.applicationDate??route.selection?.date,shift:route.shift??route.selection?.shift,team:(route.shift??route.selection?.shift)||'未取得当日排班',route_basis:route.basis||null,candidates:route.candidates,recommendedUserIds:route.selection?route.selection.candidates.filter(c=>c.recommended).map(c=>c.id):[],assignee_user_id:route.assignee?.id||'',leader_person_id:route.assignee?.personId||null,assigneeName:route.assignee?.name||null};
+    const selection=missingOnly?missingApproverSelection(user,workDate,key,readDays(user.personId,workDate,workDate).find(day=>day.date===workDate)):this.approvalCandidates(user);
+    const selected=selection.candidates.find(candidate=>candidate.id===body.assigneeUserId);
+    if(!selected)throw fail(missingOnly?'请选择当前有资格审批的人员；名单变化时请刷新后重新选择':'请选择有效且有审批权限的审批人',409);
+    const route={kind:'applicant_selected',assignee:selected,candidates:[{userId:selected.id,reachable:true}],selection,basis:missingOnly?'work_date_shift_attendance_category':null};
+    const recommendation=missingOnly?{date:workDate,shift:selection.shift,recommendedUserId:selection.defaultUserId,finalApproverId:selected.id,selectionMode:!selection.defaultUserId?'manual':selection.defaultUserId===selected.id?'recommended':'changed'}:null;
+    const responsibility={status:route.kind,route_kind:route.kind,applicant_class:applicantClass,work_date:events[0].work_date,applicationDate:dayOf(clock()),shift:route.shift??route.selection?.shift,team:(route.shift??route.selection?.shift)||'未取得当日排班',route_basis:route.basis||null,...(recommendation?{recommendation}:{}),candidates:route.candidates,recommendedUserIds:route.selection?route.selection.candidates.filter(c=>c.recommended).map(c=>c.id):[],assignee_user_id:route.assignee?.id||'',leader_person_id:route.assignee?.personId||null,assigneeName:route.assignee?.name||null};
     const id=randomUUID();db.prepare("insert into attendance_offset_requests values(?,?,?,?,?,?,'pending',1,?,?)").run(id,user.personId,month,responsibility.assignee_user_id,JSON.stringify(responsibility),body.note,at(),at());
     insertRouteCandidates(id,route.kind,route.candidates);
     for(const event of events){const itemId=randomUUID();db.prepare('insert into attendance_offset_claims values(?,?)').run(event.id,itemId);adjust(user.personId,month,'freeze',itemId);db.prepare("insert into attendance_offset_items values(?,?,?,?,?,'pending',0,null,null,null)").run(itemId,id,event.id,event.evidence_hash,event.revision);}
     for(const candidate of route.candidates.filter(c=>c.reachable))tasks.upsert({sourceModule:'attendance',sourceType:'offset_approval',sourceId:id,assigneeUserId:candidate.userId,title:`考勤 · 抵消审批 · ${user.name||user.employeeNo||'员工'} · ${events[0].work_date} · ${events.length}项`});
-    audit(user,'submit',id,{applicant:{personId:user.personId,userId:user.id,name:user.name||user.employeeNo||user.id,employeeNo:user.employeeNo||null},route:route.kind,applicantClass,events:body.events,submittedEvidence:events.map(event=>({eventId:event.id,revision:event.revision,evidenceHash:event.evidence_hash,evidence:JSON.parse(event.evidence_json)}))});return {id,status:'pending',version:1};
+    audit(user,'submit',id,{applicant:{personId:user.personId,userId:user.id,name:user.name||user.employeeNo||user.id,employeeNo:user.employeeNo||null},route:route.kind,applicantClass,...(recommendation?{recommendation}:{}),events:body.events,submittedEvidence:events.map(event=>({eventId:event.id,revision:event.revision,evidenceHash:event.evidence_hash,evidence:JSON.parse(event.evidence_json)}))});return {id,status:'pending',version:1};
    });
   },
   detail(user,id){
