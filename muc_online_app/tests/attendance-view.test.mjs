@@ -52,11 +52,12 @@ test('compact header keeps only month beside the title in live and offline views
   s.view.destroy();
  }
 });
-test('sync view distinguishes disabled reception from disconnected or live Stream even with stale saved state',()=>{
- for(const [enabled,connected,label] of [[false,true,'未启用'],[false,false,'未启用'],[true,false,'未连接'],[true,true,'已连接']]){
-  const s=setup({initialState:{tab:'sync'},status:{configuration:{eventsEnabled:enabled},hybrid:{stream:{connected}}}});
-  assert.ok(s.content.innerHTML.includes('Stream连接：'+label));s.view.destroy();
- }
+test('sync view keeps task history and warnings without the removed service status text',()=>{
+ const s=setup({initialState:{tab:'sync'},status:{configuration:{enabled:true,configured:true,eventsEnabled:true,eventScopeConfigured:true},hybrid:{stream:{connected:true},requestWarning:true},runs:[{from:'2026-10-01',to:'2026-10-02',status:'completed',source:'daily',counts:{done:2}}]}});
+ assert.match(s.content.innerHTML,/2026-10-01 至 2026-10-02/);
+ assert.match(s.content.innerHTML,/本月请求达到4万提醒线/);
+ assert.doesNotMatch(s.content.innerHTML,/北京时间每天12:30|定时同步：|接口配置：|本月调用：|队列执行：|事件接收：|Stream连接：|本月接口请求量包含|出差事由字段：/);
+ s.view.destroy();
 });
 test('search debounces 300ms, keeps focus/caret, clears immediately and ignores intermediate IME input',t=>{
  t.mock.timers.enable({apis:['setTimeout']});const s=setup();s.input('张');t.mock.timers.tick(299);assert.match(s.content.innerHTML,/李四/);
@@ -137,9 +138,9 @@ test('category predicate combines with personnel filters without treating absent
  assert.match(s.content.innerHTML,/甲/);assert.ok(!s.content.innerHTML.includes('乙'));s.view.destroy();
 });
 test('zero catalog columns show all people when fully selected and no people when selecting an unused leave',async()=>{
- const data={people:[{personId:'a',name:'甲',employeeNo:'001',days:[],counts:{白班:1},overtimeSeconds:null}],dates:[],month:'2026-09',categories:['白班','病假','事假'],leaveTypes:{names:['病假','事假'],status:'ready'}};
+ const data={people:[{personId:'a',name:'甲',employeeNo:'001',days:[],counts:{白班:1},overtimeSeconds:null}],dates:[],month:'2026-09',categories:['白班','病假','事假'],historyWarning:'历史覆盖示例',overtimeNote:'累计算法示例',leaveTypes:{names:['病假','事假'],status:'ready',lastSyncedAt:'2026-10-01T00:00:00Z'}};
  const s=setup({data});assert.match(s.content.innerHTML,/甲/);assert.match(s.content.innerHTML,/病假/);assert.match(s.content.innerHTML,/事假/);assert.ok(!s.host.innerHTML.includes('按钉钉企业目录固定展示'));
- await s.listeners.get('click')({target:s.button({tab:'sync'})});assert.match(s.host.innerHTML,/按钉钉企业目录固定展示/);assert.match(s.host.innerHTML,/本次读取/);
+ await s.listeners.get('click')({target:s.button({tab:'sync'})});assert.doesNotMatch(s.host.innerHTML,/按钉钉企业目录固定展示|历史覆盖示例|累计算法示例/);assert.match(s.host.innerHTML,/本次读取/);assert.match(s.host.innerHTML,/假期目录最近更新/);
  await s.listeners.get('click')({target:s.button({tab:'summary'})});assert.ok(!s.host.innerHTML.includes('按钉钉企业目录固定展示'));
  await s.listeners.get('click')({target:s.button({columnsAction:'none'})});s.listeners.get('change')({target:{dataset:{column:'病假'},checked:true,hasAttribute:()=>false}});assert.match(s.content.innerHTML,/当前条件没有数据/);assert.match(s.content.innerHTML,/0人/);s.view.destroy();
  const missing=setup({data:{...data,leaveTypes:{names:['事假'],status:'unavailable',error:'缺少权限'}}});assert.ok(!missing.host.innerHTML.includes('完整假期目录尚未读取'));await missing.listeners.get('click')({target:missing.button({tab:'sync'})});assert.match(missing.host.innerHTML,/完整假期目录尚未读取/);missing.view.destroy();
@@ -238,22 +239,34 @@ test('a confirmed rest-day punch appears in the personal list and day details wi
  const date='2026-11-09',actual=Date.parse(date+'T08:51:16+08:00'),now=Date.parse('2026-11-19T12:00:00+08:00');
  const input={date,covered:true,rest:true,scheduleConflict:true,scheduleRestFlags:['N','Y'],points:[{type:'OnDuty',planned:actual,shiftId:'',shiftVersion:''}],punches:[{type:'OnDuty',actual,source:'USER'}],approvals:[]};
  const previous={date:'2026-11-08',covered:true,points:[{type:'OnDuty',planned:Date.parse('2026-11-08T19:40:00+08:00')},{type:'OffDuty',planned:Date.parse(date+'T08:30:00+08:00')}]};
- const day={...classifyDay(input,now,null,{previousWorkDays:[previous]}),input};
+ const day={...classifyDay(input,now,null,{previousWorkDays:[previous]}),input,scheduledShift:'休息'};
  const data={people:[{personId:'p',name:'测试',employeeNo:'001',days:[day],counts:{休息:1},overtimeSeconds:null}],dates:[date],categories:['休息'],month:'2026-11',generatedAt:new Date(now).toISOString()};
  const s=setup({data,initialState:{tab:'person'}});
  assert.match(s.content.innerHTML,/<th>班次<\/th><th>当日加班<\/th><th>计划上班<\/th>.*<th>有效实际下班<\/th><th>出差用途<\/th><th>计算状态<\/th>/);
  const listRow=s.content.innerHTML.match(/<tbody><tr[^>]*>(.*?)<\/tr>/s)?.[1];
  const listCells=[...(listRow||'').matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(match=>match[1]);
  assert.match(listCells[1],/休息/);
+ assert.equal(listCells[2],'休息');
  assert.equal(listCells[4],'—');
  assert.match(listCells[5],/2026-11-09 08:51:16<small>有效打卡（无排班）<\/small>/);
  assert.equal(listCells[7],'—<small>无排班</small>');
  assert.equal(listCells[8],'—');
  await s.listeners.get('click')({target:s.button({day:`p|${date}`})});
+ assert.match(s.modal.innerHTML,/班次：休息/);
  const row=s.modal.innerHTML.match(/<tr[^>]*aria-current="date"[^>]*>(.*?)<\/tr>/s)?.[1];
  const cells=[...(row||'').matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(match=>match[1]);
  assert.equal(cells[2],'休息');
  assert.match(cells[3],/上班 2026-11-09 08:51:16<small>有效打卡（无排班）/);
+ s.view.destroy();
+});
+
+test('personal list and dated detail show the scheduled shift alongside missing punches',async()=>{
+ const date='2026-10-16',day={date,category:'缺卡',shift:null,scheduledShift:'夜班',input:{},purposes:[],issues:[],punchDetails:[],overtime:{seconds:null}};
+ const data={people:[{personId:'p',name:'测试',days:[day],counts:{缺卡:1},overtimeSeconds:null}],dates:[date],categories:['缺卡'],month:'2026-10'};
+ const s=setup({data,initialState:{tab:'person'}});
+ assert.match(s.content.innerHTML,/缺卡.*?<\/td><td>夜班<\/td>/s);
+ await s.listeners.get('click')({target:s.button({day:`p|${date}`})});
+ assert.match(s.modal.innerHTML,/缺卡.*?班次：夜班/s);
  s.view.destroy();
 });
 
