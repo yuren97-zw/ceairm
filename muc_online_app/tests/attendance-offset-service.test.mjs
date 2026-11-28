@@ -7,7 +7,7 @@ const perms=['attendance.offset.rules.manage','attendance.offset.submit','attend
 function fixture(){
  const db=new DatabaseSync(':memory:');let now=Date.parse('2026-09-30T23:00:00+08:00');
  // B4：路由依赖人员职位（维修人员/班组长/干部三类身份）。
- db.exec("create table personnel(id text primary key,employee_no text,name text,position_code text,administrative_team_id text,data_status text default 'active',employment_status text default '在职')");
+ db.exec("create table personnel(id text primary key,employee_no text,name text,position_code text,department_id text default 'line',administrative_team_id text,data_status text default 'active',employment_status text default '在职')");
  db.exec("insert into personnel(id,employee_no,name,position_code) values ('p','10001','员工甲','维修人员'),('l','10002','组长乙','班组长'),('admin','10003','管理员','主任')");
  const employee={id:'employee',personId:'p',permissions:['attendance.offset.submit']};
  const leader={id:'leader',personId:'l',permissions:['attendance.offset.approve']};
@@ -43,13 +43,67 @@ test('B05/B06 transaction freezes, partial decision consumes/releases, idempoten
 test('invalid selected approver and request replay cannot leave partial data',()=>{
  const f=fixture(),{ids}=f.setup();
  assert.throws(()=>f.service.submit(f.employee,{assigneeUserId:'leader',events:[ids[0]],note:'申请'},''));
- // B4（V1.1 §6.1）：普通员工缺卡单由路由决定审批人，自选 assigneeUserId 被忽略；删除责任记录后按同班次班组长推断仍可提交。
- f.db.prepare('delete from attendance_shift_responsibilities').run();
- const req=f.service.submit(f.employee,{assigneeUserId:'invalid',events:ids,note:'申请'},'x');
- assert.equal(f.db.prepare('select assignee_user_id from attendance_offset_requests where id=?').get(req.id).assignee_user_id,'leader','路由到同班次唯一班组长');
- // 无同班次班组长（撤 leader 权限）时提交被拒，不留孤儿数据。
- f.leader.permissions=[];assert.throws(()=>f.service.submit(f.employee,{events:ids,note:'无负责人'},'none'),{status:409});
+ assert.throws(()=>f.service.submit(f.employee,{assigneeUserId:'invalid',events:ids,note:'申请'},'x'),{status:409});
+ assert.equal(f.service.balance(f.employee).frozen,0);
+ const req=f.service.submit(f.employee,{assigneeUserId:'leader',events:ids,note:'申请'},'x');
+ assert.equal(f.db.prepare('select assignee_user_id from attendance_offset_requests where id=?').get(req.id).assignee_user_id,'leader');
+ f.leader.permissions=[];assert.throws(()=>f.service.submit(f.employee,{assigneeUserId:'leader',events:ids,note:'权限已撤销'},'none'),{status:409});
  assert.equal(f.db.prepare('select count(*) n from attendance_offset_requests').get().n,1);f.db.close();
+});
+test('pure missing punches match historical shift and verified attendance, then assign only the final choice',()=>{
+ const f=fixture(),{ids,a}=f.setup();
+ const alternate={id:'alternate',personId:'admin',name:'另一位组长',permissions:['attendance.offset.approve']};
+ f.db.prepare("update personnel set position_code='班组长' where id='admin'").run();
+ const confirmed={date:a.date,sourceReadAt:f.sources.get(a.date).sourceReadAt,input:{...a,punches:a.points.map(point=>({...point,actual:point.planned,timeResult:'Normal',source:'USER'}))}};
+ const records=new Map([['l',confirmed],['admin',confirmed]]);
+ const service=createOffsetService({...f.deps,listApproverIds:()=>['employee','leader','alternate'],loadUser:id=>id===alternate.id?alternate:f.deps.loadUser(id),readDays:(p,from,to)=>from===a.date&&to===a.date&&records.has(p)?[records.get(p)]:f.deps.readDays(p,from,to)});
+ const lookup=formKey=>service.approvalCandidates(f.employee,{workDate:a.date,formKey});
+ const formKey='form-preview';
+ const preview=lookup(formKey);
+ assert.equal(preview.date,a.date);assert.equal(preview.shift,'白班');
+ assert.deepEqual(preview.candidates.filter(c=>c.recommended).map(c=>c.id).sort(),['alternate','leader']);
+ assert.equal(lookup(formKey).defaultUserId,preview.defaultUserId);
+ assert.deepEqual(new Set(Array.from({length:20},(_,i)=>lookup('random-form-'+i).defaultUserId)),new Set(['alternate','leader']));
+ const chosen=preview.candidates.find(c=>c.id!==preview.defaultUserId).id;
+ const request=service.submit(f.employee,{events:[ids[0]],note:'改选',assigneeUserId:chosen},formKey);
+ assert.deepEqual(JSON.parse(service.detail(f.employee,request.id).responsibility_json).recommendation,{date:a.date,shift:'白班',recommendedUserId:preview.defaultUserId,finalApproverId:chosen,selectionMode:'changed'});
+ const submitAudit=JSON.parse(f.db.prepare("select detail_json from attendance_offset_audit where action='submit' and reference_id=?").get(request.id).detail_json);
+ assert.equal(submitAudit.recommendation.finalApproverId,chosen);
+ assert.equal(service.tasks.count(f.leader).count,Number(chosen==='leader'));
+ assert.equal(service.tasks.count(alternate).count,Number(chosen==='alternate'));
+ records.set('l',{...confirmed,sourceReadAt:a.points[0].planned});
+ assert.equal(lookup('one').defaultUserId,'alternate');
+ const defaultRequest=service.submit(f.employee,{events:[ids[1]],note:'沿用推荐',assigneeUserId:lookup('one').defaultUserId},'one');
+ assert.equal(JSON.parse(service.detail(f.employee,defaultRequest.id).responsibility_json).recommendation.selectionMode,'recommended');
+ records.set('admin',{...confirmed,input:{...confirmed.input,punches:[]}});
+ assert.equal(lookup('no-match').defaultUserId,null);assert.equal(lookup('no-match').candidates.length,2);
+ assert.throws(()=>lookup(''),{status:400});
+ assert.throws(()=>service.approvalCandidates(f.employee,{workDate:'2026-11-08',formKey:'unrelated'}),{status:409});
+ f.db.close();
+});
+test('pure missing-punch candidates use the applicant position and canonical department and reject stale eligibility before freeze',()=>{
+ const f=fixture(),{ids,a}=f.setup();
+ const roster=[f.employee,f.leader,f.admin];
+ for(const [id,position,department,status] of [['deputy','副主任','line','在职'],['assistant','助理','line','在职'],['secretary','书记','line','在职'],['foreign','主任','other','在职'],['suspended','主任','line','停职'],['unprivileged','主任','line','在职'],['disabled','主任','line','在职'],['departed','班组长','line','离职']]){
+  f.db.prepare('insert into personnel(id,name,position_code,department_id,employment_status) values(?,?,?,?,?)').run(id,id,position,department,status);
+  roster.push({id,personId:id,name:id,status:id==='disabled'?'disabled':'active',permissions:id==='unprivileged'?[]:['attendance.offset.approve']});
+ }
+ const service=createOffsetService({...f.deps,listApproverIds:()=>roster.map(u=>u.id),loadUser:id=>roster.find(u=>u.id===id)});
+ const select=()=>service.approvalCandidates(f.employee,{workDate:a.date,formKey:'form'}).candidates.map(c=>c.id).sort();
+ assert.deepEqual(select(),['leader']);
+ for(const position of ['班组长','主任','副主任','助理','书记']){
+  f.db.prepare('update personnel set position_code=? where id=?').run(position,f.employee.personId);
+  assert.deepEqual(select(),['admin','assistant','deputy','secretary']);
+ }
+ f.db.prepare("update personnel set department_id='other' where id='deputy'").run();
+ for(const assigneeUserId of ['deputy','employee','foreign','suspended','unprivileged','disabled','leader'])assert.throws(()=>service.submit(f.employee,{events:[ids[0]],note:'资格变更',assigneeUserId},'form'),{status:409});
+ assert.equal(service.balance(f.employee).frozen,0);
+ assert.equal(f.db.prepare('select count(*) n from action_tasks').get().n,0);
+ const request=service.submit(f.employee,{events:[ids[0]],note:'选择同车间干部',assigneeUserId:'secretary'},'form');
+ assert.equal(service.detail(f.employee,request.id).assignee_user_id,'secretary');
+ assert.equal(service.tasks.count(roster.find(user=>user.id==='secretary')).count,1);
+ assert.equal(service.tasks.count(f.admin).count,0);
+ f.db.close();
 });
 test('source invalidation refunds approved items once without changing decision or allocating another item',()=>{
  const f=fixture(),{ids,a}=f.setup();const req=f.service.submit(f.employee,{assigneeUserId:'leader',events:[ids[0]],note:'申请'},'submit');
@@ -479,7 +533,7 @@ test('an accounting error rolls back all grants and resumes the same committed s
 test('confirmed missing punches are deduplicated and only an effective matching down-punch offsets one point',async()=>{
  const f=fixture(),{service,db,employee,leader}=f,{ids,a}=f.setup();
  db.exec('create table attendance_days(person_id text,work_date text,result_json text);create table users(id text,person_id text,name text)');
- const req=service.submit(employee,{events:[ids[0]],note:'核对测试'},'missing-count-submit');
+ const req=service.submit(employee,{events:[ids[0]],assigneeUserId:'leader',note:'核对测试'},'missing-count-submit');
  const detail=service.detail(leader,req.id);
  service.decide(leader,req.id,{version:detail.version,decisions:[{id:detail.items[0].id,decision:'approved'}]},'missing-count-approve');
  const {classifyDay}=await import('../attendance-rules.mjs');

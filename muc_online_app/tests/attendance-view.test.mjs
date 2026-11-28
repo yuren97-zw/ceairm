@@ -241,6 +241,7 @@ test('a confirmed rest-day punch appears in the personal list and day details wi
  const day={...classifyDay(input,now,null,{previousWorkDays:[previous]}),input};
  const data={people:[{personId:'p',name:'测试',employeeNo:'001',days:[day],counts:{休息:1},overtimeSeconds:null}],dates:[date],categories:['休息'],month:'2026-11',generatedAt:new Date(now).toISOString()};
  const s=setup({data,initialState:{tab:'person'}});
+ assert.match(s.content.innerHTML,/<th>班次<\/th><th>当日加班<\/th><th>计划上班<\/th>.*<th>有效实际下班<\/th><th>出差用途<\/th><th>计算状态<\/th>/);
  const listRow=s.content.innerHTML.match(/<tbody><tr[^>]*>(.*?)<\/tr>/s)?.[1];
  const listCells=[...(listRow||'').matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(match=>match[1]);
  assert.match(listCells[1],/休息/);
