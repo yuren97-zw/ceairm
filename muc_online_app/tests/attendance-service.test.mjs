@@ -16,6 +16,48 @@ function fixture(options={}){
  return {db,service:createAttendanceService(deps),deps,setPurpose:v=>purpose=v,get calls(){return calls;}};
 }
 async function drain(service,max=50){for(let i=0;i<max;i++)await service.tick();}
+test('schedule display uses cached versioned DingTalk names without changing attendance inputs',async()=>{
+ const requests=[];
+ const dates=['2026-09-01','2026-09-02'];
+ const at=(date,time)=>Date.parse(date+'T'+time+'+08:00');
+ const f=fixture({client:{
+  schedules:async(users,from)=>users.flatMap(userid=>[
+   {userid,work_date:at(from,'00:00:00'),check_type:'OnDuty',is_rest:'N',plan_check_time:at(from,'19:40:00'),shift_id:13,shift_version:from===dates[0]?1:2},
+   {userid,work_date:at(from,'00:00:00'),check_type:'OffDuty',is_rest:'N',plan_check_time:at(from===dates[0]?dates[1]:'2026-09-03','08:30:00'),shift_id:13,shift_version:from===dates[0]?1:2}
+  ]),
+  historicalShiftName:async(id,version)=>{requests.push([id,version]);return version==='1'?'旧名称':'新名称';}
+ }});
+ f.service.enqueue({from:dates[0],to:dates[1],user:admin});
+ await drain(f.service);
+ const snapshot=()=>f.service.snapshot(reader,{month:'2026-09'}).people[0].days;
+ assert.deepEqual(requests,[['13','1'],['13','2']]);
+ const days=snapshot();
+ assert.deepEqual(days.slice(0,2).map(d=>d.scheduleDisplay.label),['旧名称','新名称']);
+ assert.equal(days[0].scheduleDisplay.points[1].planned,at(dates[1],'08:30:00'));
+ assert.equal(days[2].scheduleDisplay.label,'未同步');
+ assert.ok(days.slice(0,2).every(d=>d.input.points.every(p=>!Object.hasOwn(p,'name'))));
+ assert.equal(days[0].overtime.seconds,null);
+ snapshot();
+ assert.equal(requests.length,2);
+ f.db.close();
+});
+test('schedule display distinguishes confirmed empty, rest, conflict, and multi-segment schedules',async()=>{
+ const {scheduleDisplay,scheduleShiftKey}=await import('../attendance-schedule-display.mjs');
+ const at=time=>Date.parse('2026-10-21T'+time+'+08:00');
+ const input={covered:true,rest:false,scheduleRestFlags:[],points:[]};
+ const names=new Map();
+ const display=props=>scheduleDisplay({input:{...input,...props}},names);
+ assert.equal(display({}).label,'未排班');
+ assert.equal(display({covered:false}).label,'未同步');
+ assert.equal(display({rest:true,scheduleRestFlags:['Y']}).label,'休息');
+ assert.equal(display({scheduleRestFlags:['N']}).label,'排班待核对');
+ const points=[['OnDuty','08:00:00'],['OffDuty','12:00:00'],['OnDuty','13:00:00'],['OffDuty','18:00:00']].map(([type,time])=>({type,planned:at(time),shiftId:'1',shiftVersion:'3'}));
+ const result=display({points});
+ assert.equal(result.label,'班次名称未取得');assert.equal(result.points.length,4);
+ names.set(scheduleShiftKey(points[0]),'钉钉白班正式名称');
+ assert.equal(display({points}).label,'钉钉白班正式名称');
+ assert.equal(display({points,scheduleConflict:true,rest:true,scheduleRestFlags:['N','Y']}).label,'排班待核对');
+});
 test('status masks persisted Stream connection without modifying stored history or invoking synchronization',()=>{
  const f=fixture({config:{eventsEnabled:false}}),saved={enabled:true,connected:true,lastEventAt:'2026-10-28T11:15:51Z'};f.service.hybrid.setState('stream',saved);
  const before=f.db.prepare('select * from attendance_sync_state').all();

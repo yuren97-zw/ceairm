@@ -234,6 +234,32 @@ test('directory exclusions have a separate escaped informational section, not a 
 
 test('extended 2025 public leave is permanently excluded from discovery and choices',async()=>{const {attendanceCategoryAllowed,attendanceFixedCategoryOrder,attendanceOrderedCategories}=await import('../public/attendance-presentation.mjs');const {leaveGroup}=await import('../public/attendance-leave-model.mjs');const name='公休假（2025年度延长）';assert.equal(attendanceCategoryAllowed(name),false);assert.equal(attendanceFixedCategoryOrder.includes(name),false);assert.deepEqual(attendanceOrderedCategories([name,'公休假','新冠关爱假']),['公休假']);assert.equal(leaveGroup(name),null);assert.equal(leaveGroup('固定班制公休假'),'公休假');});
 
+test('unverified single schedule point is displayed only as actual attendance in personal detail',async()=>{
+ const {classifyDay}=await import('../attendance-rules.mjs');
+ const {scheduleDisplay}=await import('../attendance-schedule-display.mjs');
+ const date='2026-12-02',now=Date.parse(date+'T23:30:00+08:00');
+ const on=Date.parse(date+'T11:45:25+08:00'),off=Date.parse(date+'T21:39:15+08:00');
+ const input={date,covered:true,rest:false,scheduleRestFlags:['N'],points:[{type:'OnDuty',planned:on,planId:'pseudo',shiftId:'',shiftVersion:''}],punches:[
+  {type:'OnDuty',planId:'pseudo',planned:on,actual:on,source:'USER',timeResult:'Normal'},
+  {type:'OffDuty',planned:off,actual:off,source:'USER',timeResult:'Normal'}
+ ]};
+ const day={...classifyDay(input,now),input};
+ day.scheduleDisplay=scheduleDisplay(day,new Map());
+ assert.equal(day.category,'待核对');assert.equal(day.overtime.seconds,null);
+ const data={people:[{personId:'p',name:'测试',days:[day],counts:{待核对:1},overtimeSeconds:null}],dates:[date],categories:['待核对'],month:'2026-12',generatedAt:new Date(now).toISOString()};
+ const s=setup({data,initialState:{tab:'person'}});
+ const cells=html=>[...html.matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(match=>match[1]);
+ const list=cells(s.content.innerHTML);
+ assert.equal(list[2],'排班待核对');assert.equal(list[4],'—');assert.equal(list[6],'—');
+ assert.match(list[5],/11:45:25/);assert.match(list[7],/21:39:15/);
+ await s.listeners.get('click')({target:s.button({day:`p|${date}`})});
+ assert.match(s.modal.innerHTML,/<h3>排班<\/h3>排班待核对<h3>上下班打卡<\/h3>/);
+ const current=s.modal.innerHTML.match(/<tr[^>]*aria-current="date"[^>]*>(.*?)<\/tr>/s)[1];
+ assert.equal(cells(current)[2],'排班待核对');
+ assert.match(cells(current)[3],/11:45:25.*21:39:15/);
+ s.view.destroy();
+});
+
 test('a confirmed rest-day punch appears in the personal list and day details without a plan',async()=>{
  const {classifyDay}=await import('../attendance-rules.mjs');
  const date='2026-11-09',actual=Date.parse(date+'T08:51:16+08:00'),now=Date.parse('2026-11-19T12:00:00+08:00');

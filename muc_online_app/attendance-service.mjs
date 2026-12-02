@@ -7,6 +7,7 @@ import {APPROVAL_DETAIL_VERSION,minimizeApprovalDetail,enrichApprovalReason,read
 import {createHybridCoordinator,sourcePriority} from './attendance-hybrid.mjs';
 import {createAttendanceStream} from './attendance-stream.mjs';
 import {confirmEmptySchedule} from './attendance-response-validation.mjs';
+import {scheduleDisplay,scheduleShiftKey,versionedSchedulePoint} from './attendance-schedule-display.mjs';
 import fs from 'node:fs';
 import {attendanceCategoryAllowed,attendanceMatchesCategories,attendanceOrderedCategories,attendanceFixedCategoryOrder} from './public/attendance-presentation.mjs';
 import crypto from 'node:crypto';
@@ -20,7 +21,7 @@ const sourceHash=value=>crypto.createHash('sha256').update(JSON.stringify(canoni
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const iso=()=>new Date().toISOString();
 const uid=()=>crypto.randomUUID();
-export function installAttendance(db){for(const file of ['022_attendance.sql','023_attendance_leave_catalog.sql','027_attendance_hybrid.sql','028_attendance_leave_balances.sql'])db.exec(fs.readFileSync(new URL('./migrations/'+file,import.meta.url),'utf8'));if(db.kind==='postgres')db.exec(fs.readFileSync(new URL('./migrations/031_attendance_event_instance_index.sql',import.meta.url),'utf8'));}
+export function installAttendance(db){for(const file of ['022_attendance.sql','023_attendance_leave_catalog.sql','027_attendance_hybrid.sql','028_attendance_leave_balances.sql','072_attendance_shift_names.sql'])db.exec(fs.readFileSync(new URL('./migrations/'+file,import.meta.url),'utf8'));if(db.kind==='postgres')db.exec(fs.readFileSync(new URL('./migrations/031_attendance_event_instance_index.sql',import.meta.url),'utf8'));}
 export function createAttendanceService({db,actionScopePredicate,actionScopeHasAll,requireActionScope,hasRbac,audit,isAdmin=()=>false,config=configuration(),client:customClient,clock=()=>Date.now(),onSourceUpdated=()=>{},onSourceSaved=()=>{},onLocalMaintenance=()=>{}}){
  installAttendance(db);installAccumulation(db);
  const iso=()=>new Date(clock()).toISOString();
@@ -54,6 +55,29 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
  const hybrid=createHybridCoordinator({db,config,clock,enqueue});
  const stream=createAttendanceStream({db,config,coordinator:hybrid,clock,beforeRequest:countRequest});
  const runSource=id=>db.prepare('select source from attendance_run_meta where run_id=?').get(id)?.source||'manual';
+ function queueShiftNames(points){
+  const unique=new Map(points.filter(versionedSchedulePoint).map(point=>[scheduleShiftKey(point),point]));
+  if(!unique.size)return;
+  const insert=db.prepare('insert into attendance_shift_names(shift_id,shift_version,next_at) values(?,?,?) on conflict(shift_id,shift_version) do nothing');
+  for(const point of unique.values())insert.run(point.shiftId,point.shiftVersion,iso());
+ }
+ async function tickShiftNames(){
+  if(typeof client.historicalShiftName!=='function'||config.validation?.enabled)return;
+  if(!config.manualOnly&&!hybrid.state('shiftNameBackfillV1')){
+   queueShiftNames(db.prepare('select input_json from attendance_days').all().flatMap(r=>parse(r.input_json)?.points||[]));
+   hybrid.setState('shiftNameBackfillV1',true);
+  }
+  const row=db.prepare('select shift_id,shift_version from attendance_shift_names where name is null and next_at<=? order by next_at,shift_id,shift_version limit 1').get(iso());
+  if(!row)return;
+  client.requestContext='shift_catalog';
+  db.prepare('update attendance_shift_names set next_at=? where shift_id=? and shift_version=?').run(new Date(clock()+86400000).toISOString(),row.shift_id,row.shift_version);
+  let name;
+  try{name=await client.historicalShiftName(row.shift_id,row.shift_version);}
+  catch{return;} // A missing name must not fail or reschedule an attendance day.
+  renew();
+  db.prepare('update attendance_shift_names set name=? where shift_id=? and shift_version=?').run(name,row.shift_id,row.shift_version);
+  hybrid.setState('dataVersion',uid());
+ }
  const permission=(user,code)=>{if(!user?.id)throw fail('请先登录',401);if(!hasRbac(user,code))throw fail('当前账号没有权限',403);};
  const scopeFor=(user,permission)=>actionScopePredicate(user,permission,'p');
  const allFor=(user,permission)=>actionScopeHasAll(user,permission);
@@ -361,6 +385,7 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
      const schedules=detailOnly?cached.flatMap(r=>parse(r.schedules_json,[])):await client.schedules(ids,batch.from_date,batch.to_date);
      const scheduleEvidence=schedules.scheduleEvidence||null;
      renew();
+     if(!scheduleEvidence&&typeof client.historicalShiftName==='function')queueShiftNames(schedules.map(row=>({shiftId:String(row.shift_id??''),shiftVersion:String(row.shift_version??'')})));
      if(!detailOnly&&!scheduleEvidence)for(const u of users){
       const rows=schedules.filter(r=>String(r.userid??r.userId)===u.userId&&dayOf(stamp(r.work_date??r.workDate))===batch.from_date).map(r=>Object.fromEntries(['userid','userId','work_date','workDate','check_type','is_rest','plan_check_time','id','shift_id','shift_version','time_zone_id'].filter(k=>r[k]!==undefined).map(k=>[k,r[k]])));
       db.prepare('insert into attendance_schedule_cache(person_id,work_date,schedules_json,verified_at) values(?,?,?,?) on conflict(person_id,work_date) do update set schedules_json=excluded.schedules_json,verified_at=excluded.verified_at,invalidated_at=null').run(u.personId,batch.from_date,json(rows),startedAt);
@@ -376,6 +401,7 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
     catch(e){retry('attendance_tasks',task,e);}
    }
    finishRuns();
+   if(!task&&!batch)await tickShiftNames();
   }finally{if(acquired)db.prepare("delete from attendance_leases where id='worker' and owner=?").run(owner);busy=false;}
  }
  function leaveCatalog(user){
@@ -438,6 +464,7 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   let peopleRows=cached?.peopleRows||null,updatedAtByPerson=cached?.updatedAtByPerson||null;
   if(!cached){
   const rebuildStarted=performance.now();
+  const shiftNames=new Map(detailLevel==='summary'||selfOnly?[]:db.prepare('select shift_id,shift_version,name from attendance_shift_names where name is not null').all().map(row=>[scheduleShiftKey({shiftId:row.shift_id,shiftVersion:row.shift_version}),row.name]));
   const rows=db.prepare(`select d.person_id,d.work_date,d.input_json,d.source_hash,d.updated_at,d.run_id,(select min(m.started_at) from attendance_tasks t join attendance_task_marks m on m.task_id=t.id where t.person_id=d.person_id and t.work_date=d.work_date and t.run_id=d.run_id) as source_queried_at from attendance_days d join personnel p on p.id=d.person_id where (${s.sql}) and d.work_date>=? and d.work_date<=?${personSql}`).all(...s.params,contextFrom,contextTo,...personParams);
   const approvalIds=[...new Set(rows.flatMap(r=>(parse(r.input_json,{})?.approvals||[]).map(a=>a.id)).filter(Boolean))];
   const reasonRows=selfOnly?(approvalIds.length?db.prepare(`select * from attendance_approval_cache where id in (${approvalIds.map(()=>'?').join(',')})`).all(...approvalIds):[]):db.prepare('select * from attendance_approval_cache').all();
@@ -489,6 +516,7 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
     if(detailLevel==='summary')return day;
     const correctedRest=day.scheduleInterpretation?.kind==='rest_punch_not_work_schedule';
     day.scheduledShift=p.identityIssue?null:correctedRest?'休息':reliableScheduledShift(day.input);
+    if(!selfOnly)day.scheduleDisplay=scheduleDisplay(day,shiftNames);
     return day;
    };
    const days=dates.map(viewDay),contextDays=contextDates.map(viewDay);

@@ -122,6 +122,13 @@ export class DingTalkClient {
   const d=await this.call('/topapi/attendance/schedule/listbyusers',{op_user_id:this.config.operatorId,userids:userIds.join(','),from_date_time:Date.parse(from+'T00:00:00+08:00'),to_date_time:Date.parse(to+'T23:59:59+08:00')});
   return scheduleResponse(d);
  }
+ async historicalShiftName(shiftId,version){
+  const endpoint='/topapi/attendance/shift/history/query';
+  const response=await this.call(endpoint,{op_user_id:this.config.operatorId,shift_id:Number(shiftId),version:Number(version)});
+  const result=response.result;
+  if(String(result?.id)!==shiftId||typeof result.name!=='string'||!result.name.trim())throw responseFailure('历史班次名称未取得',endpoint,'result.name',result?.name);
+  return result.name.trim();
+ }
  async day(userId,date){
   const d=await this.call('/topapi/attendance/getupdatedata',{userid:userId,work_date:date+' 00:00:00'});
   const r=d.result;
