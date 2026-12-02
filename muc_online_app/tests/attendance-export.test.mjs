@@ -17,7 +17,7 @@ export function sample(){
 }
 export function unzip(buf){let pos=0;const files={};while(buf.readUInt32LE(pos)===0x04034b50){const length=buf.readUInt32LE(pos+18),nl=buf.readUInt16LE(pos+26),el=buf.readUInt16LE(pos+28),name=buf.subarray(pos+30,pos+30+nl).toString();files[name]=inflateRawSync(buf.subarray(pos+30+nl+el,pos+30+nl+el+length)).toString();pos+=30+nl+el+length;}return files;}
 test('all eleven workbooks preserve totals, actual zeros, missing data and night allowance',()=>{const s=sample(),tables=exportTables(s);assert.equal(tables.length,11);const summary=tables[0][1];assert.equal(summary[1][4],2);assert.equal(tables.find(t=>t[0]==='夜班值班统计表')[1][1].at(-2),50);assert.ok(!JSON.stringify(tables).includes('60分钟次数'));const overtime=tables.find(t=>t[0]==='加班明细')[1];assert.equal(overtime[3][5],null);});
-test('xlsx is complete XML archive, numeric elapsed time exceeds 24h, source text never executes',async()=>{const b=exportXlsx(sample()),files=unzip(b);assert.equal(Object.keys(files).length,16);assert.match(files['xl/styles.xml'],/\[h\]:mm:ss/);assert.match(files['xl/worksheets/sheet1.xml'],/05400001/);assert.match(files['xl/worksheets/sheet1.xml'],/1\.157407/);assert.ok(!files['xl/worksheets/sheet3.xml'].includes('<script>'));assert.ok(!Object.values(files).some(v=>v.includes('<f>')));await fs.writeFile(path.join(outputDir,'attendance-test.xlsx'),b);});
+test('xlsx is complete XML archive, numeric elapsed time exceeds 24h, source text never executes',async()=>{const b=exportXlsx(sample()),files=unzip(b);assert.equal(Object.keys(files).length,16);assert.match(files['xl/styles.xml'],/\[h\]:mm:ss/);assert.match(files['xl/worksheets/sheet1.xml'],/05400001/);assert.match(files['xl/worksheets/sheet1.xml'],/1\.157407/);assert.ok(!files['xl/worksheets/sheet3.xml'].includes('<script>'));assert.ok(!Object.entries(files).some(([name,value])=>name!=='xl/worksheets/sheet6.xml'&&value.includes('<f>')));await fs.writeFile(path.join(outputDir,'attendance-test.xlsx'),b);});
 test('HTML is self-contained read-only snapshot with escaped embedded data',async()=>{const html=exportHtml(sample());assert.ok(!html.includes('<img onerror=alert(1)>'));assert.ok(html.includes('\\u003c/script>'));assert.ok(!html.includes('<script src='));assert.ok(!html.includes('<link rel='));assert.ok(html.includes('offline:true'));await fs.writeFile(path.join(outputDir,'attendance-test.html'),html);});
 test('export keeps all start/end points, summaries and semantic colors with approved leave kept normal',async()=>{
  const {attendanceTone}=await import('../public/attendance-presentation.mjs');const s=sample(),day=s.people[0].days[0];
@@ -87,4 +87,36 @@ test('person summary groups offset counts after review and uses distinct fills o
  assert.ok(positiveFills.every(Boolean));
  assert.equal(new Set(positiveFills).size,positiveFills.length);
  assert.deepEqual(rowStyles(3).slice(start,start+4),[0,0,0,0]);
+});
+
+test('night-duty sheet mirrors the fixed 31-day template across month lengths',()=>{
+ for(const [month,dayCount] of [['2026-02',28],['2028-02',29],['2026-11',30],['2026-12',31]]){
+  const s=sample(),p=s.people[0];
+  s.month=month;s.dates=monthDates(month);
+  const [base]=p.days;
+  const marks=['夜班','24小时班','缺卡','旷工','派驻','培训','出差','外出','跟班','白班','休息'];
+  p.days=s.dates.map((date,i)=>({...base,date,category:i===dayCount-1?'夜班':marks[i]||'休息'}));
+  s.people.push({...p,employeeNo:'05400002',days:p.days.map(d=>({...d,category:'休息'}))});
+  const files=unzip(exportXlsx(s)),sheet=files['xl/worksheets/sheet6.xml'];
+  assert.match(files['xl/workbook.xml'],/localSheetId="5">'夜班值班统计表'!\$A\$1:\$AI\$6/);
+  assert.match(sheet,/topLeftCell="C5"/);
+  assert.match(sheet,/showGridLines="0"/);
+  assert.match(sheet,/paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/);
+  assert.match(sheet,/mergeCell ref="A1:AI1"/);
+  assert.match(sheet,/mergeCell ref="C4:AG4"/);
+  assert.match(sheet,/<c r="AG3" s="\d+"><v>31<\/v>/);
+  assert.match(sheet,/<c r="B5" s="\d+" t="inlineStr"><is><t xml:space="preserve">05400001<\/t>/);
+  for(const [column,label] of [['H','培训'],['I','出差'],['J','外出'],['K','跟班']]){
+   assert.match(sheet,new RegExp(`<c r="${column}5" s="\\d+" t="inlineStr"><is><t xml:space="preserve">${label}</t>`));
+  }
+  assert.match(sheet,/<c r="L5" s="\d+"\/><c r="M5" s="\d+"\/>/);
+  assert.match(sheet,/<f>SUMIF\(C5:AG5,25,C5:AG5\)<\/f><v>75<\/v>/);
+  assert.match(sheet,/<f>SUMIF\(C6:AG6,25,C6:AG6\)<\/f><v>0<\/v>/);
+  assert.match(sheet,dayCount===31?/<c r="AG5" s="\d+"><v>25<\/v>/:/<c r="AG5" s="\d+"\/>/);
+  assert.equal(Object.values(files).filter(value=>value.includes('<f>')).length,1);
+ }
+ const empty=sample();empty.people=[];
+ const files=unzip(exportXlsx(empty));
+ assert.match(files['xl/worksheets/sheet6.xml'],/<dimension ref="A1:AI4"/);
+ assert.match(files['xl/workbook.xml'],/\$A\$1:\$AI\$4/);
 });
