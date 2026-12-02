@@ -16,6 +16,45 @@ function fixture(options={}){
  return {db,service:createAttendanceService(deps),deps,setPurpose:v=>purpose=v,get calls(){return calls;}};
 }
 async function drain(service,max=50){for(let i=0;i<max;i++)await service.tick();}
+test('DingTalk day report reconciles a single overnight down-punch by its workday and column IDs',async()=>{
+ const date='2026-10-18',start=Date.parse(date+'T19:40:00+08:00'),end=Date.parse('2026-10-19T08:30:00+08:00');
+ let result='出差',missing='0',fail=false;
+ const queries=[];
+ const f=fixture({client:{
+  schedules:async users=>users.flatMap(userid=>[{userid,work_date:start,id:1,check_type:'OnDuty',is_rest:'N',plan_check_time:start},{userid,work_date:start,id:2,check_type:'OffDuty',is_rest:'N',plan_check_time:end}]),
+  day:async userid=>({userid,work_date:start,attendance_result_list:[
+   {plan_id:1,plan_check_time:start,user_check_time:start-60000,check_type:'OnDuty',source_type:'USER',time_result:'Normal'},
+   {plan_id:2,plan_check_time:end,user_check_time:end,check_type:'OffDuty',source_type:'SYSTEM',time_result:'NotSigned'}
+  ],approve_list:[],check_record_list:[]}),
+  reportColumns:async()=>({columns:[{id:12,name:'下班缺卡次数'},{id:11,name:'下班1打卡结果'}]}),
+  reportValues:async(user,ids,from,to)=>{
+   queries.push({user,ids,from,to});
+   if(fail)throw Error('unavailable');
+   return {column_vals:[
+    {column_vo:{id:12},column_vals:[{date:date+' 00:00:00',value:missing}]},
+    {column_vo:{id:11},column_vals:[{date:date+' 00:00:00',value:result}]}
+   ]};
+  }
+ }});
+ const sync=async()=>{
+  f.service.enqueue({from:date,to:date,user:admin});
+  await drain(f.service);
+  return f.service.snapshot(reader,{month:'2026-10'}).people[0].days.find(d=>d.date===date);
+ };
+ let day=await sync();
+ assert.deepEqual(queries[0],{user:'u1',ids:['11','12'],from:date,to:date});
+ assert.equal(day.category,'夜班');
+ assert.equal(day.punchDetails[1].status,'钉钉报表确认');
+ assert.deepEqual(day.punchDetails[1].rawStatus,['NotSigned']);
+ assert.equal(day.punchDetails[1].actual,null);assert.equal(day.overtime.seconds,null);
+ assert.equal(day.missingPunchPoints.length,0);
+ fail=true;assert.equal((await sync()).category,'夜班');
+ fail=false;result='';day=await sync();assert.equal(day.category,'待核对');
+ assert.equal(day.punchDetails[1].status,'与钉钉结果待核对');
+ missing='1';day=await sync();assert.equal(day.category,'缺卡');
+ assert.equal(day.missingPunchPoints.length,1);
+ f.db.close();
+});
 test('schedule display uses cached versioned DingTalk names without changing attendance inputs',async()=>{
  const requests=[];
  const dates=['2026-09-01','2026-09-02'];
