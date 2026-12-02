@@ -1,6 +1,6 @@
 import {attendanceCategoryAllowed} from './public/attendance-presentation.mjs';
 // Canonical attendance model: timestamps are milliseconds, work dates are Asia/Shanghai.
-export const RULE_VERSION = 'attendance-api-1.7';
+export const RULE_VERSION = 'attendance-api-1.8';
 const workDateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
 export const dayOf=value=>{const date=new Date(value);return Number.isNaN(date.getTime())?'Invalid Date':workDateFormatter.format(date);};
 export const stamp = value => {
@@ -44,6 +44,22 @@ function matchPoint(point, punches) {
   const actual = unique(candidates.filter(validPunch).map(p => p.actual));
   return {candidates, actual:actual.length===1?actual[0]:null, conflict:actual.length>1};
 }
+export function crossNightOffPoint(input){
+ const points=input.points||[];
+ if(!input.covered||input.rest||input.identityIssue||input.scheduleConflict||points.length!==2||plannedShift(points)!=='夜班')return null;
+ const point=points.find(p=>p.type==='OffDuty');
+ const on=points.find(p=>p.type==='OnDuty');
+ if(!point?.planId||dayOf(on.planned)!==input.date||dayOf(point.planned)!==dayOf(Date.parse(input.date+'T00:00:00+08:00')+86400000))return null;
+ const match=matchPoint(point,input.punches||[]);
+ return !match.actual&&!match.conflict?point:null;
+}
+function crossNightReportStatus(input,point,now){
+ const report=input.crossNightReport;
+ if(!report||report.date!==input.date||report.downMissing!==0||report.planned>now)return null;
+ const off=crossNightOffPoint(input);
+ if(!off||off!==point||report.planId!==point.planId||report.planned!==point.planned)return null;
+ return ['出差','正常','免打卡','审批免打卡'].includes(report.pointResult)?'confirmed':'review';
+}
 export function describePunches(input, now=Date.now()) {
   const points=input.points||[], punches=input.punches||[], approvals=input.approvals||[];
   const future=input.date>dayOf(now);
@@ -57,7 +73,9 @@ export function describePunches(input, now=Date.now()) {
     else if(input.scheduleConflict||match.conflict){status='配对冲突';reason=input.scheduleConflict?'同日工作与休息排班冲突':'同一计划点存在多个有效实际打卡';}
     else if(match.actual){status='有效打卡';reason='按计划点关联有效实际记录';}
     else if(point.planned>now){status='尚未到时';reason='尚未到计划打卡时间';}
+    else if(crossNightReportStatus(input,point,now)==='confirmed'){status='钉钉报表确认';reason='钉钉考勤报表下班1结果：'+input.crossNightReport.pointResult+'；下班缺卡次数为0';}
     else if(exempt){status='审批免打卡';reason='有效审批覆盖该计划打卡点';}
+    else if(crossNightReportStatus(input,point,now)==='review'){status='与钉钉结果待核对';reason='钉钉报表下班缺卡次数为0，未取得可确认的下班卡点结果';}
     else if(match.candidates.length){status='无有效打卡';reason='仅有系统占位、未打卡或无效记录';}
     else{status='缺卡';reason='计划点没有对应有效打卡';}
     return {type:point.type,planId:point.planId||null,planned:point.planned||null,actual:status==='有效打卡'?match.actual:null,status,rawStatus,reason};
@@ -126,7 +144,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
     const excused=approvals.filter(a=>a.approved&&!a.revoked&&['请假','外出','出差'].includes(a.kind)&&a.start&&a.end&&a.start<end&&a.end>start);
     const pointsByTime=new Map();
     for(const p of points){
-      if(!['OnDuty','OffDuty'].includes(p.type)||!p.planned||p.planned>now||!queriedAt||p.planned>queriedAt||excused.some(a=>a.start<=p.planned&&a.end>=p.planned))continue;
+      if(!['OnDuty','OffDuty'].includes(p.type)||!p.planned||p.planned>now||!queriedAt||p.planned>queriedAt||crossNightReportStatus(input,p,now)||excused.some(a=>a.start<=p.planned&&a.end>=p.planned))continue;
       const key=p.type+'|'+p.planned;
       if(!pointsByTime.has(key))pointsByTime.set(key,{type:p.type,planned:p.planned,unresolved:false});
       const match=matchPoint(p,punches);
@@ -171,19 +189,21 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   const exempt = p => active.some(a => ['出差','外出','请假'].includes(a.kind) && a.start<=p.planned && a.end>=p.planned);
   const due=points.filter(p=>p.planned && p.planned<=now);
   const matched=due.map(p=>({point:p,...matchPoint(p,punches)}));
-  const missing=matched.filter(m=>!m.actual && !exempt(m.point));
+  const reportConfirmed=matched.some(m=>crossNightReportStatus(input,m.point,now)==='confirmed');
+  const reportReview=matched.some(m=>!exempt(m.point)&&crossNightReportStatus(input,m.point,now)==='review');
+  const missing=matched.filter(m=>!m.actual && !exempt(m.point)&&!crossNightReportStatus(input,m.point,now));
   const conflicts=matched.some(m=>m.conflict);
   const notDue=points.some(p=>p.planned>now);
   const leaves=active.filter(a=>a.kind==='请假');
   const outs=active.filter(a=>a.kind==='外出'&&!carry.has(a));
   const on=points.filter(p=>p.type==='OnDuty' && p.planned), off=points.filter(p=>p.type==='OffDuty' && p.planned);
-  if(on.length && off.length && !notDue && matched.length===points.length && matched.every(m=>m.actual) && !conflicts && !leaves.length && !input.identityIssue && !input.rest){
+  if(on.length && off.length && !notDue && matched.length===points.length && matched.every(m=>m.actual||crossNightReportStatus(input,m.point,now)==='confirmed') && !conflicts && !leaves.length && !input.identityIssue && !input.rest){
     const first=Math.min(...on.map(p=>p.planned)), last=Math.max(...off.map(p=>p.planned));
     result.shift=plannedShift(points);
     const abnormal=unique(punches.filter(validPunch).map(p=>({Late:'迟到',SeriousLate:'严重迟到',Early:'早退',Absenteeism:'旷工迟到'})[p.timeResult]).filter(Boolean));
     if(abnormal.length>1) {issues.push('不同打卡异常并存');return finish('待核对','多个异常状态无法唯一归类');}
     if(abnormal.length===1) return finish(abnormal[0],'有效打卡返回异常；班次单独保留');
-    return finish(result.shift,outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
+    return finish(result.shift,reportConfirmed?'跨夜下班点按钉钉考勤报表复核，当班无未解释异常':outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
   }
   if(conflicts || input.identityIssue){issues.push('打卡配对或人员身份冲突');return finish('待核对','存在无法自动解决的冲突');}
   const queriedAt=stamp(sourceReadAt);
@@ -196,6 +216,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   }
   if(missing.length){issues.push('计划打卡点未被有效打卡或审批解释');return finish(notDue?'尚未到下班时间':'缺卡',notDue?'当日班次尚未完成，已有未解释打卡点':'存在未被审批解释的缺卡');}
   if(notDue) return finish('尚未到下班时间','当日班次尚未完成');
+  if(reportReview){issues.push('跨夜下班卡点与钉钉报表结果待核对');return finish('待核对','钉钉报表下班缺卡次数为0，未取得可确认的下班卡点结果');}
   if(ambiguous.length){issues.push('跨日外出缺少可靠归属工作日依据');return finish('待核对','跨日外出与休息排班并存，需核实前一归属工作日排班及审批关联');}
   const candidates=[];
   if(leaves.length) candidates.push(...leaves.map(a=>a.subType || '请假'));
