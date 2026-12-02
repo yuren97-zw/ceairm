@@ -42,6 +42,32 @@ export function mountAttendanceView(host,data,options={}){
  const legend='<div class="att-legend" aria-label="考勤颜色说明"><span class="att-legend-normal">正常出勤／休息／合法审批</span><span class="att-legend-abnormal">异常／待核对</span><span class="att-legend-neutral">未同步／无记录／未到时</span></div>';
  const punchHeaders=['日期','类别','计划上班','有效实际上班','计划下班','有效实际下班','依据'];
  const summaryCells=d=>{const {on,off,multiple}=punchSummary(d);return [esc(time(on.planned)),`${esc(time(on.actual))}<small>${esc(on.status)}</small>`,esc(time(off.planned)),`${esc(time(off.actual))}<small>${esc(off.status)}${multiple?' · 多段，详情查看全部':''}</small>`];};
+ const direction=type=>type==='OnDuty'?'上班':type==='OffDuty'?'下班':type||'未知';
+ const scheduleLabel=day=>day.scheduleDisplay?.label??day.scheduledShift??'—';
+ const scheduleLines=day=>{
+  const schedule=day.scheduleDisplay;
+  return schedule?esc(schedule.label)+schedule.points.map(point=>`<div>${esc(direction(point.type))} ${esc(time(point.planned))}</div>`).join(''):'';
+ };
+ const personalPunchDetails=day=>{
+  const schedule=day.scheduleDisplay;
+  const details=day.punchDetails||[];
+  if(!schedule)return details;
+  return details.flatMap(punch=>{
+   const assigned=punch.status!=='未配对'&&schedule.points.some(point=>point.type===punch.type&&point.planned===punch.planned&&(!point.planId||!punch.planId||point.planId===punch.planId));
+   if(assigned)return [punch];
+   if(!punch.actual)return punch.status==='未配对'?[{...punch,planned:null}]:[];
+   const status=schedule.points.some(point=>point.type===punch.type)?'未配对':schedule.status==='review'?'有效打卡（排班待核对）':'有效打卡（无排班）';
+   return [{...punch,planned:null,status,reason:'保留实际打卡，未关联可信计划点'}];
+  });
+ };
+ const personalSummaryCells=day=>{
+  if(!day.scheduleDisplay)return summaryCells(day);
+  const cells=summaryCells({...day,punchDetails:personalPunchDetails(day)});
+  const points=day.scheduleDisplay.points;
+  cells[0]=esc(time(points.find(point=>point.type==='OnDuty')?.planned));
+  cells[2]=esc(time(points.findLast(point=>point.type==='OffDuty')?.planned));
+  return cells;
+ };
  const missingPunchCells=(day,point)=>{
   const plans=new Map();
   for(const p of day.punchDetails||[]){
@@ -153,7 +179,7 @@ export function mountAttendanceView(host,data,options={}){
   }else if(ui.tab==='matrix')content.innerHTML=rowsTable(['姓名／工号',...data.dates.map(d=>`${Number(d.slice(8))}<small>${new Date(d+'T00:00:00Z').toLocaleDateString('zh-CN',{weekday:'short',timeZone:'UTC'})}</small>`)],paged.map(p=>[personButton(p),...p.days.map(d=>detailButton(p,d))]),{compactIdentity:true});
   else if(ui.tab==='person'){
    const p=ps.find(p=>p.personId===ui.personId)||ps[0];
-   content.innerHTML=p?rowsTable(['日期','类别','班次','当日加班','计划上班','有效实际上班','计划下班','有效实际下班','出差用途','计算状态'],p.days.map(d=>[d.date,detailButton(p,d),esc(d.scheduledShift??'—'),duration(d.overtime.seconds),...summaryCells(d),esc(d.purposes.map(a=>a.category||a.status).join('；')||'—'),esc(d.overtime.status)])):'<p class="att-empty">暂无人员</p>';
+   content.innerHTML=p?rowsTable(['日期','类别','班次','当日加班','计划上班','有效实际上班','计划下班','有效实际下班','出差用途','计算状态'],p.days.map(d=>[d.date,detailButton(p,d),esc(scheduleLabel(d)),duration(d.overtime.seconds),...personalSummaryCells(d),esc(d.purposes.map(a=>a.category||a.status).join('；')||'—'),esc(d.overtime.status)])):'<p class="att-empty">暂无人员</p>';
   }else if(ui.tab==='issues')content.innerHTML=`<button type="button" data-toggle-resolved aria-pressed="${ui.showResolved}">${ui.showResolved?'仅看剩余异常':'包括已抵消'}</button>`+rowsTable(['姓名／工号','日期','类别','原因','问题','处理结果','审批人'],issues.slice((ui.page-1)*100,ui.page*100).map(({p,d})=>[personButton(p),d.date,detailButton(p,d),esc(d.reason),esc([...d.issues,d.syncError].filter(Boolean).join('；')),...attendanceProcessingCells(d,esc)]));
   else if(ui.tab==='sync'&&!status)content.innerHTML=`<p role="status">${esc(options.statusError||'正在读取同步状态…')}</p>`;
   else if(ui.tab==='sync'){
@@ -198,7 +224,8 @@ export function mountAttendanceView(host,data,options={}){
   const contextBadge=day=>attendanceCategoryBadge(day.category,[...leaves,...extraLeaves]);
   const lines=(day,actual)=>{
    if(day.contextMissing||!day.input?.covered)return esc(day.category==='未来日期'?'未来日期':day.category==='不在同步范围'?'不在同步范围':day.category==='快照未包含'?'快照未包含':'未同步');
-   const points=(day.punchDetails||[]).filter(v=>actual||v.planned&&v.status!=='未配对');
+   if(!actual&&day.scheduleDisplay)return scheduleLines(day);
+   const points=personalPunchDetails(day).filter(v=>actual||v.planned&&v.status!=='未配对');
    if(!points.length)return actual?(day.category==='休息'?'—':'无打卡记录'):(day.category==='休息'?'休息':'无排班');
    return points.map(v=>`<div>${esc(v.type==='OnDuty'?'上班':v.type==='OffDuty'?'下班':v.type||'未知')} ${esc(time(actual?v.actual:v.planned))}${actual?`<small>${esc(v.status)}${v.rawStatus?.length?' · '+esc(v.rawStatus.map(attendanceRawStatus).join('、')):''}</small>`:''}</div>`).join('');
   };
@@ -213,7 +240,7 @@ export function mountAttendanceView(host,data,options={}){
  }
  function showDay(p,d){
   const o=d.overtime;
-  dialog(`${p.name} / ${p.employeeNo} · ${d.date}`,`<p>${badge(d.category)} 班次：${esc(d.scheduledShift??'—')}</p><p>${esc(d.reason)}</p><h3>抵消处理</h3>${rowsTable(['处理结果','审批人'],[attendanceProcessingCells(d,esc)])}${d.issues.length?`<p class="att-warning">${esc(d.issues.join('；'))}</p>`:''}${approvalDayPlansHtml(d.approvalPlans,d.purposes)}${d.approvalConflict?'<p class="att-warning">同日存在不同类别审批，待实际考勤核对。</p>':''}${tripPurposeDetailsHtml(d.purposes,badge)}<h3>上下班打卡</h3>${rowsTable(['方向','计划时间','有效实际时间','配对状态','原始状态','说明'],(d.punchDetails||[]).map(v=>[esc(v.type==='OnDuty'?'上班':v.type==='OffDuty'?'下班':v.type||'未知'),esc(time(v.planned)),esc(time(v.actual)),esc(v.status),esc((v.rawStatus||[]).map(attendanceRawStatus).join('；')||'—'),esc(v.reason)]))}<p class="att-detail-note">按归属工作日列出全部计划点；未配对记录不参与首个上班／末次下班摘要。跨夜显示实际日期。</p><h3>加班时间（下班后）</h3><p>计划：${esc(time(o.planned))}<br>实际：${esc(time(o.actual))}<br>${duration(o.seconds)}${o.seconds===null?'':`（${o.seconds}秒）`} · ${esc(o.status)}</p><p>${esc(o.reason)} ${esc(accumulationExplanation(o))}</p>${(d.input?.approvals||[]).some(a=>['外出','请假'].includes(a.kind)&&(a.kind!=='请假'||attendanceCategoryAllowed(a.subType)))?'<h3>外出／请假事由</h3>'+(d.input.approvals||[]).filter(a=>['外出','请假'].includes(a.kind)&&(a.kind!=='请假'||attendanceCategoryAllowed(a.subType))).map(attendanceApprovalReasonHtml).join(''):''}<p>最近成功同步：${esc(time(d.updatedAt))}${d.syncError?`；最新同步问题：${esc(d.syncError)}`:''}</p>${neighborContext(p,d)}`);
+  dialog(`${p.name} / ${p.employeeNo} · ${d.date}`,`<p>${badge(d.category)} 班次：${esc(scheduleLabel(d))}</p><p>${esc(d.reason)}</p><h3>抵消处理</h3>${rowsTable(['处理结果','审批人'],[attendanceProcessingCells(d,esc)])}${d.issues.length?`<p class="att-warning">${esc(d.issues.join('；'))}</p>`:''}${approvalDayPlansHtml(d.approvalPlans,d.purposes)}${d.approvalConflict?'<p class="att-warning">同日存在不同类别审批，待实际考勤核对。</p>':''}${tripPurposeDetailsHtml(d.purposes,badge)}${d.scheduleDisplay?'<h3>排班</h3>'+scheduleLines(d):''}<h3>上下班打卡</h3>${rowsTable(['方向','计划时间','有效实际时间','配对状态','原始状态','说明'],personalPunchDetails(d).map(v=>[esc(direction(v.type)),esc(time(v.planned)),esc(time(v.actual)),esc(v.status),esc((v.rawStatus||[]).map(attendanceRawStatus).join('；')||'—'),esc(v.reason)]))}<p class="att-detail-note">按归属工作日列出全部计划点；未配对记录不参与首个上班／末次下班摘要。跨夜显示实际日期。</p><h3>加班时间（下班后）</h3><p>计划：${esc(time(o.planned))}<br>实际：${esc(time(o.actual))}<br>${duration(o.seconds)}${o.seconds===null?'':`（${o.seconds}秒）`} · ${esc(o.status)}</p><p>${esc(o.reason)} ${esc(accumulationExplanation(o))}</p>${(d.input?.approvals||[]).some(a=>['外出','请假'].includes(a.kind)&&(a.kind!=='请假'||attendanceCategoryAllowed(a.subType)))?'<h3>外出／请假事由</h3>'+(d.input.approvals||[]).filter(a=>['外出','请假'].includes(a.kind)&&(a.kind!=='请假'||attendanceCategoryAllowed(a.subType))).map(attendanceApprovalReasonHtml).join(''):''}<p>最近成功同步：${esc(time(d.updatedAt))}${d.syncError?`；最新同步问题：${esc(d.syncError)}`:''}</p>${neighborContext(p,d)}`);
  }
  const onClick=async event=>{
   if(event.target.closest('[data-leave-root]')?.dataset?.leaveRoot==='true')return;

@@ -28,6 +28,19 @@ for (const keyword of ['实作','实做']) test(`${keyword} is a training keywor
  assert.deepEqual(conflicting.purposes[0].keywords,[keyword,'派驻']);
 });
 test('night shift priority keeps purpose and exact seconds, never duplicates day',()=>{const a=input();a.approvals=[trip()];const r=classifyDay(a,now);assert.equal(r.category,'夜班');assert.equal(r.purposes[0].category,'培训');assert.equal(r.overtime.seconds,3661);});
+test('an overnight report cannot exempt another date, a different plan, or a second down-punch',()=>{
+ const a=input();a.punches.pop();
+ const report={date:a.date,planId:'2',planned:off,downMissing:0,pointResult:'出差'};
+ const baseline={...a,crossNightReport:report};
+ assert.equal(classifyDay(baseline,now,now).category,'夜班');
+ for(const changed of [{date:'2026-09-22'},{planId:'other'},{planned:off+1000}]){
+  assert.equal(classifyDay({...baseline,crossNightReport:{...report,...changed}},now,now).category,'缺卡');
+ }
+ const extra={type:'OffDuty',planned:off-3600000,planId:'3'};
+ assert.equal(classifyDay({...baseline,points:[...a.points,extra]},now,now).category,'缺卡');
+ const early={...a.points[1],actual:off-60000,timeResult:'Early',source:'USER'};
+ assert.equal(classifyDay({...baseline,punches:[...a.punches,early]},now,now).category,'早退');
+});
 test('purpose conflict does not erase reliable night shift',()=>{const a=input();a.approvals=[trip('派驻培训')];const r=classifyDay(a,now);assert.equal(r.category,'夜班');assert.equal(r.purposes[0].status,'conflict');assert.ok(r.issues.length);});
 test('without punches valid trip explains system missing and determines purpose',()=>{const a=input();a.punches=a.punches.map(p=>({...p,source:'SYSTEM',timeResult:'NotSigned',actual:p.planned}));a.approvals=[trip('派驻')];const r=classifyDay(a,now);assert.equal(r.category,'派驻');assert.equal(r.overtime.seconds,null);});
 test('unexplained missing is not covered by trip purpose',()=>{const a=input();a.punches=[];a.approvals=[{...trip(),start:off,end:off+1000}];assert.equal(classifyDay(a,now).category,'缺卡');assert.equal(classifyDay(a,now).punchDetails[1].status,'缺卡');});
