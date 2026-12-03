@@ -18,7 +18,22 @@ export function scheduleDisplay(day,names){
   return !(oneDirection&&!point.shiftId&&!point.shiftVersion&&actuals.has(point.type+'|'+stamp(point.planned)));
  }).sort((a,b)=>a.planned-b.planned);
  const visible=points.map(({type,planned,planId})=>({type,planned,planId}));
- if(input.scheduleConflict||raw.length!==points.length)return result('review','排班待核对',visible);
+ if(input.scheduleConflict){
+  const review=result('review','排班待核对',visible);
+  if(day.category==='未来日期')return review;
+  const punches=new Map();
+  for(const punch of input.punches||[]){
+   const actual=stamp(punch.actual);
+   if(!['OnDuty','OffDuty'].includes(punch.type)||!actual||!validPunch(punch))continue;
+   const key=punch.type+'|'+actual;
+   if(!punches.has(key))punches.set(key,{type:punch.type,planned:null,actual,status:'有效打卡（排班待核对）',rawStatus:[],reason:'钉钉返回有效实际打卡，排班冲突，未关联计划点'});
+   const row=punches.get(key);
+   if(punch.timeResult&&!row.rawStatus.includes(punch.timeResult))row.rawStatus.push(punch.timeResult);
+  }
+  if(punches.size)review.actualPunches=[...punches.values()].sort((a,b)=>a.actual-b.actual);
+  return review;
+ }
+ if(raw.length!==points.length)return result('review','排班待核对',visible);
  if(!points.length){
   if(input.scheduleRestFlags?.length)return result('review','排班待核对');
   if(!Array.isArray(input.scheduleRestFlags))return result('unsynced','未同步');

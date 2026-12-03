@@ -42,6 +42,37 @@ test('an overnight report cannot exempt another date, a different plan, or a sec
  assert.equal(classifyDay({...baseline,punches:[...a.punches,early]},now,now).category,'早退');
 });
 test('purpose conflict does not erase reliable night shift',()=>{const a=input();a.approvals=[trip('派驻培训')];const r=classifyDay(a,now);assert.equal(r.category,'夜班');assert.equal(r.purposes[0].status,'conflict');assert.ok(r.issues.length);});
+test('approved business travel fully covering an early departure preserves the day shift and the raw punch',async()=>{
+ const {resolveOffsetFacts}=await import('../attendance-offset-facts.mjs');
+ const date='2026-11-30',at=time=>t(date+'T'+time),now=at('22:00:00');
+ const points=[{type:'OnDuty',planned:at('08:30:00'),planId:'on'},{type:'OffDuty',planned:at('19:40:00'),planId:'off'}];
+ const punches=[
+  {...points[0],actual:at('08:16:48'),source:'USER',timeResult:'Normal'},
+  {...points[1],actual:at('16:04:44'),source:'USER',timeResult:'Early'}
+ ];
+ const data={date,covered:true,points,punches:[...punches,{...punches[1]}]};
+ const approval={...trip(),start:at('14:05:00'),end:t('2026-12-22T08:30:00')};
+ const check=(approvals,overrides={})=>classifyDay({...data,...overrides,approvals},now,now);
+ const facts=approvals=>resolveOffsetFacts('person',{...data,approvals},{now,sourceReadAt:now}).items;
+ const result=check([approval]);
+ assert.equal(result.category,'白班');
+ assert.equal(result.purposes[0].category,'培训');
+ assert.match(result.reason,/出差审批覆盖/);
+ assert.equal(result.punchDetails[1].actual,at('16:04:44'));
+ assert.deepEqual(result.punchDetails[1].rawStatus,['Early']);
+ assert.match(result.punchDetails[1].reason,/钉钉原始状态：早退/);
+ assert.deepEqual(result.overtime,check([]).overtime);
+ assert.deepEqual(facts([approval]),[]);
+ assert.equal(check([{...approval,start:at('16:04:44'),end:at('19:40:00')}]).category,'白班');
+ for(const change of [{start:at('16:04:45')},{end:at('19:39:59')},{approved:false},{revoked:true}]){
+  const approvals=[{...approval,...change}];
+  assert.equal(check(approvals).category,'早退');
+  assert.equal(facts(approvals)[0].type,'day_off_early');
+ }
+ assert.equal(check([approval],{punches:[{...punches[0],timeResult:'Late'},punches[1]]}).category,'迟到');
+ assert.equal(check([approval],{punches:[...punches,{...punches[1],actual:at('16:04:45')}]}).category,'待核对');
+ assert.equal(check([approval],{punches:[...punches,{...punches[1],planId:'other'}]}).category,'早退');
+});
 test('without punches valid trip explains system missing and determines purpose',()=>{const a=input();a.punches=a.punches.map(p=>({...p,source:'SYSTEM',timeResult:'NotSigned',actual:p.planned}));a.approvals=[trip('派驻')];const r=classifyDay(a,now);assert.equal(r.category,'派驻');assert.equal(r.overtime.seconds,null);});
 test('unexplained missing is not covered by trip purpose',()=>{const a=input();a.punches=[];a.approvals=[{...trip(),start:off,end:off+1000}];assert.equal(classifyDay(a,now).category,'缺卡');assert.equal(classifyDay(a,now).punchDetails[1].status,'缺卡');});
 test('approval missing, denied, conflict and revoked are distinct',()=>{for(const [reason,status] of [[null,'ok'],['培训','permission_denied'],['派驻培训','ok']]){const a=input();a.punches=[];a.approvals=[trip(reason,status)];assert.equal(classifyDay(a,now).category,'待核对');}const a=input();a.punches=[];a.approvals=[{...trip(),revoked:true}];assert.equal(classifyDay(a,now).category,'缺卡');});

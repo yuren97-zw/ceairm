@@ -52,13 +52,16 @@ export function mountAttendanceView(host,data,options={}){
   const schedule=day.scheduleDisplay;
   const details=day.punchDetails||[];
   if(!schedule)return details;
-  return details.flatMap(punch=>{
+  const displayed=details.flatMap(punch=>{
    const assigned=punch.status!=='未配对'&&schedule.points.some(point=>point.type===punch.type&&point.planned===punch.planned&&(!point.planId||!punch.planId||point.planId===punch.planId));
    if(assigned)return [punch];
    if(!punch.actual)return punch.status==='未配对'?[{...punch,planned:null}]:[];
    const status=schedule.points.some(point=>point.type===punch.type)?'未配对':schedule.status==='review'?'有效打卡（排班待核对）':'有效打卡（无排班）';
    return [{...punch,planned:null,status,reason:'保留实际打卡，未关联可信计划点'}];
   });
+  if(!schedule.actualPunches?.length)return displayed;
+  const actualKeys=new Set(schedule.actualPunches.map(punch=>punch.type+'|'+punch.actual));
+  return [...displayed.filter(punch=>punch.planned||!actualKeys.has(punch.type+'|'+punch.actual)),...schedule.actualPunches];
  };
  const personalSummaryCells=day=>{
   if(!day.scheduleDisplay)return summaryCells(day);
