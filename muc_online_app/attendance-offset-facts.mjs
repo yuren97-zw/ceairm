@@ -1,6 +1,6 @@
 import {capAccumulation} from './attendance-accumulation.mjs';
 import {createHash} from 'node:crypto';
-import {dayOf, describePunches, calculateOvertime, stamp, validPunch, plannedShift} from './attendance-rules.mjs';
+import {dayOf, describePunches, calculateOvertime, earlyDepartureApproval, stamp, validPunch, plannedShift} from './attendance-rules.mjs';
 
 // Pure derivation: no source writes and no approval/credit side effects.
 export function resolveOffsetFacts(personId, input, {now = Date.now(), sourceReadAt = null} = {}) {
@@ -40,7 +40,8 @@ export function resolveOffsetFacts(personId, input, {now = Date.now(), sourceRea
       // Only a valid record paired to this point may establish early departure.
       const valid = (input.punches || []).filter(p => validPunch(p) && p.type === 'OffDuty' && p.actual === detail.actual && (point.planId && p.planId ? String(point.planId) === String(p.planId) : p.planned === point.planned));
       if(new Set(valid.map(p=>p.timeResult).filter(Boolean)).size>1)return unresolved('同一配对打卡的原始状态冲突');
-      if (valid.some(p => p.timeResult === 'Early') && detail.actual < point.planned) type = 'day_off_early';
+      if (valid.some(p => p.timeResult === 'Early') && detail.actual < point.planned
+        && !earlyDepartureApproval(point,detail.actual,input.approvals||[])) type = 'day_off_early';
     }
     if (!type) continue;
     const logicalKey = JSON.stringify([personId, input.date, point.planId && offs.filter(p=>String(p.planId)===String(point.planId)).length===1 ? String(point.planId) : point.planned, 'OffDuty', type]);

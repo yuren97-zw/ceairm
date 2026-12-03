@@ -260,6 +260,48 @@ test('unverified single schedule point is displayed only as actual attendance in
  s.view.destroy();
 });
 
+test('conflicting rest and work schedules preserve distinct valid punches in personal details',async()=>{
+ const {classifyDay}=await import('../attendance-rules.mjs');
+ const {scheduleDisplay}=await import('../attendance-schedule-display.mjs');
+ const date='2026-11-13',at=time=>Date.parse(date+'T'+time+'+08:00'),now=at('23:00:00');
+ const points=[{type:'OnDuty',planned:at('09:19:05'),planId:'on'},{type:'OffDuty',planned:at('10:28:31'),planId:'off'}];
+ const valid=points.map(p=>({...p,actual:p.planned,source:'USER',timeResult:'Normal'}));
+ const input={date,covered:true,rest:true,scheduleConflict:true,scheduleRestFlags:['Y','N','N'],points,punches:[
+  ...valid,...valid.map(p=>({...p,planned:p.planned-5000})),
+  {type:'OnDuty',actual:at('08:15:00'),source:'SYSTEM',timeResult:'Normal'},
+  {type:'OffDuty',actual:at('22:15:00'),source:'USER',timeResult:'NotSigned'},
+  {type:'OnDuty',actual:at('08:16:00'),source:'USER',valid:false,timeResult:'Normal'}
+ ]};
+ const day={...classifyDay(input,now),input};
+ day.scheduleDisplay=scheduleDisplay(day,new Map());
+ assert.equal(day.category,'待核对');
+ assert.equal(day.overtime.seconds,null);
+ assert.deepEqual(day.missingPunchPoints,[]);
+ assert.ok(day.punchDetails.every(p=>p.actual===null||p.status==='未配对'));
+ assert.deepEqual(day.scheduleDisplay.points,[]);
+ assert.deepEqual(day.scheduleDisplay.actualPunches.map(p=>[p.type,p.planned,p.actual,p.rawStatus]),[
+  ['OnDuty',null,at('09:19:05'),['Normal']],['OffDuty',null,at('10:28:31'),['Normal']]
+ ]);
+ assert.equal(scheduleDisplay({...day,category:'未来日期'},new Map()).actualPunches,undefined);
+ assert.equal(scheduleDisplay({...day,input:{...input,covered:false}},new Map()).actualPunches,undefined);
+ const data={people:[{personId:'p',name:'测试',days:[day],counts:{待核对:1},overtimeSeconds:null}],dates:[date],categories:['待核对'],month:'2026-11',generatedAt:new Date(now).toISOString()};
+ const s=setup({data,initialState:{tab:'person'}});
+ const cells=html=>[...html.matchAll(/<td[^>]*>(.*?)<\/td>/gs)].map(match=>match[1]);
+ const list=cells(s.content.innerHTML);
+ assert.equal(list[2],'排班待核对');assert.equal(list[4],'—');assert.equal(list[6],'—');
+ assert.match(list[5],/09:19:05<small>有效打卡（排班待核对）/);
+ assert.match(list[7],/10:28:31<small>有效打卡（排班待核对）/);
+ await s.listeners.get('click')({target:s.button({day:`p|${date}`})});
+ const detail=s.modal.innerHTML.split('<h3>上下班打卡</h3>')[1].split('<h3>加班时间')[0];
+ assert.match(detail,/<td>上班<\/td><td>—<\/td><td>2026-11-13 09:19:05<\/td><td>有效打卡（排班待核对）<\/td><td>正常<\/td>/);
+ assert.match(detail,/<td>下班<\/td><td>—<\/td><td>2026-11-13 10:28:31<\/td><td>有效打卡（排班待核对）<\/td><td>正常<\/td>/);
+ const current=s.modal.innerHTML.match(/<tr[^>]*aria-current="date"[^>]*>(.*?)<\/tr>/s)[1];
+ assert.equal(cells(current)[2],'排班待核对');
+ assert.match(cells(current)[3],/09:19:05.*10:28:31/);
+ assert.doesNotMatch(s.modal.innerHTML,/08:15:00|08:16:00|22:15:00/);
+ s.view.destroy();
+});
+
 test('a confirmed rest-day punch appears in the personal list and day details without a plan',async()=>{
  const {classifyDay}=await import('../attendance-rules.mjs');
  const date='2026-11-09',actual=Date.parse(date+'T08:51:16+08:00'),now=Date.parse('2026-11-19T12:00:00+08:00');
