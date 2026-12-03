@@ -362,7 +362,7 @@ test('single cap invalidates cached monthly and self snapshots, preserves facts 
  assert.deepEqual(f.db.prepare('select * from attendance_days').all(),before);assert.equal(f.calls,0);f.db.close();
 });
 
-test('next-day business travel excuses an overnight down-punch across a month boundary and refreshes when revoked',()=>{
+test('morning business travel excuses an overnight down-punch across a month boundary and refreshes when revoked',()=>{
  const f=fixture();
  const date='2026-09-30',next='2026-10-01';
  const on=Date.parse(date+'T19:40:00+08:00'),off=Date.parse(next+'T08:30:00+08:00');
@@ -387,7 +387,13 @@ test('next-day business travel excuses an overnight down-punch across a month bo
    .run(JSON.stringify({...following,approvals:[{...approval,...change}]}),hash,'p1',next);
   f.service.hybrid.setState('dataVersion',hash);
  };
- update({start:Date.parse(next+'T09:00:00+08:00')},'late-trip');
+ update({start:Date.parse(next+'T09:00:00+08:00')},'morning-trip');
+ const morning=day();
+ assert.equal(morning.category,'夜班');
+ assert.equal(morning.punchDetails[1].status,'审批免打卡');
+ assert.match(morning.punchDetails[1].reason,/次日上午有已批准出差.*09:00:00/);
+ assert.deepEqual(morning.missingPunchPoints,[]);
+ update({start:Date.parse(next+'T12:00:00+08:00')},'noon-trip');
  assert.equal(day().category,'缺卡');
  update({revoked:true},'revoked-trip');
  assert.equal(day().category,'缺卡');
