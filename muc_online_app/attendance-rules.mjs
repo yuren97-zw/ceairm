@@ -1,6 +1,6 @@
 import {attendanceCategoryAllowed} from './public/attendance-presentation.mjs';
 // Canonical attendance model: timestamps are milliseconds, work dates are Asia/Shanghai.
-export const RULE_VERSION = 'attendance-api-1.9';
+export const RULE_VERSION = 'attendance-api-1.10';
 const workDateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
 export const dayOf=value=>{const date=new Date(value);return Number.isNaN(date.getTime())?'Invalid Date':workDateFormatter.format(date);};
 export const stamp = value => {
@@ -65,7 +65,7 @@ function crossNightReportStatus(input,point,now){
  if(!off||off!==point||report.planId!==point.planId||report.planned!==point.planned)return null;
  return ['出差','正常','免打卡','审批免打卡'].includes(report.pointResult)?'confirmed':'review';
 }
-export function describePunches(input, now=Date.now()) {
+export function describePunches(input, now=Date.now(), overnightExemption=null) {
   const points=input.points||[], punches=input.punches||[], approvals=input.approvals||[];
   const future=input.date>dayOf(now);
   const rows=points.map(point=>{
@@ -84,6 +84,12 @@ export function describePunches(input, now=Date.now()) {
       }
     }
     else if(point.planned>now){status='尚未到时';reason='尚未到计划打卡时间';}
+    else if(overnightExemption?.point===point){
+      status='审批免打卡';
+      const {start,end}=overnightExemption.approval;
+      const local=value=>new Date(value).toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'});
+      reason='已批准出差审批（'+local(start)+' 至 '+local(end)+'）覆盖计划下班点';
+    }
     else if(crossNightReportStatus(input,point,now)==='confirmed'){status='钉钉报表确认';reason='钉钉考勤报表下班1结果：'+input.crossNightReport.pointResult+'；下班缺卡次数为0';}
     else if(exempt){status='审批免打卡';reason='有效审批覆盖该计划打卡点';}
     else if(crossNightReportStatus(input,point,now)==='review'){status='与钉钉结果待核对';reason='钉钉报表下班缺卡次数为0，未取得可确认的下班卡点结果';}
@@ -136,7 +142,13 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   const {date, points=[], punches=[], approvals=[]} = input;
   input = {...input,points,punches,approvals};
   const issues=[];
-  const result={date,category:'待核对',shift:null,purposes:[],issues,reason:'',punchDetails:context.includePunchDetails===false?[]:describePunches(input,now),overtime:calculateOvertime(input,now),ruleVersion:RULE_VERSION};
+  const next=context.nextWorkDay;
+  const overnightPoint=next?.covered&&!next.identityIssue?crossNightOffPoint(input):null;
+  const overnightApproval=overnightPoint&&next.date===dayOf(overnightPoint.planned)&&overnightPoint.planned<=now
+    ?(next.approvals||[]).find(a=>a.kind==='出差'&&a.approved&&!a.revoked&&a.start&&a.end&&a.start<=overnightPoint.planned&&a.end>=overnightPoint.planned)
+    :null;
+  const overnightExemption=overnightApproval?{point:overnightPoint,approval:overnightApproval}:null;
+  const result={date,category:'待核对',shift:null,purposes:[],issues,reason:'',punchDetails:context.includePunchDetails===false?[]:describePunches(input,now,overnightExemption),overtime:calculateOvertime(input,now),ruleVersion:RULE_VERSION};
   if(scheduleInterpretation){
     result.scheduleInterpretation=scheduleInterpretation;
     const status=input.scheduleConflict?'有效打卡（排班待核对）':'有效打卡（无排班）';
@@ -155,7 +167,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
     const excused=approvals.filter(a=>a.approved&&!a.revoked&&['请假','外出','出差'].includes(a.kind)&&a.start&&a.end&&a.start<end&&a.end>start);
     const pointsByTime=new Map();
     for(const p of points){
-      if(!['OnDuty','OffDuty'].includes(p.type)||!p.planned||p.planned>now||!queriedAt||p.planned>queriedAt||crossNightReportStatus(input,p,now)||excused.some(a=>a.start<=p.planned&&a.end>=p.planned))continue;
+      if(!['OnDuty','OffDuty'].includes(p.type)||!p.planned||p.planned>now||!queriedAt||p.planned>queriedAt||overnightExemption?.point===p||crossNightReportStatus(input,p,now)||excused.some(a=>a.start<=p.planned&&a.end>=p.planned))continue;
       const key=p.type+'|'+p.planned;
       if(!pointsByTime.has(key))pointsByTime.set(key,{type:p.type,planned:p.planned,unresolved:false});
       const match=matchPoint(p,punches);
@@ -197,7 +209,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   const trip=active.filter(a=>a.kind==='出差');
   result.purposes=trip.map(a=>({id:a.id,start:a.start,end:a.end,...tripPurpose(a.reason,a.detailStatus)}));
   for(const p of result.purposes) if(p.status!=='ok') issues.push(`出差事由${({conflict:'同时命中培训和派驻',permission_denied:'读取权限不足',reason_missing:'字段为空或未找到',detail_missing:'详情缺失'})[p.status]||'未能读取'}`);
-  const exempt = p => active.some(a => ['出差','外出','请假'].includes(a.kind) && a.start<=p.planned && a.end>=p.planned);
+  const exempt = p => overnightExemption?.point===p||active.some(a => ['出差','外出','请假'].includes(a.kind) && a.start<=p.planned && a.end>=p.planned);
   const due=points.filter(p=>p.planned && p.planned<=now);
   const matched=due.map(p=>({point:p,...matchPoint(p,punches)}));
   const reportConfirmed=matched.some(m=>crossNightReportStatus(input,m.point,now)==='confirmed');
@@ -208,7 +220,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   const leaves=active.filter(a=>a.kind==='请假');
   const outs=active.filter(a=>a.kind==='外出'&&!carry.has(a));
   const on=points.filter(p=>p.type==='OnDuty' && p.planned), off=points.filter(p=>p.type==='OffDuty' && p.planned);
-  if(on.length && off.length && !notDue && matched.length===points.length && matched.every(m=>m.actual||crossNightReportStatus(input,m.point,now)==='confirmed') && !conflicts && !leaves.length && !input.identityIssue && !input.rest){
+  if(on.length && off.length && !notDue && matched.length===points.length && matched.every(m=>m.actual||overnightExemption?.point===m.point||crossNightReportStatus(input,m.point,now)==='confirmed') && !conflicts && !leaves.length && !input.identityIssue && !input.rest){
     result.shift=plannedShift(points);
     const coveredEarly=new Map();
     const uncoveredEarly=new Set();
@@ -225,7 +237,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
     if(abnormal.length===1) return finish(abnormal[0],'有效打卡返回异常；班次单独保留');
     const approvedKinds=unique([...coveredEarly.keys()].filter(explained).map(p=>coveredEarly.get(p)));
     if(approvedKinds.length)return finish(result.shift,`${approvedKinds.join('、')}审批覆盖实际下班至计划下班时段，早退已由审批解释`);
-    return finish(result.shift,reportConfirmed?'跨夜下班点按钉钉考勤报表复核，当班无未解释异常':outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
+    return finish(result.shift,overnightExemption?'次日出差审批覆盖跨夜班次计划下班点':reportConfirmed?'跨夜下班点按钉钉考勤报表复核，当班无未解释异常':outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
   }
   if(conflicts || input.identityIssue){issues.push('打卡配对或人员身份冲突');return finish('待核对','存在无法自动解决的冲突');}
   const queriedAt=stamp(sourceReadAt);

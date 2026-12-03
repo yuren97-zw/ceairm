@@ -361,3 +361,36 @@ test('single cap invalidates cached monthly and self snapshots, preserves facts 
  assert.equal(tables.length,11);const html=exportHtml(snapshot);assert.match(html,/accumulationExplanation/);assert.match(html,/"rawSeconds":8400/);
  assert.deepEqual(f.db.prepare('select * from attendance_days').all(),before);assert.equal(f.calls,0);f.db.close();
 });
+
+test('next-day business travel excuses an overnight down-punch across a month boundary and refreshes when revoked',()=>{
+ const f=fixture();
+ const date='2026-09-30',next='2026-10-01';
+ const on=Date.parse(date+'T19:40:00+08:00'),off=Date.parse(next+'T08:30:00+08:00');
+ const input={date,covered:true,points:[{type:'OnDuty',planned:on,planId:'on'},{type:'OffDuty',planned:off,planId:'off'}],punches:[{type:'OnDuty',planned:on,planId:'on',actual:on,source:'USER',timeResult:'Normal'}],approvals:[]};
+ const approval={id:'trip-next-day',kind:'出差',approved:true,detailStatus:'ok',reason:'培训',start:Date.parse(next+'T02:05:00+08:00'),end:Date.parse(next+'T16:00:00+08:00')};
+ const following={date:next,covered:true,rest:true,points:[],punches:[],approvals:[approval]};
+ const save=f.db.prepare('insert into attendance_days values(?,?,?,?,?,?,?)');
+ save.run('p1',date,JSON.stringify(input),'{}','night','2026-10-02T00:00:00Z','fixture');
+ save.run('p1',next,JSON.stringify(following),'{}','trip','2026-10-02T00:00:00Z','fixture');
+ const filters={personId:'p1',month:'2026-09'};
+ const day=()=>f.service.snapshot(reader,filters).people[0].days.at(-1);
+ assert.equal(day().category,'夜班');
+ assert.equal(day().punchDetails[1].status,'审批免打卡');
+ assert.match(day().punchDetails[1].reason,/02:05:00.*16:00:00/);
+ assert.equal(day().punchDetails[1].actual,null);
+ assert.equal(day().overtime.seconds,null);
+ assert.deepEqual(day().missingPunchPoints,[]);
+ assert.ok(!f.service.selfDetails(reader,'issues','2026-09').days.some(d=>d.date===date));
+ assert.equal(f.service.snapshot(reader,{...filters,month:'2026-10'}).people[0].days[0].category,'培训');
+ const update=(change,hash)=>{
+  f.db.prepare('update attendance_days set input_json=?,source_hash=? where person_id=? and work_date=?')
+   .run(JSON.stringify({...following,approvals:[{...approval,...change}]}),hash,'p1',next);
+  f.service.hybrid.setState('dataVersion',hash);
+ };
+ update({start:Date.parse(next+'T09:00:00+08:00')},'late-trip');
+ assert.equal(day().category,'缺卡');
+ update({revoked:true},'revoked-trip');
+ assert.equal(day().category,'缺卡');
+ assert.ok(f.service.selfDetails(reader,'issues','2026-09').days.some(d=>d.date===date));
+ f.service.stop();f.db.close();
+});

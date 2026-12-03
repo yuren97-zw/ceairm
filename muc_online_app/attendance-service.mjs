@@ -292,7 +292,10 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   const person=db.prepare('select department,team,department_ids from attendance_people where user_id=?').get(task.user_id);
   input={...input,organizationSnapshot:person?{department:person.department,team:person.team,departmentIds:parse(person.department_ids,[])}:null};
   const sourceReadAt=db.prepare('select started_at from attendance_task_marks where task_id=?').get(task.id)?.started_at;
-  const result=classifyDay(input,clock(),sourceReadAt,{previousWorkDays:previousWorkDays(task.person_id,task.work_date)});const hash=sourceHash(input),at=iso();
+  const overnight=crossNightOffPoint(input);
+  const nextDate=overnight?dayOf(overnight.planned):null;
+  const nextWorkDay=nextDate?offsetSourceDays(task.person_id,nextDate,nextDate)[0]?.input:null;
+  const result=classifyDay(input,clock(),sourceReadAt,{previousWorkDays:previousWorkDays(task.person_id,task.work_date),nextWorkDay});const hash=sourceHash(input),at=iso();
   tx(()=>{
    const old=db.prepare('select * from attendance_days where person_id=? and work_date=?').get(task.person_id,task.work_date);
    const dataChanged=!old||old.source_hash!==hash;
@@ -535,21 +538,26 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
     const timeClass=date>todayKey?'f'+timeBucket:date===todayKey?'t'+timeBucket:'past';
     const detailFlag=detailLevel!=='summary'?'d':'s';
     const taskError=errors.get(p.personId+'|'+date);
+    const nextDate=new Date(Date.parse(date+'T00:00:00Z')+86400000).toISOString().slice(0,10);
+    const nextKey=p.personId+'|'+nextDate,nextRow=byKey.get(nextKey),nextError=errors.get(nextKey);
+    const nextCovered=nextRow&&(!nextError||nextError.updated_at<nextRow.updated_at);
+    const readNextDay=input=>nextCovered&&crossNightOffPoint(input)?overlay({...parse(nextRow.input_json,{}),date:nextDate}):null;
     const prevHashStr=[1,2,3].map(n=>byKey.get(p.personId+'|'+new Date(Date.parse(date+'T00:00:00Z')-n*86400000).toISOString().slice(0,10))).map(r=>r?r.source_hash:'-').join(',');
     if(date>todayKey&&!row){const memoKey=p.personId+'|'+date+'|F|'+todayKey+'|'+(p.identityIssue||'')+'|'+detailFlag;let day=futureCache.get(memoKey);if(!day){const input={date,covered:false,identityIssue:p.identityIssue};const result=classifyDay(input,at,null,{includePunchDetails:detailLevel!=='summary'});day={...result,input,sourceQueriedAt:null,updatedAt:null,runId:null,syncError:null,stale:false};futureCache.set(memoKey,day);while(futureCache.size>FUTURE_CACHE_MAX)futureCache.delete(futureCache.keys().next().value);}return day;}
-    if(date===todayKey){const memoKey=p.personId+'|'+(p.identityIssue||'')+'|'+detailFlag;let day=todayCache.get(memoKey);if(!day){const input=row?overlay(parse(row.input_json)):{date,covered:false,identityIssue:p.identityIssue};const prevs=[1,2,3].map(n=>byKey.get(p.personId+'|'+new Date(Date.parse(date+'T00:00:00Z')-n*86400000).toISOString().slice(0,10))).filter(Boolean).map(r=>({...parse(r.input_json,{}),date:r.work_date})).map(overlay);const result=classifyDay(input,at,row?.source_queried_at||row?.updated_at,{previousWorkDays:prevs,includePunchDetails:detailLevel!=='summary'});const syncError=taskError && (!row || taskError.updated_at>=row.updated_at)?taskError.error:null;day={...result,input,sourceQueriedAt:row?.source_queried_at||null,updatedAt:row?.updated_at||null,runId:row?.run_id||null,syncError,stale:result.category==='待核实'||!!syncError&&!!row};todayCache.set(memoKey,day);while(todayCache.size>TODAY_CACHE_MAX)todayCache.delete(todayCache.keys().next().value);}return day;}
-    const memoKey=p.personId+'|'+date+'|'+(row?row.source_hash:'nocover')+'|'+prevHashStr+'|'+detailFlag+'|'+(p.identityIssue||'')+'|'+(taskError?taskError.error:'');
+    if(date===todayKey){const memoKey=p.personId+'|'+(p.identityIssue||'')+'|'+detailFlag;let day=todayCache.get(memoKey);if(!day){const input=row?overlay(parse(row.input_json)):{date,covered:false,identityIssue:p.identityIssue};const prevs=[1,2,3].map(n=>byKey.get(p.personId+'|'+new Date(Date.parse(date+'T00:00:00Z')-n*86400000).toISOString().slice(0,10))).filter(Boolean).map(r=>({...parse(r.input_json,{}),date:r.work_date})).map(overlay);const result=classifyDay(input,at,row?.source_queried_at||row?.updated_at,{previousWorkDays:prevs,nextWorkDay:readNextDay(input),includePunchDetails:detailLevel!=='summary'});const syncError=taskError && (!row || taskError.updated_at>=row.updated_at)?taskError.error:null;day={...result,input,sourceQueriedAt:row?.source_queried_at||null,updatedAt:row?.updated_at||null,runId:row?.run_id||null,syncError,stale:result.category==='待核实'||!!syncError&&!!row};todayCache.set(memoKey,day);while(todayCache.size>TODAY_CACHE_MAX)todayCache.delete(todayCache.keys().next().value);}return day;}
+    const memoKey=p.personId+'|'+date+'|'+(row?row.source_hash:'nocover')+'|'+prevHashStr+'|'+(nextCovered?nextRow.source_hash:'-')+'|'+detailFlag+'|'+(p.identityIssue||'')+'|'+(taskError?taskError.error:'');
     const hit=classifyCache.get(memoKey);
     // 命中后校验该日各审批引用的事由行签名：事由缓存变化仅使引用它的格子重算，不影响全月。
-    if(hit){const sigs=daySigs.get(hit);const hitApprovals=hit.input.approvals||[];if(sigs&&hitApprovals.length===sigs.length&&hitApprovals.every((a,i)=>(rowSigMap.get(a.id)||'raw')===sigs[i])){if(process.env.DEBUG_CLASSIFY)console.error('[hit]',memoKey);return hit;}}
+    if(hit){const sigs=daySigs.get(hit);if(sigs&&sigs.every(([id,sig])=>(rowSigMap.get(id)||'raw')===sig)){if(process.env.DEBUG_CLASSIFY)console.error('[hit]',memoKey);return hit;}}
     if(process.env.DEBUG_CLASSIFY)console.error('[miss]',memoKey);
     const input=row?overlay(parse(row.input_json)):{date,covered:false,identityIssue:p.identityIssue};
     const prevs=[1,2,3].map(n=>byKey.get(p.personId+'|'+new Date(Date.parse(date+'T00:00:00Z')-n*86400000).toISOString().slice(0,10))).filter(Boolean).map(r=>({...parse(r.input_json,{}),date:r.work_date})).map(overlay);
-    const result=classifyDay(input,at,row?.source_queried_at||row?.updated_at,{previousWorkDays:prevs,includePunchDetails:detailLevel!=='summary'});
+    const nextWorkDay=readNextDay(input);
+    const result=classifyDay(input,at,row?.source_queried_at||row?.updated_at,{previousWorkDays:prevs,nextWorkDay,includePunchDetails:detailLevel!=='summary'});
     const syncError=taskError && (!row || taskError.updated_at>=row.updated_at)?taskError.error:null;
     const day={...result,input,sourceQueriedAt:row?.source_queried_at||null,updatedAt:row?.updated_at||null,runId:row?.run_id||null,syncError,stale:result.category==='待核实'||!!syncError&&!!row};
     classifyCache.set(memoKey,day);
-    daySigs.set(day,(input.approvals||[]).map(a=>rowSigMap.get(a.id)||'raw'));
+    daySigs.set(day,[...(input.approvals||[]),...(nextWorkDay?.approvals||[])].map(a=>[a.id,rowSigMap.get(a.id)||'raw']));
     while(classifyCache.size>CLASSIFY_CACHE_MAX)classifyCache.delete(classifyCache.keys().next().value);
     return day;
    };
@@ -638,8 +646,10 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   requireActionScope(user,'attendance.read',user.personId);
   const today=dayOf(clock()),month=kind==='issues'&&issueMonth?issueMonth:today.slice(0,7),dates=kind==='schedule'?datesBetween(new Date(Date.parse(today+'T00:00:00Z')-3*86400000).toISOString().slice(0,10),new Date(Date.parse(today+'T00:00:00Z')+3*86400000).toISOString().slice(0,10)):monthDates(month);
   const from=new Date(Date.parse(dates[0]+'T00:00:00Z')-3*86400000).toISOString().slice(0,10);
-  const sources=offsetSourceDays(user.personId,from,dates.at(-1));
-  const days=sources.filter(d=>dates.includes(d.date)).map(d=>({...classifyDay(d.input,clock(),d.sourceReadAt,{previousWorkDays:sources.filter(p=>p.date<d.date&&p.date>=new Date(Date.parse(d.date+'T00:00:00Z')-3*86400000).toISOString().slice(0,10)).map(p=>p.input)}),input:d.input,eligibility:resolveOffsetFacts(user.personId,d.input,{now:clock(),sourceReadAt:d.sourceReadAt})}));
+  const through=new Date(Date.parse(dates.at(-1)+'T00:00:00Z')+86400000).toISOString().slice(0,10);
+  const sources=offsetSourceDays(user.personId,from,through);
+  const sourceByDate=new Map(sources.map(source=>[source.date,source.input]));
+  const days=sources.filter(d=>dates.includes(d.date)).map(d=>({...classifyDay(d.input,clock(),d.sourceReadAt,{nextWorkDay:sourceByDate.get(new Date(Date.parse(d.date+'T00:00:00Z')+86400000).toISOString().slice(0,10)),previousWorkDays:sources.filter(p=>p.date<d.date&&p.date>=new Date(Date.parse(d.date+'T00:00:00Z')-3*86400000).toISOString().slice(0,10)).map(p=>p.input)}),input:d.input,eligibility:resolveOffsetFacts(user.personId,d.input,{now:clock(),sourceReadAt:d.sourceReadAt})}));
   return {status:'ready',personId:user.personId,month,dates,days:kind==='issues'?days.filter(attendanceExceptionDay):days,note:kind==='issues'?'原始考勤与抵消处理结果分别显示，原始记录保留。':''};
  }
  function selfSummary(user){
