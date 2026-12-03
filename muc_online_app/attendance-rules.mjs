@@ -1,6 +1,6 @@
 import {attendanceCategoryAllowed} from './public/attendance-presentation.mjs';
 // Canonical attendance model: timestamps are milliseconds, work dates are Asia/Shanghai.
-export const RULE_VERSION = 'attendance-api-1.10';
+export const RULE_VERSION = 'attendance-api-1.11';
 const workDateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
 export const dayOf=value=>{const date=new Date(value);return Number.isNaN(date.getTime())?'Invalid Date':workDateFormatter.format(date);};
 export const stamp = value => {
@@ -88,7 +88,7 @@ export function describePunches(input, now=Date.now(), overnightExemption=null) 
       status='审批免打卡';
       const {start,end}=overnightExemption.approval;
       const local=value=>new Date(value).toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'});
-      reason='已批准出差审批（'+local(start)+' 至 '+local(end)+'）覆盖计划下班点';
+      reason='次日上午有已批准出差（'+local(start)+' 至 '+local(end)+'），夜班下班免打卡';
     }
     else if(crossNightReportStatus(input,point,now)==='confirmed'){status='钉钉报表确认';reason='钉钉考勤报表下班1结果：'+input.crossNightReport.pointResult+'；下班缺卡次数为0';}
     else if(exempt){status='审批免打卡';reason='有效审批覆盖该计划打卡点';}
@@ -144,8 +144,10 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
   const issues=[];
   const next=context.nextWorkDay;
   const overnightPoint=next?.covered&&!next.identityIssue?crossNightOffPoint(input):null;
-  const overnightApproval=overnightPoint&&next.date===dayOf(overnightPoint.planned)&&overnightPoint.planned<=now
-    ?(next.approvals||[]).find(a=>a.kind==='出差'&&a.approved&&!a.revoked&&a.start&&a.end&&a.start<=overnightPoint.planned&&a.end>=overnightPoint.planned)
+  const morningStart=overnightPoint?Date.parse(next.date+'T00:00:00+08:00'):NaN;
+  const noon=morningStart+12*3600000;
+  const overnightApproval=overnightPoint&&overnightPoint.planned>=morningStart&&overnightPoint.planned<noon&&overnightPoint.planned<=now
+    ?(next.approvals||[]).find(a=>a.kind==='出差'&&a.approved&&!a.revoked&&a.start&&a.end>a.start&&a.start<noon&&a.end>morningStart)
     :null;
   const overnightExemption=overnightApproval?{point:overnightPoint,approval:overnightApproval}:null;
   const result={date,category:'待核对',shift:null,purposes:[],issues,reason:'',punchDetails:context.includePunchDetails===false?[]:describePunches(input,now,overnightExemption),overtime:calculateOvertime(input,now),ruleVersion:RULE_VERSION};
@@ -237,7 +239,7 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
     if(abnormal.length===1) return finish(abnormal[0],'有效打卡返回异常；班次单独保留');
     const approvedKinds=unique([...coveredEarly.keys()].filter(explained).map(p=>coveredEarly.get(p)));
     if(approvedKinds.length)return finish(result.shift,`${approvedKinds.join('、')}审批覆盖实际下班至计划下班时段，早退已由审批解释`);
-    return finish(result.shift,overnightExemption?'次日出差审批覆盖跨夜班次计划下班点':reportConfirmed?'跨夜下班点按钉钉考勤报表复核，当班无未解释异常':outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
+    return finish(result.shift,overnightExemption?'次日上午有已批准出差，夜班下班免打卡':reportConfirmed?'跨夜下班点按钉钉考勤报表复核，当班无未解释异常':outs.length?'排班及有效上下班打卡完整，班次优先于外出审批；审批保留为依据':'排班及有效上下班打卡完整，班次优先于出差用途');
   }
   if(conflicts || input.identityIssue){issues.push('打卡配对或人员身份冲突');return finish('待核对','存在无法自动解决的冲突');}
   const queriedAt=stamp(sourceReadAt);
