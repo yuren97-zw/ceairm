@@ -1,5 +1,12 @@
 export const attendanceExcludedCategories=['新冠关爱假','公休假（2025年度延长）'];
 export const attendanceCategoryAllowed=name=>!attendanceExcludedCategories.includes(String(name??'').trim());
+export function missingRecordFilters(rows,{query='',department='',team='',status='',count=''}={}) {
+ const keyword=query.trim().toLowerCase();
+ return rows.filter(row=>(!keyword||[row.name,row.employeeNo].some(value=>String(value??'').toLowerCase().includes(keyword)))
+  &&(!department||row.department===department)&&(!team||row.team===team)
+  &&(!status||row.status===status)
+  &&(!count||row.current&&(count==='original'||(count==='offset'?row.status==='offset':row.status!=='offset'))));
+}
 export const attendanceTones={
  day:{key:'day',foreground:'#15566c',background:'#cdeaf5'},
  night:{key:'night',foreground:'#344b82',background:'#d5dcf2'},

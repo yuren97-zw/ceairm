@@ -1,4 +1,4 @@
-import {accumulationExplanation,missingPunchColumns,missingPunchTones,attendanceOffsetResult,attendanceRemainingIssueDay} from './attendance-presentation.mjs';
+import {accumulationExplanation,missingPunchColumns,missingPunchTones,attendanceOffsetResult,attendanceRemainingIssueDay,missingRecordFilters} from './attendance-presentation.mjs';
 import {approvalDisplayCount,approvalPlanDot,approvalPlansHtml,approvalDayPlansHtml} from './attendance-approval-plan-view.mjs';
 import {attendanceCategoryAllowed,attendanceCategoryBadge,ensureAttendanceBadgeStyles,attendanceIssueDay,attendanceProcessingCells,attendanceTone,attendanceAbnormal,legalLeaveCategories,punchSummary,attendanceRawStatus,attendanceNeighborDays,attendanceCategorySelection,attendanceMatchesCategories,attendanceLeaveCatalogText,attendanceOrderedCategories} from './attendance-presentation.mjs';
 export const attendanceEscape=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -32,6 +32,7 @@ export function mountAttendanceView(host,data,options={}){
  let leaveView=null,renderedTab=null;
  const guardedDialogs=new WeakSet();
  let overviewPending=null,overviewError='',detailSequence=0;
+ let missingRecords=null,missingPending=false,missingError='',shownMissing=[];
  const personDetails=new Map();
  ui.pageSize=[20,50,100].includes(ui.pageSize)?ui.pageSize:20;
  const canManage=!!savedDisplay.canManage&&!options.offline;
@@ -113,7 +114,7 @@ export function mountAttendanceView(host,data,options={}){
  }
  function render({preserveTableScroll=false,resultsOnly=false}={}){
   if(destroyed)return;
-  closeDialog();leaveView?.destroy();leaveView=null;host.classList?.toggle('att-leave-active',ui.tab==='leave');host.classList?.toggle('att-issues-active',ui.tab==='issues');host.classList?.toggle('att-main-list-active',['summary','matrix','person','issues','leave'].includes(ui.tab));
+  closeDialog();leaveView?.destroy();leaveView=null;host.classList?.toggle('att-leave-active',ui.tab==='leave');host.classList?.toggle('att-issues-active',ui.tab==='issues');host.classList?.toggle('att-main-list-active',['summary','matrix','person','issues','leave','missing-records'].includes(ui.tab));
   const active=host.ownerDocument.activeElement,queryFocused=active?.matches('[data-filter="query"]')||restoreQuery,selection=restoreQuery?ui.querySelection:queryFocused?[active.selectionStart,active.selectionEnd]:null;restoreQuery=false;
   resultsOnly=ui.tab!=='leave'&&renderedTab===ui.tab&&!!host.querySelector('#attContent')&&(resultsOnly||queryFocused);
   const columnFocus=active?.dataset?.column, bulkFocus=active?.dataset?.columnsAction;
@@ -122,13 +123,14 @@ export function mountAttendanceView(host,data,options={}){
   const size=ui.tab==='summary'?ui.pageSize:30;
   const ps=filtered(),pageCount=Math.max(1,Math.ceil(ps.length/size));ui.page=Math.min(ui.page,ui.tab==='issues'?Math.max(1,Math.ceil(issueRows(ps).length/100)):pageCount);const paged=ps.slice((ui.page-1)*size,ui.page*size),issues=issueRows(ps),computed=ps.filter(p=>p.overtimeSeconds!==null&&p.overtimeSeconds!==undefined),total=computed.length?computed.reduce((s,p)=>s+p.overtimeSeconds,0):null;
   const status=options.status;
-  const needsDetails=data.detailLevel==='summary'&&!['summary','sync','leave'].includes(ui.tab);
+  const missingTab=ui.tab==='missing-records';
+  const needsDetails=data.detailLevel==='summary'&&!['summary','sync','leave','missing-records'].includes(ui.tab);
   const catalog=data.leaveTypes||status?.leaveTypes;
-  const tabs=[...(options.canStats===false?[]:[['summary','人员统计']]),['matrix','逐日总览'],['person','个人明细'],['issues','异常核对'],...(options.onLeaves&&options.canStats!==false?[['leave','假期']]:[]),...(!options.offline?[['sync','同步状态']]:[])];
+  const tabs=[...(options.canStats===false?[]:[['summary','人员统计']]),['matrix','逐日总览'],['person','个人明细'],['issues','异常核对'],...(options.onLoadMissingRecords?[['missing-records','缺卡抵消记录']]:[]),...(options.onLeaves&&options.canStats!==false?[['leave','假期']]:[]),...(!options.offline?[['sync','同步状态']]:[])];
   // 数据口径与同步说明仅在线上版本的「同步状态」页签展示；只读快照无页签，保持完整可见。
   const showSyncNotes=options.offline||ui.tab==='sync';
   const catalogNote=options.offline||catalog?.status!=='ready'?attendanceLeaveCatalogText(catalog):'';
-  const cardsMarkup=options.canStats===false?'':`<div class="att-cards"><div><small>当前人员</small><strong>${ps.length}<em>人</em></strong></div><div><small>累计时间<span class="att-metric-context">（下班后）</span></small><strong>${duration(total)}</strong></div><div><small>无法计算</small><strong>${ps.reduce((n,p)=>n+(p.uncomputableDays||0),0)}<em>人日</em></strong></div><div><small>异常核对</small><strong>${data.detailLevel==='summary'?ps.reduce((n,p)=>n+(p.issueCount||0),0):issueRows(ps,true).length}<em>人日</em></strong></div></div>`;
+  const cardsMarkup=missingTab||options.canStats===false?'':`<div class="att-cards"><div><small>当前人员</small><strong>${ps.length}<em>人</em></strong></div><div><small>累计时间<span class="att-metric-context">（下班后）</span></small><strong>${duration(total)}</strong></div><div><small>无法计算</small><strong>${ps.reduce((n,p)=>n+(p.uncomputableDays||0),0)}<em>人日</em></strong></div><div><small>异常核对</small><strong>${data.detailLevel==='summary'?ps.reduce((n,p)=>n+(p.issueCount||0),0):issueRows(ps,true).length}<em>人日</em></strong></div></div>`;
   if(!resultsOnly){
   host.innerHTML=`<div class="att-head"><div class="att-title"><h1>考勤管理</h1><span class="att-month">${esc(data.month)}</span></div><div class="att-actions">${options.offline?'':`<div class="att-period-actions"><label><span class="att-sr-only">统计月份</span><input type="month" min="2026-09" value="${data.month}" data-month></label>${options.canSync?'<button data-sync class="att-primary">同步本月</button>':''}</div>`}<div class="att-export-actions">${options.canExport?'<button data-export="xlsx">导出Excel</button><button data-export="html">只读HTML</button>':''}${options.canOffsetSettings?'<button type="button" data-offset-settings>月兑换规则</button>':''}</div></div></div>
   ${showSyncNotes?`<div class="att-note">${options.offline?`${esc(data.historyWarning)}<br>${esc(data.overtimeNote)}<br>`:''}最近数据同步：${esc(time(data.lastSyncedAt))}；${options.offline?'快照生成':'本次读取'}：${esc(time(data.generatedAt))}${options.offline?`${data.exportedAt?`；本次导出：${esc(time(data.exportedAt))}`:''}；导出范围：${esc(data.exportScope)}，筛选：${esc(JSON.stringify(data.filters||{}))}`:''}</div>`:''}
@@ -137,11 +139,12 @@ export function mountAttendanceView(host,data,options={}){
   ${!options.offline&&status&&!status.configuration.configured?'<div class="att-note att-warning">钉钉应用待配置，当前未启用真实数据同步。由管理员配置后，可回补2026年9月起数据。</div>':''}
   <div class="att-filters"><label><span class="att-sr-only">姓名／工号</span><input data-filter="query" type="search" value="${esc(ui.queryDraft)}" placeholder="搜索姓名／工号"></label>${select('department',[...new Set(data.people.map(p=>p.department))].filter(Boolean),ui.department,'部门')}${select('team',[...new Set(data.people.map(p=>p.team))].filter(Boolean),ui.team,'班组')}<button data-clear>清除筛选</button></div>
   ${cardsMarkup}
-  <nav class="att-tabs" aria-label="考勤视图">${tabs.map(([k,l])=>`<button data-tab="${k}" class="${ui.tab===k?'active':''}" aria-current="${ui.tab===k?'page':'false'}">${l}</button>`).join('')}</nav>${legend}<section class="att-panel" id="attContent"></section><div class="att-message" role="status" aria-live="polite"></div><dialog class="att-dialog"></dialog>`;
+  <nav class="att-tabs" aria-label="考勤视图">${tabs.map(([k,l])=>`<button data-tab="${k}" class="${ui.tab===k?'active':''}" aria-current="${ui.tab===k?'page':'false'}">${l}</button>`).join('')}</nav>${missingTab?'':legend}<section class="att-panel" id="attContent"></section><div class="att-message" role="status" aria-live="polite"></div><dialog class="att-dialog"></dialog>`;
   renderedTab=ui.tab;
   }else{const cards=host.querySelector('.att-cards');if(cards)cards.outerHTML=cardsMarkup;}
   const content=host.querySelector('#attContent');
-  if(needsDetails)content.innerHTML=`<p role="status">${esc(overviewError||'正在读取考勤明细…')}</p>${overviewError?'<button data-retry-details>重试明细</button>':''}`;
+  if(missingTab)renderMissingRecords(content);
+  else if(needsDetails)content.innerHTML=`<p role="status">${esc(overviewError||'正在读取考勤明细…')}</p>${overviewError?'<button data-retry-details>重试明细</button>':''}`;
   else if(ui.tab==='leave'){content.dataset.leaveRoot='true';leaveView=options.onLeaves(content,{...(ui.leaveState||{}),query:ui.queryDraft,department:ui.department,team:ui.team},state=>{ui.leaveState=state;ui.query=state.query;ui.queryDraft=state.query;ui.department=state.department;ui.team=state.team;const hidden=host.querySelector('[data-filter="query"]');if(hidden)hidden.value=state.query;},dialog);}
   else if(ui.tab==='summary'){
    const pointCounts=data.people.some(p=>p.missingPunchCounts)||data.offsetVersion!==undefined;
@@ -198,6 +201,79 @@ export function mountAttendanceView(host,data,options={}){
   if(columnFocus){const target=[...host.querySelectorAll('[data-column]')].find(el=>el.dataset.column===columnFocus);target?.focus({preventScroll:true});}
   if(bulkFocus)host.querySelector(`[data-columns-action="${bulkFocus}"]`)?.focus({preventScroll:true});
   if(needsDetails&&!overviewPending&&!overviewError&&options.onLoadOverview)void loadOverview();
+ }
+ async function loadMissingRecords(){
+  if(missingPending||destroyed)return;
+  missingPending=true;missingError='';
+  try{missingRecords=await options.onLoadMissingRecords();}
+  catch(error){missingError=error.message;if(error.status===401)options.onAuthExpired?.(error);}
+  finally{missingPending=false;if(!destroyed&&ui.tab==='missing-records')render({resultsOnly:true});}
+ }
+ function renderMissingRecords(content){
+  if(!missingRecords){
+   content.innerHTML=missingError?`<p role="status">${esc(missingError)}</p><button data-missing-retry>重新读取</button>`:'<p role="status">正在读取缺卡抵消记录…</p>';
+   if(!missingError&&!missingPending)void loadMissingRecords();
+   return;
+  }
+  const {rows,statuses}=missingRecords;
+  for(const [field,label] of [['department','部门'],['team','班组']]){
+   const control=host.querySelector(`[data-filter="${field}"]`);
+   const values=[...new Set([...rows.map(row=>row[field]),ui[field]].filter(Boolean))];
+   if(control&&(control.value!==ui[field]||JSON.stringify([...control.options].slice(1).map(option=>option.value))!==JSON.stringify(values))){
+    control.innerHTML=`<option value="">${label}：全部</option>`+values.map(value=>`<option value="${esc(value)}">${esc(value)}</option>`).join('');
+    control.value=ui[field];
+   }
+  }
+  const scoped=missingRecordFilters(rows,{query:ui.query,department:ui.department,team:ui.team});
+  const totals={original:0,offset:0,remaining:0};
+  for(const row of scoped)if(row.current){totals.original++;totals[row.status==='offset'?'offset':'remaining']++;}
+  shownMissing=missingRecordFilters(scoped,{status:ui.missingStatus,count:ui.missingCount});
+  const entries=shownMissing.map((row,index)=>({row,index}));
+  const groups=[['followUp','待跟进',entries.filter(({row})=>['pending','unrequested'].includes(row.status))],
+   ['history','处理记录',entries.filter(({row})=>!['pending','unrequested'].includes(row.status))]];
+  const table=(group,label,records)=>{
+   const totalPages=Math.max(1,Math.ceil(records.length/ui.pageSize));
+   const pages=ui.missingPages||={},page=pages[group]=Math.min(pages[group]||1,totalPages);
+   const body=records.slice((page-1)*ui.pageSize,page*ui.pageSize).map(({row,index})=>{
+    const tone=row.status==='offset'?'休息':row.status==='pending'?'待核对':row.status==='unrequested'?'缺卡':'未同步';
+    return [esc(row.date),`${esc(row.name)}<small>${esc(row.employeeNo)} · ${esc(row.team||'—')}</small>`,
+     `${row.type==='OnDuty'?'上班缺卡':'下班缺卡'}<small>${esc(row.shift||'—')} · ${esc(time(row.planned))}</small>`,
+     `<span class="att-tag att-tone" style="${toneStyle(attendanceTone(tone,leaves))}">${esc(statuses[row.status])}</span>${row.followUp?`<small>${esc(row.followUp)}</small>`:''}`,
+     `${esc(row.approver||'—')}${row.submittedAt?`<small>${esc(time(row.status==='pending'?row.submittedAt:row.updatedAt))}</small>`:''}`,
+     `<button data-missing-detail="${index}" aria-label="${esc('查看'+row.name+' '+row.date+'缺卡详情')}">查看</button>`];
+   });
+   const pageControls=totalPages===1?'':`<div class="att-pagination"><span>${page} / ${totalPages}</span><div class="att-pagination-actions">
+    <button data-missing-page="${group}" data-direction="-1" ${page===1?'disabled':''}>上一页</button><button data-missing-page="${group}" data-direction="1" ${page===totalPages?'disabled':''}>下一页</button></div></div>`;
+   return `<section class="att-missing-group"><h3>${label} <small>${records.length} 条</small></h3>${records.length?rowsTable(['归属工作日','姓名／工号','缺卡事项','处理状态','审批人／时间','详情'],body)+pageControls:'<p>暂无符合条件的记录</p>'}</section>`;
+  };
+  content.innerHTML=`<div class="att-missing-counts" aria-label="月度缺卡统计">${missingPunchColumns.map(([label,count])=>
+   `<button data-missing-metric="${count}" aria-pressed="${ui.missingCount===count}">${label.replace('（次）','')} <strong>${totals[count]}</strong> 次</button>`).join('')}</div>
+   <div class="att-missing-tools"><label>处理状态 <select data-missing-status><option value="">全部</option>${Object.entries(statuses).map(([key,label])=>
+    `<option value="${key}" ${ui.missingStatus===key?'selected':''}>${esc(label)}</option>`).join('')}</select></label>
+   ${ui.missingCount?'<button data-missing-metric="">清除次数筛选</button>':''}${options.onMissingExport?'<button data-missing-export>导出缺卡抵消记录</button>':''}</div>
+   ${groups.map(group=>table(...group)).join('')}`;
+ }
+ async function showMissingRecord(row){
+  if(!row)return;
+  const caption=`${row.name} · ${row.date} · ${row.type==='OnDuty'?'上班缺卡':'下班缺卡'}`;
+  const base=`<p>${esc(missingRecords.statuses[row.status])} · 计划打卡 ${esc(time(row.planned))}</p>${row.actual?`<p>有效实际打卡 · ${esc(time(row.actual))}</p>`:''}${row.followUp?`<p>${esc(row.followUp)}</p>`:''}`;
+  const correction=row.status==='corrected'&&row.updatedAt?`<p>源记录已更正 · ${esc(time(row.updatedAt))}</p>`:'';
+  dialog(caption,base+(row.hasHistory?'<p role="status">正在读取处理记录…</p>':'<p>暂无申请记录</p>'+correction));
+  if(!row.hasHistory)return;
+  const seq=++detailSequence;
+  try{
+   const {attempts}=await options.onMissingHistory(row);
+   if(destroyed||seq!==detailSequence||!host.querySelector('dialog')?.open)return;
+   const history=attempts.map(attempt=>`<section class="att-missing-attempt"><h3>${esc(attempt.status==='approved'?'审批通过':missingRecords.statuses[attempt.status])} · ${esc(time(attempt.submittedAt))}</h3>
+    ${attempt.approver?`<p>审批人：${esc(attempt.approver)}</p>`:''}
+    ${attempt.note?`<p>申请说明：${esc(attempt.note)}</p>`:''}${attempt.reason?`<p>审批意见：${esc(attempt.reason)}</p>`:''}
+    ${attempt.activity.length?`<ul>${attempt.activity.map(entry=>`<li>${esc(time(entry.at))} · ${esc(entry.label)}${entry.actor?' · '+esc(entry.actor):''}</li>`).join('')}</ul>`:''}</section>`).join('');
+   dialog(caption,base+history+correction);
+  }catch(error){
+   if(destroyed||seq!==detailSequence||!host.querySelector('dialog')?.open)return;
+   if(error.status===401)options.onAuthExpired?.(error);
+   else dialog(caption,base+`<p role="status">${esc(error.message)}</p>`);
+  }
  }
  function releaseBackground(){
   if(!scrollLock)return;
@@ -266,11 +342,35 @@ export function mountAttendanceView(host,data,options={}){
    return;
   }
   if(b.hasAttribute('data-close')){closeDialog();return;}
+  if(b.hasAttribute('data-missing-retry')){b.disabled=true;await loadMissingRecords();return;}
+  if(b.dataset.missingDetail!==undefined){await showMissingRecord(shownMissing[Number(b.dataset.missingDetail)]);return;}
+  if(b.dataset.missingMetric!==undefined){
+   ui.missingCount=ui.missingCount===b.dataset.missingMetric?'':b.dataset.missingMetric;
+   ui.missingStatus='';ui.missingPages={};
+   render({resultsOnly:true});
+   host.querySelector(`[data-missing-metric="${b.dataset.missingMetric||'original'}"]`)?.focus({preventScroll:true});
+   return;
+  }
+  if(b.dataset.missingPage){
+   const group=b.dataset.missingPage,direction=Number(b.dataset.direction);
+   ui.missingPages[group]=Math.max(1,(ui.missingPages[group]||1)+direction);
+   render({resultsOnly:true});
+   const next=host.querySelector(`[data-missing-page="${group}"][data-direction="${direction}"]:not(:disabled)`)
+    ||host.querySelector(`[data-missing-page="${group}"]:not(:disabled)`);
+   next?.focus({preventScroll:true});return;
+  }
+  if(b.hasAttribute('data-missing-export')){
+   b.disabled=true;
+   try{await options.onMissingExport({query:ui.queryDraft,department:ui.department,team:ui.team,status:ui.missingStatus||'',count:ui.missingCount||''});}
+   catch(error){if(error.status===401)options.onAuthExpired?.(error);else if(!destroyed)dialog('导出失败',`<p>${esc(error.message)}</p>`);}
+   finally{if(b.isConnected)b.disabled=false;}
+   return;
+  }
   if(b.hasAttribute('data-retry-details')){await loadOverview();return;}
   if(b.dataset.tab){ui.tab=b.dataset.tab;ui.page=1;render();return;}
   if(b.dataset.person){ui.personId=b.dataset.person;ui.tab='person';render();return;}
   if(b.dataset.page){ui.page=Math.max(1,ui.page+Number(b.dataset.page));render();return;}
-  if(b.hasAttribute('data-clear')){clearTimeout(queryTimer);composing=false;ui={...ui,query:'',queryDraft:'',department:'',team:'',personId:'',page:1};const query=host.querySelector('[data-filter="query"]');if(query)query.value='';for(const el of host.querySelectorAll('[data-filter]'))el.value='';render({resultsOnly:true});return;}
+  if(b.hasAttribute('data-clear')){clearTimeout(queryTimer);composing=false;ui={...ui,query:'',queryDraft:'',department:'',team:'',personId:'',page:1,missingPages:{},missingStatus:'',missingCount:''};const query=host.querySelector('[data-filter="query"]');if(query)query.value='';for(const el of host.querySelectorAll('[data-filter]'))el.value='';render({resultsOnly:true});return;}
   if(b.dataset.toggleResolved!==undefined){ui.showResolved=!ui.showResolved;ui.page=1;render();return;}
   if(b.dataset.day||b.dataset.count||b.dataset.missingCount){
    const [id,value]=(b.dataset.day||b.dataset.count||b.dataset.missingCount).split('|'),base=data.people.find(p=>p.personId===id);if(!base)return;
@@ -306,11 +406,12 @@ export function mountAttendanceView(host,data,options={}){
   const el=event.target;
   if(el.hasAttribute('data-page-size')){const size=Number(el.value);if([20,50,100].includes(size)){ui.pageSize=size;ui.page=1;render({preserveTableScroll:true});host.querySelector('[data-page-size]')?.focus({preventScroll:true});}return;}
   if(el.hasAttribute('data-month')){options.onMonth?.(el.value);return;}
+  if(el.hasAttribute('data-missing-status')){ui.missingStatus=el.value;ui.missingPages={};render({resultsOnly:true});host.querySelector('[data-missing-status]')?.focus({preventScroll:true});return;}
   if(el.dataset.filter==='query')return;
-  if(el.dataset.filter){ui[el.dataset.filter]=el.value;ui.personId='';ui.page=1;render({resultsOnly:true});return;}
+  if(el.dataset.filter){ui[el.dataset.filter]=el.value;ui.personId='';ui.page=1;ui.missingPages={};render({resultsOnly:true});return;}
   if(el.dataset.column){el.checked?ui.columns.add(el.dataset.column):ui.columns.delete(el.dataset.column);ui.page=1;render({preserveTableScroll:true});return;}
  };
- const applyQuery=()=>{clearTimeout(queryTimer);queryTimer=null;if(destroyed||composing)return;const value=ui.queryDraft;if(value===ui.query)return;ui.query=value;ui.personId='';ui.page=1;render({resultsOnly:true});};
+ const applyQuery=()=>{clearTimeout(queryTimer);queryTimer=null;if(destroyed||composing)return;const value=ui.queryDraft;if(value===ui.query)return;ui.query=value;ui.personId='';ui.page=1;ui.missingPages={};render({resultsOnly:true});};
  const onInput=event=>{if(event.target.dataset.filter!=='query')return;ui.queryDraft=event.target.value;clearTimeout(queryTimer);if(composing||event.isComposing)return;if(!ui.queryDraft)applyQuery();else queryTimer=setTimeout(applyQuery,300);};
  const onCompositionStart=event=>{if(event.target.dataset.filter==='query'){composing=true;clearTimeout(queryTimer);}};
  const onCompositionEnd=event=>{if(event.target.dataset.filter==='query'){composing=false;onInput(event);}};

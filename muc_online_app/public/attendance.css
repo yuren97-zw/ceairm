@@ -132,3 +132,19 @@
  .attendance.att-main-list-active #attContent>.att-compact-identity :is(th,td):first-child{min-width:76px;width:76px;max-width:76px;padding-inline:6px;white-space:normal;overflow-wrap:anywhere}
  .attendance.att-main-list-active #attContent>.att-compact-identity td:first-child .att-link{max-width:100%}
 }
+
+.att-missing-counts,.att-missing-tools{display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;margin:0 0 10px}
+.att-missing-counts button{background:#edf4fa;font-variant-numeric:tabular-nums}
+.att-missing-counts button[aria-pressed="true"]{background:#215477;border-color:#215477;color:#fff}
+.att-missing-tools label{display:flex;align-items:center;gap:6px}
+.att-missing-group+.att-missing-group{margin-top:12px}
+.att-missing-group h3,.att-missing-attempt h3{margin:0 0 6px;font-size:14px}
+.att-missing-group h3 small{margin-inline-start:4px;color:#526a82;font-size:12px;font-weight:400}
+.att-missing-group .att-table th:nth-child(2),.att-missing-group .att-table td:nth-child(2){min-width:92px}
+.att-missing-group .att-table td:nth-child(3){min-width:130px}
+.att-missing-group .att-table td:nth-child(4){min-width:94px}
+.att-missing-group .att-table td:nth-child(5){min-width:112px}
+.att-missing-group .att-pagination{margin-top:6px}
+.att-missing-attempt{border-top:1px solid #dce5ee;padding:8px 0;overflow-wrap:anywhere}
+.att-missing-attempt p{margin:4px 0;white-space:pre-wrap}
+.att-missing-attempt ul{margin:6px 0}
