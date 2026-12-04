@@ -156,5 +156,18 @@ export function createNonroutineFinalization({db,transaction,can,qualifiedAccoun
       recordSync(item,final,user);return view(id,user);
     });
   }
-  return {view,finalize,retry,preview};
+  // Called only by the internal settlement runner. The original approval and
+  // its source remain authoritative. An automatic attempt has its own audit actor.
+  function resumeApproved(id,ready){
+    return transaction(()=>{
+      const item=db.prepare('select * from maintenance_nonroutine_review_cases where id=?').get(id);
+      if(item?.state!=='FINALIZED')return false;
+      const final=db.prepare('select * from maintenance_nonroutine_review_finals where case_id=?').get(id);
+      const channel=db.prepare('select * from maintenance_nonroutine_review_channels where case_id=?').get(id);
+      if(!final||!channel||!['APPROVED_PENDING_SYNC','NEEDS_ATTENTION'].includes(channel.state)||!ready(item,channel))return false;
+      recordSync(item,final,{id:'system:nonroutine-settlement'});
+      return true;
+    });
+  }
+  return {view,finalize,retry,preview,resumeApproved};
 }

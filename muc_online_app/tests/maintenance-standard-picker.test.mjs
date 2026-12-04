@@ -14,14 +14,14 @@ test('candidate drawer renders complete scope, aircraft and version with no auto
   assert.match(html,/data-standard-picker-confirm disabled/);
 });
 
-test('drawer matches parent width, retains context on failure and restores focus after confirmed selection', async t => {
+test('picker sizes independently, retains context on failure and restores focus after confirmed selection', async t => {
   const beforeDocument = globalThis.document, beforeWindow = globalThis.window;
   t.after(() => { globalThis.document = beforeDocument; globalThis.window = beforeWindow; });
   const listeners = {}, confirm = {}, message = {}, radio = {};
   let removed = false, focused = false, opened = false, accepted = false, expectedVersion=3;
   const opener = { isConnected:true,focus(){focused=true;} };
   const dialog = {
-    style:{},setAttribute(){},innerHTML:'',
+    style:{},setAttribute(){},removeAttribute(){},innerHTML:'',
     addEventListener(name,callback){listeners[name]=callback;},
     querySelector(selector){return selector==='[data-standard-picker-confirm]'?confirm:message;},
     querySelectorAll(){return [confirm,radio];},
@@ -30,8 +30,8 @@ test('drawer matches parent width, retains context on failure and restores focus
   };
   globalThis.window={innerWidth:390};
   globalThis.document={activeElement:opener,createElement:()=>dialog,body:{append(){}}};
-  const picker=openStandardCandidatePicker({parent:{getBoundingClientRect:()=>({width:550})},original,candidates,escapeHtml:escape,onSelect:async standard=>{assert.equal(standard.version,expectedVersion);return accepted;}});
-  assert.equal(dialog.style.width,'390px'); assert.equal(opened,true);
+  const picker=openStandardCandidatePicker({parent:{open:true},original,candidates,escapeHtml:escape,onSelect:async standard=>{assert.equal(standard.version,expectedVersion);return accepted;}});
+  assert.equal(dialog.style.width,undefined); assert.equal(opened,true);
   listeners.change({target:{name:'standard-candidate',value:'0'}});
   assert.equal(confirm.disabled,false);
   const event={target:{closest:selector=>selector==='[data-standard-picker-confirm]'?{}:null}};

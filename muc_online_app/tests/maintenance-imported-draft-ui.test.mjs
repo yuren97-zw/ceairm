@@ -5,7 +5,7 @@ import vm from "node:vm";
 
 const app = await fs.readFile(new URL("../public/app.js", import.meta.url), "utf8");
 function renderer(raw, { standardView = true } = {}) {
-  const body = { innerHTML: "", showModal() {}, querySelectorAll: () => [] };
+  const body = { innerHTML: "", showModal() {}, toggleAttribute() {}, querySelectorAll: () => [] };
   const state = { maintenanceWorkReportDraft: null };
   const context = vm.createContext({
     state, Map, Set, Date, Math, syncMaintenancePickerNames() {},

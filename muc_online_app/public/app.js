@@ -6479,6 +6479,49 @@ function closeDialog(dialog) {
   dialog.close();
 }
 
+function maintenanceDialogCloseBlocked(dialog) {
+  if (!dialog?.hasAttribute('data-maintenance-light-dismiss')) return false;
+  if (dialog.getAttribute('aria-busy') === 'true') return true;
+  if (dialog.id === 'maintenanceTaskDialog') return dialog.savingNonroutine;
+  if (dialog.id === 'maintenanceWorkReportDialog') {
+    const draft = state.maintenanceWorkReportDraft;
+    return draft?.busy && !draft.loadingStandard;
+  }
+  return false;
+}
+
+function maintenanceBackdropTarget(event) {
+  const dialog = event.target;
+  if (!dialog.matches?.('dialog[open][data-maintenance-light-dismiss]')) return null;
+  const box = dialog.getBoundingClientRect();
+  return event.clientX < box.left || event.clientX >= box.right || event.clientY < box.top || event.clientY >= box.bottom ? dialog : null;
+}
+
+let maintenanceBackdropPress = null;
+function requestMaintenanceDialogClose(dialog) {
+  if (maintenanceDialogCloseBlocked(dialog)) return;
+  if (typeof dialog.requestClose === 'function') dialog.requestClose();
+  else if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) closeDialog(dialog);
+}
+
+document.addEventListener('pointerdown', event => {
+  maintenanceBackdropPress = event.isPrimary && event.button === 0 ? maintenanceBackdropTarget(event) : null;
+}, true);
+document.addEventListener('pointercancel', () => { maintenanceBackdropPress = null; }, true);
+document.addEventListener('click', event => {
+  const dialog = maintenanceBackdropPress;
+  maintenanceBackdropPress = null;
+  if (!dialog || !event.detail || maintenanceBackdropTarget(event) !== dialog) return;
+  requestMaintenanceDialogClose(dialog);
+}, true);
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.isComposing) return;
+  const dialog = event.target.closest?.('dialog:modal') || [...document.querySelectorAll('dialog:modal')].at(-1);
+  if (!dialog?.hasAttribute('data-maintenance-light-dismiss')) return;
+  event.preventDefault();
+  if (!event.repeat) requestMaintenanceDialogClose(dialog);
+}, true);
+
 function renderPreviewFallback(file, src, message = "该文件暂不支持页面内预览。") {
   return `<div class="preview-fallback"><strong>${escapeHtml(file?.name || "附件")}</strong><p>${escapeHtml(message)}</p><p>类型：${escapeHtml(file?.type || "未知")} · 大小：${escapeHtml(fileSizeText(file?.size || 0))}</p>${downloadLink(src, file)}</div>`;
 }
@@ -7322,6 +7365,15 @@ function startMaintenanceSync() {
 function ensureMaintenanceDialogs() {
   if (!$("#maintenanceTaskDialog")) {
     document.body.insertAdjacentHTML("beforeend", `<dialog id="maintenanceTaskDialog"><div id="maintenanceTaskDialogBody" class="dialog-body"></div></dialog>`);
+    const dialog = $("#maintenanceTaskDialog");
+    dialog.addEventListener('cancel', event => { if (maintenanceDialogCloseBlocked(dialog)) event.preventDefault(); });
+    dialog.addEventListener('close', () => {
+      if (dialog.open) return;
+      dialog.nonroutineLoadToken = null;
+      dialog.nonroutineOpener?.focus();
+      dialog.nonroutineOpener = null;
+      flushMaintenancePendingRefresh();
+    });
   }
   if (!$("#maintenanceDispatchDialog")) {
     document.body.insertAdjacentHTML("beforeend", `<dialog id="maintenanceDispatchDialog"><div id="maintenanceDispatchDialogBody" class="dialog-body"></div></dialog>`);
@@ -7337,7 +7389,10 @@ function ensureMaintenanceDialogs() {
   }
   if (!$("#maintenanceWorkReportDialog")) {
     document.body.insertAdjacentHTML("beforeend", `<dialog id="maintenanceWorkReportDialog" class="maintenance-work-report-dialog"><div id="maintenanceWorkReportDialogBody" class="dialog-body"></div></dialog>`);
-    $("#maintenanceWorkReportDialog").addEventListener("close", () => {
+    const dialog = $("#maintenanceWorkReportDialog");
+    dialog.addEventListener('cancel', event => { if (maintenanceDialogCloseBlocked(dialog)) event.preventDefault(); });
+    dialog.addEventListener("close", () => {
+      if (dialog.open) return;
       clearMaintenanceWorkReportViewport();
       state.maintenanceWorkReportDraft = null;
       flushMaintenancePendingRefresh();
@@ -7491,23 +7546,26 @@ function showMaintenanceLocationChoices({ open = true, all = false } = {}) {
   }
 }
 
-function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3) {
-  const category = subtaskCategories.includes(subtask.category) ? subtask.category : "其他";
+function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3, locked = false) {
+  const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "其他";
   const defaultChapter = !subtask.id && category === "拖机" ? "09" : (subtask.cardNo || "");
-  const defaultHours = !subtask.id && category === "拖机" ? towDefaultHours : (subtask.standardHours || 0);
-  return `<div class="dialog-head"><h2>${subtask.id ? "修改非例行" : "新增非例行"}</h2><button class="icon-btn" data-close="maintenanceTaskDialog" type="button">×</button></div>
+  const defaultHours = locked ? (subtask.selectedRequestedHours ?? subtask.standardHours ?? "") : !subtask.id && category === "拖机" ? towDefaultHours : (subtask.standardHours || 0);
+  return `<div class="dialog-head"><h2>${subtask.id ? "修改非例行" : "新增非例行"}</h2><button class="icon-btn" data-close="maintenanceTaskDialog" type="button" aria-label="关闭">×</button></div>
     <form id="maintenanceSubtaskForm" class="entry-grid">
+      ${locked?'<input id="maintSubLocked" type="hidden" value="1">':''}
+      <input id="maintSubSelectionId" type="hidden" value="${escapeHtml(subtask.selectionId || "")}">
       <input id="maintSubtaskId" type="hidden" value="${escapeHtml(subtask.id || "")}">
       <input id="maintSubtaskFlightId" type="hidden" value="${escapeHtml(flight.id || "")}">
       <div class="status-line">继承维修机会：${escapeHtml(flight.date || "-")} · ${escapeHtml(maintenanceDisplayFlightNo(flight) || "-")} · ${escapeHtml(flight.aircraftNo || "-")}</div>
       <input id="maintSubPriority" type="hidden" value="${escapeHtml(subtask.priority || "普通")}">
       <input id="maintSubStatus" type="hidden" value="${escapeHtml(subtask.status || "未派工")}">
-      <input id="maintSubRemark" type="hidden" value="${escapeHtml(subtask.remark || "")}">
-      <label>章节<input id="maintSubChapter" value="${escapeHtml(defaultChapter)}"></label>
-      <label>标题<input id="maintSubTitle" value="${escapeHtml(subtask.title || "")}" required></label>
-      <label>类别<select id="maintSubCategory">${optionList(maintenanceLegacyCategories(subtask.category), category)}</select></label>${maintenanceTowStandardOnly()?'<p class="status-line">新拖机工作请由作业人员在执行页选择标准或新增未收录申请。</p>':''}
-      <label>工时<input id="maintSubHours" type="number" min="0" step="0.1" value="${escapeHtml(defaultHours)}"></label>
-      <label>报工说明<textarea id="maintSubExplanation" placeholder="对本项工作进行说明（非必填）">${escapeHtml(subtask.content || "")}</textarea></label>
+      <label>本次作业备注<input id="maintSubRemark" maxlength="1000" value="${escapeHtml(subtask.remark || "")}"></label>
+      <label>章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
+      <label>标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
+      <label>类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>${maintenanceTowStandardOnly()?'<p class="status-line">新拖机工作请由作业人员在执行页选择标准或新增未收录申请。</p>':''}
+      <label>${locked&&subtask.selectedRequestedHours!=null&&subtask.standardHours==null?"申请工时（未计入有效工时）":"工时"}<input id="maintSubHours" ${locked?"readonly":""} type="number" min="0" step="0.1" value="${escapeHtml(defaultHours)}"></label>
+      <label>${locked?"工作范围":"报工说明"}<textarea id="maintSubExplanation" ${locked?"readonly":""} placeholder="对本项工作进行说明（非必填）">${escapeHtml(subtask.content || "")}</textarea></label>
+      <p class="status-line error" role="alert" data-maint-subtask-error hidden></p>
       <div class="form-actions"><button class="btn secondary" type="button" data-close="maintenanceTaskDialog">取消</button><button class="btn" type="submit">保存</button></div>
     </form>`;
 }
@@ -7536,6 +7594,11 @@ function maintenanceFlightPayloadFromForm(validateLocation = false) {
 }
 
 function maintenanceSubtaskPayloadFromForm() {
+  if($("#maintSubLocked")){
+    const selectionId=$("#maintSubSelectionId").value;
+    return {remark:$("#maintSubRemark").value.trim(),priority:$("#maintSubPriority").value,
+      ...(!$("#maintSubtaskId").value&&selectionId?{selectionId}:{})};
+  }
   return {
     chapter: $("#maintSubChapter").value.trim(),
     title: $("#maintSubTitle").value.trim(),
@@ -7550,6 +7613,7 @@ function maintenanceSubtaskPayloadFromForm() {
 
 function openMaintenanceFlightDialog(flight = {}) {
   ensureMaintenanceDialogs();
+  $("#maintenanceTaskDialog").removeAttribute('data-maintenance-light-dismiss');
   $("#maintenanceTaskDialogBody").innerHTML = maintenanceFlightFormHtml(flight);
   $("#maintenanceTaskDialog").showModal();
 }
@@ -7560,13 +7624,16 @@ function renderMaintenanceLocationManager() {
     ${(state.maintenanceLocations || []).map(item => `<form data-maint-location-edit="${escapeHtml(item.id)}" class="maintenance-location-editor"><input name="name" maxlength="80" value="${escapeHtml(item.name)}" aria-label="地点名称"><select name="status"><option value="active" ${item.status === "active" ? "selected" : ""}>启用</option><option value="inactive" ${item.status === "inactive" ? "selected" : ""}>停用</option></select><input name="reason" placeholder="变更原因" aria-label="变更原因"><button class="btn secondary" type="submit">保存</button><button class="btn secondary" type="button" data-maint-location-delete="${escapeHtml(item.id)}">删除</button></form>`).join("")}</div><div class="status-line error" data-maint-location-error></div><div class="form-actions"><button class="btn secondary" type="button" data-maint-location-back>返回登记</button></div>`;
 }
 
-async function openMaintenanceSubtaskDialog(flight, subtask = {}) {
+async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = document.activeElement) {
   if(!hasRbac("maintenance.content.manage")){alert("当前账号没有维护工作内容权限");return;}
   if(!flight?.id){alert("维修机会已失效，请刷新后重试。");return;}
   ensureMaintenanceDialogs();
   const dialog=$("#maintenanceTaskDialog"),body=$("#maintenanceTaskDialogBody");
   if(dialog.open)return;
+  dialog.setAttribute('data-maintenance-light-dismiss', '');
+  dialog.nonroutineOpener = opener;
   const token=Symbol("nonroutine-options");dialog.nonroutineLoadToken=token;
+  const isCurrent = () => dialog.open && dialog.nonroutineLoadToken === token;
   delete dialog.dataset.towDefaultHours;
   function status(message,failed=false){
     body.innerHTML=`<div class="dialog-head"><h2>${subtask.id?"修改非例行":"新增非例行"}</h2><button class="icon-btn" type="button" data-close="maintenanceTaskDialog" aria-label="关闭">×</button></div><p class="status-line ${failed?"error":""}" role="${failed?"alert":"status"}"></p>${failed?'<button class="btn secondary" type="button" data-maint-subtask-retry>重试</button>':""}`;
@@ -7577,12 +7644,48 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}) {
     status("正在读取非例行表单配置…");
     try{
       const options=await apiRequest("/maintenance/nonroutine-options");
-      if(!dialog.open||dialog.nonroutineLoadToken!==token)return;
+      if(!isCurrent())return;
       const hours=Number(options.towDefaultHours);
       if(!Number.isFinite(hours)||hours<=0)throw Error("拖机默认工时配置无效");
       dialog.dataset.towDefaultHours=String(hours);
-      body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,hours);
-    }catch(error){if(dialog.open&&dialog.nonroutineLoadToken===token)status(`无法打开非例行表单：${error.message}`,true);}
+      if((options.sourceSelectionRequired||subtask.selectionId)&&!subtask.id){
+        status("请从非例行数据库选择项目");
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
+        if(!isCurrent())return;
+        const button=document.createElement('button');button.type='button';button.className='btn secondary';button.textContent='打开非例行数据库';
+        async function choose(){
+          if(button.disabled)return;
+          button.disabled=true;
+          try {
+            await openExecutionStandardPicker({
+              parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,
+              onDismiss(){if(isCurrent())closeDialog(dialog);},
+              focusFallback:()=>body.querySelector('#maintSubRemark'),
+              onRegistered(selected){
+                if(!isCurrent())return false;
+                body.innerHTML=maintenanceSubtaskFormHtml(flight,{selectionId:selected.selectionId,cardNo:selected.chapter,
+                  title:selected.title,category:selected.category,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
+                  selectedRequestedHours:selected.requestedHours},hours,true);
+                return true;
+              }
+            });
+          } finally {
+            button.disabled=false;
+          }
+        }
+        button.onclick=()=>choose().catch(error=>{if(isCurrent())body.querySelector('p').textContent=error.message;});
+        body.append(button);
+        await choose();
+      }else{
+        if(subtask.id&&flight.summary){
+          const detail=await maintenanceService.getFlight(flight.id);
+          if(!isCurrent())return;
+          subtask=detail.subtasks.find(item=>item.id===subtask.id);
+          if(!subtask)throw Error('原非例行工作已不存在，请刷新。');
+        }
+        body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,hours,options.sourceSelectionRequired||!!subtask.selectionId);
+      }
+    }catch(error){if(isCurrent())status(`无法打开非例行表单：${error.message}`,true);}
   }
   status("正在读取非例行表单配置…");dialog.showModal();
   return load();
@@ -7837,9 +7940,11 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     clientId,
     ownerType: "subtask",
     ownerId: "",
+    selectionId:raw.selectionId||"",
+    remark:raw.remark||"",
     chapter: String(raw.chapter || raw.cardNo || ""),
     label: String(raw.title || ""),
-    category: raw.sourceFingerprint || raw.manualManaged ? String(raw.category || "") : subtaskCategories.includes(raw.category) ? raw.category : "其他",
+    category: raw.selectionId || raw.sourceFingerprint || raw.manualManaged ? String(raw.category || "") : subtaskCategories.includes(raw.category) ? raw.category : "其他",
     sourceFingerprint: raw.sourceFingerprint || "",
     importedUnlisted: raw.importedUnlisted === true,
     manualManaged:raw.manualManaged===true||raw.sourceKind==='MANUAL',sourceKind:raw.sourceKind||'',
@@ -7909,20 +8014,22 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     key: `subtask:${item.id}`,
     ownerType: "subtask",
     ownerId: item.id,
+    selectionId:item.selectionId||"",
+    remark:item.remark||"",
     chapter: item.chapter || "",
     label: item.title || "",
-    category: item.hourAssessment ? item.category : subtaskCategories.includes(item.category) ? item.category : "其他",
+    category: item.selectionId || item.hourAssessment || report.nonroutine.sourceSelectionRequired ? item.category : subtaskCategories.includes(item.category) ? item.category : "其他",
     hourAssessment: item.hourAssessment || null,
-    standardSnapshot: item.hourAssessment?.standard || null,
+    standardSnapshot: item.hourAssessment?.standard || item.selectionStandard || null,
     reportExplanation: item.reportExplanation || "",
     roles: maintenanceSubtaskRoles(item.category),
     entries: item.entries || [],
-    standardHours: item.hourAssessment?.syncPending ? item.hourAssessment.recognized.recognizedHours : item.hourAssessment?.pending ? item.hourAssessment.requestedHours : item.standardHours ?? "",
+    standardHours: item.hourAssessment?.syncPending ? item.hourAssessment.recognized.recognizedHours : item.hourAssessment?.pending ? item.hourAssessment.requestedHours : item.standardHours ?? item.selectedRequestedHours ?? "",
     temporary: false
   }));
   if (["nonroutine-create","nonroutine"].includes(reportType)) {
     (report.nonroutine.draft?.items || []).forEach((item, index) => contexts.push(maintenanceTemporaryReportContext(item, index)));
-    if (!contexts.length) contexts.push(maintenanceTemporaryReportContext(report.nonroutine.manualDraftSubmissionReady?{manualManaged:true,category:''}:{}, 0));
+    if (!contexts.length&&!report.nonroutine.sourceSelectionRequired) contexts.push(maintenanceTemporaryReportContext(report.nonroutine.manualDraftSubmissionReady?{manualManaged:true,category:''}:{}, 0));
   }
   const { selections, selectionOrder, nextOrder } = initializeMaintenanceWorkSelections(contexts);
   const isCreateNonroutine = reportType === "nonroutine-create";
@@ -7953,16 +8060,53 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     message: ""
   };
   renderMaintenanceWorkReportDialog();
-  $("#maintenanceWorkReportDialog").showModal();
+  const dialog = $("#maintenanceWorkReportDialog");
+  dialog.toggleAttribute('data-maintenance-light-dismiss', ['nonroutine', 'nonroutine-create'].includes(reportType));
+  dialog.showModal();
   syncMaintenanceWorkReportViewport();
+  if(report.nonroutine.sourceSelectionRequired&&(
+    reportType==="nonroutine-create"&&!report.nonroutine.draft?.items?.length ||
+    reportType==="nonroutine"&&!contexts.length
+  ))await openMaintenanceWorkStandardPicker({add:true});
 }
 
-async function openMaintenanceWorkStandardPicker(){
+async function openMaintenanceWorkStandardPicker({add=false}={}){
+  const current=state.maintenanceWorkReportDraft;
+  const parent=$('#maintenanceWorkReportDialog');
+  if(current?.report.nonroutine.sourceSelectionRequired&&add){
+    if(current.busy||!hasRbac('maintenance.standard.view')||!hasRbac('maintenance.nonroutine.create.own'))return;
+    current.busy=true;
+    current.loadingStandard=true;
+    const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
+    try{
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
+      if(!isCurrent())return;
+      await openExecutionStandardPicker({parent,api:apiRequest,
+        flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,
+        focusFallback:()=>parent.querySelector('[data-maint-select-new-nonroutine]'),onRegistered(project){
+          if(!isCurrent())return false;
+          if(!current.contexts.some(item=>item.selectionId===project.selectionId)){
+            const item=maintenanceTemporaryReportContext({clientId:project.selectionId,selectionId:project.selectionId,category:project.category,
+              chapter:project.chapter,title:project.title,reportExplanation:project.workScope,standardHours:project.requestedHours,
+              standardSnapshot:project.standard,manualManaged:true},current.contexts.length);
+            current.contexts.push(item);
+            for(const role of item.roles){current.selections.set(`${item.key}|${role}`,new Set());current.selectionOrder.set(`${item.key}|${role}`,new Map());}
+            current.activeContextKey=item.key;current.activeRole=item.roles[0]||'';
+          }
+          current.message=project.standard?'已选用标准项目。':'已登记并选用，正式报工后进入评议。';
+          renderMaintenanceWorkReportDialog();return true;
+        }});
+    }catch(error){current.message=error.message;}
+    finally{if(isCurrent()){current.loadingStandard=false;current.busy=false;if(current.message)renderMaintenanceWorkReportDialog();}}
+    return;
+  }
   const draft=state.maintenanceWorkReportDraft,context=maintenanceWorkActiveContext();
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
-  draft.busy=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
-  try{const module=await import('./maintenance-standard-picker.mjs');
-    await module.openExecutionStandardPicker({parent:$('#maintenanceWorkReportDialog'),api:apiRequest,flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
+  draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
+  const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
+    if(!isCurrent())return;
+    await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
         const result=await apiRequest(`/maintenance/flights/${encodeURIComponent(draft.report.flight.id)}/standards/match`,{method:'POST',body:{standardId:selected.id,standardVersion:selected.version}});
         if(result.status!=='MATCHED')throw new Error('该标准已失效或不适用于原维修机会机型；筛选不代表适用性审批，请核对或新增未收录申请。');
@@ -7974,7 +8118,7 @@ async function openMaintenanceWorkStandardPicker(){
         if(!empty){const next=maintenanceTemporaryReportContext({manualManaged:true,category:''},draft.contexts.length);draft.contexts.push(next);for(const role of next.roles){draft.selections.set(`${next.key}|${role}`,new Set());draft.selectionOrder.set(`${next.key}|${role}`,new Map());}draft.activeContextKey=next.key;draft.activeRole=next.roles[0]||'';}
         draft.message='请填写未收录申请五项并选择参与人员；保存草稿不会启动评议或入账。';renderMaintenanceWorkReportDialog();return true;
       }});
-  }catch(error){draft.message=error.message;}finally{if(state.maintenanceWorkReportDraft===draft){draft.busy=false;renderMaintenanceWorkReportDialog();}}
+  }catch(error){draft.message=error.message;}finally{if(isCurrent()){draft.loadingStandard=false;draft.busy=false;renderMaintenanceWorkReportDialog();}}
 }
 
 function maintenanceWorkActiveContext() {
@@ -8084,8 +8228,8 @@ function renderMaintenanceWorkReportDialog() {
   const { flight } = draft.report;
   const isCreateNonroutine = draft.reportType === "nonroutine-create";
   const importedSubmissionPending = draft.contexts.some(item=>item.sourceFingerprint&&item.sourceKind!=='MANUAL')&&draft.report.nonroutine.importedDraftSubmissionReady!==true || draft.contexts.some(item=>item.manualManaged)&&draft.report.nonroutine.manualDraftSubmissionReady!==true;
-  const lockedStandard = Boolean(context?.standardSnapshot);
-  const availableCategories = context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...subtaskCategories, "三方附加", "试车", "人工除冰", "联合除冰"] : maintenanceLegacyCategories(context?.temporary?'':context?.category);
+  const lockedStandard = Boolean(context?.standardSnapshot || context?.selectionId || draft.report.nonroutine.sourceSelectionRequired);
+  const availableCategories = lockedStandard ? [context?.category||""] : context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...subtaskCategories, "三方附加", "试车", "人工除冰", "联合除冰"] : maintenanceLegacyCategories(context?.temporary?'':context?.category);
 
   const title = importedSubmissionPending ? "非例行草稿" : draft.reportType === "routine" ? "例行报工" : draft.reportType === "nonroutine" ? "非例行报工" : isCreateNonroutine ? "新增非例行并报工" : "报工确认";
   const showContextTabs = draft.contexts.length > 1 || isCreateNonroutine || draft.reportType === "nonroutine";
@@ -8096,7 +8240,8 @@ function renderMaintenanceWorkReportDialog() {
     return `<div class="maintenance-report-context-wrap"><button type="button" class="maintenance-report-context ${item.key === draft.activeContextKey ? "active" : ""}" data-maint-work-context="${escapeHtml(item.key)}"><strong>${escapeHtml(createLabel)}</strong>${!isCreateNonroutine && item.ownerType === "subtask" ? `<small>${item.standardHours!==null&&item.standardHours!==undefined&&item.standardHours!=='' ? `${escapeHtml(item.standardHours)}h` : "未填写工时"}</small>` : ""}</button>${removable ? `<button class="maintenance-report-context-delete" type="button" ${deleteAttribute} title="删除当前单项" aria-label="删除${escapeHtml(createLabel)}">×</button>` : ""}</div>`;
   }).join("")}</div>` : "";
   const activeFeedback = context?.ownerType === "subtask"
-    ? `<label class="maintenance-work-feedback">非例行报工说明<textarea rows="2" data-maint-temp-field="reportExplanation" ${context.standardSnapshot ? "readonly" : ""} placeholder="填写本项非例行报工说明（可选）">${escapeHtml(context.reportExplanation || "")}</textarea></label>`
+    ? lockedStandard ? `<label class="maintenance-work-feedback">工作范围<textarea rows="2" data-maint-temp-field="reportExplanation" readonly>${escapeHtml(context.reportExplanation||"")}</textarea></label><label>本次作业备注<textarea rows="2" maxlength="1000" data-maint-temp-field="remark">${escapeHtml(context.remark||"")}</textarea></label>`
+    : `<label class="maintenance-work-feedback">非例行报工说明<textarea rows="2" data-maint-temp-field="reportExplanation" ${context.standardSnapshot ? "readonly" : ""} placeholder="填写本项非例行报工说明（可选）">${escapeHtml(context.reportExplanation || "")}</textarea></label>`
     : ["routine", "finalize"].includes(draft.reportType)
       ? `<label class="maintenance-work-feedback">例行报工说明<textarea id="maintWorkReportFeedback" rows="2" placeholder="填写例行反馈说明（可选）">${escapeHtml(draft.feedback)}</textarea></label>`
       : "";
@@ -8108,15 +8253,16 @@ function renderMaintenanceWorkReportDialog() {
       ${draft.reportType === 'routine' && flight.routineHoursRule ? `<p class="status-line">${flight.routineHoursRule.baseHours > 0 ? `${escapeHtml(flight.routineHoursRule.groupName)} · 总标准工时 ${escapeHtml(flight.routineHoursRule.baseHours)} 小时 · 规则版本 ${escapeHtml(flight.routineHoursRule.version)}` : '此机型／维修机会未配置标准工时，可保存草稿，请联系管理员配置后再提交。'}</p>` : ''}
       ${draft.reportType === "routine" ? '<p class="status-line">暂存仅保存本次报工的人员和放行选择，不修改正式派工。</p>' : ""}
       ${contextTabs}
-      ${["nonroutine", "finalize", "nonroutine-create"].includes(draft.reportType) && !(draft.reportType==='finalize'&&draft.report.nonroutine.manualDraftSubmissionReady) && hasRbac("maintenance.nonroutine.create.own") ? `<button class="btn secondary maintenance-add-temp-report" type="button" data-maint-add-temp-nonroutine>${isCreateNonroutine ? "新增" : "增加临时非例行"}</button>` : ""}
+      ${draft.report.nonroutine.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&hasRbac("maintenance.nonroutine.create.own")&&hasRbac("maintenance.standard.view")?`<button class="btn secondary" type="button" data-maint-select-new-nonroutine ${draft.busy?'disabled':''}>从非例行数据库选择</button>`:''}
+      ${!draft.report.nonroutine.sourceSelectionRequired&&["nonroutine", "finalize", "nonroutine-create"].includes(draft.reportType) && !(draft.reportType==='finalize'&&draft.report.nonroutine.manualDraftSubmissionReady) && hasRbac("maintenance.nonroutine.create.own") ? `<button class="btn secondary maintenance-add-temp-report" type="button" data-maint-add-temp-nonroutine>${isCreateNonroutine ? "新增" : "增加临时非例行"}</button>` : ""}
       ${context?.sourceFingerprint && !context?.manualManaged ? `<p class="status-line">${!context.standardSnapshot ? "未收录 · Excel预录入 · 草稿" : `已收录 · Excel预录入 · 标准V${escapeHtml(context.standardSnapshot?.version || "")}`}${importedSubmissionPending ? " · 可保存或删除，正式报工功能尚未开放" : ""}</p>` : ""}
-      ${context?.hourAssessment?.pending ? `<p class="status-line">${context.hourAssessment.syncPending ? `已认定 ${escapeHtml(context.hourAssessment.recognized.recognizedHours)} 小时 · 待同步，尚未入账` : `审核中 · 申请总工时 ${escapeHtml(context.hourAssessment.requestedHours)} 小时，仅供参考，尚未计入有效工时`}${context.hourAssessment.estimateUnavailable ? " · 暂无法估算个人工时" : ""}</p>` : ""}
+      ${context?.hourAssessment?.pending ? `<p class="status-line">${context.hourAssessment.syncPending ? `已认定 ${escapeHtml(context.hourAssessment.recognized.recognizedHours)} 小时 · 待结算，尚未入账${context.hourAssessment.settlementReason?` · ${escapeHtml(context.hourAssessment.settlementReason)}`:''}` : `待评议 · 申请总工时 ${escapeHtml(context.hourAssessment.requestedHours)} 小时，仅供参考，尚未计入有效工时`}${context.hourAssessment.estimateUnavailable ? " · 暂无法估算个人工时" : ""}</p>` : ""}
       ${context?.sourceFingerprint&&!context.manualManaged?`<button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.importedDraftSubmissionReady?'disabled':''}>选标准 / 继续完善当前草稿</button>`:''}
-      ${context?.manualManaged?`<p class="status-line">${context.standardSnapshot?`已收录 · 手工草稿 · 标准V${escapeHtml(context.standardSnapshot.version)}`:'未收录 · 手工草稿 · 正式提报后才启动评议，保存不入账。'}</p><button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.manualDraftSubmissionReady?'disabled':''}>选标准 / 新增未收录工作</button>`:''}
+      ${context?.manualManaged&&!context.selectionId&&!draft.report.nonroutine.sourceSelectionRequired?`<p class="status-line">${context.standardSnapshot?`已收录 · 手工草稿 · 标准V${escapeHtml(context.standardSnapshot.version)}`:'未收录 · 手工草稿 · 正式提报后才启动评议，保存不入账。'}</p><button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.manualDraftSubmissionReady?'disabled':''}>选标准 / 新增未收录工作</button>`:''}
       ${context?.ownerType === "subtask" ? `<div class="maintenance-temporary-fields">
         <label class="maintenance-temp-chapter">章节<input data-maint-temp-field="chapter" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.chapter || "")}" placeholder="填写章节"></label>
-        <label class="maintenance-temp-category">类别<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>
-        <label class="maintenance-temp-hours">${context.hourAssessment?.syncPending ? "认定工时（待同步）" : context.hourAssessment?.pending || context.manualManaged&&!context.standardSnapshot ? "申请工时（仅参考）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="小时"></label>
+        <label class="maintenance-temp-category">类别<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, lockedStandard || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>
+        <label class="maintenance-temp-hours">${context.hourAssessment?.syncPending ? "认定工时（待同步）" : context.hourAssessment?.pending || (context.manualManaged||context.selectionId&&!context.hourAssessment)&&!context.standardSnapshot ? "申请工时（仅参考）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="小时"></label>
         <label class="maintenance-temp-title">标题<input data-maint-temp-field="title" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.label)}" placeholder="填写标题"></label>
       </div>` : ""}
       ${lockedRelease}
@@ -8124,7 +8270,7 @@ function renderMaintenanceWorkReportDialog() {
       ${context ? `<div class="maintenance-picker-tools"><select id="maintWorkReportTeam" aria-label="人员分类">${categoryOptions}</select><span class="maintenance-selected-count">已选 ${total} 人次</span><input id="maintWorkReportSearch" class="search" type="search" value="${escapeHtml(draft.search)}" placeholder="姓名 / 工号" aria-label="搜索姓名或工号" autocomplete="off"></div><div id="maintenanceWorkReportPicker" class="maintenance-people-picker">${renderMaintenanceWorkReportPicker()}</div>` : ""}
       ${activeFeedback}
       <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
-<div class="form-actions maintenance-work-report-actions">${isCreateNonroutine && Number(draft.draftVersion || 0) > 0 && hasRbac("maintenance.nonroutine.delete.own") ? `<button class="btn danger secondary" type="button" data-maint-work-delete-draft ${draft.busy ? "disabled" : ""}>删除草稿</button>` : ""}<button class="btn secondary" type="button" data-close="maintenanceWorkReportDialog">取消</button>${isCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-work-save-draft ${draft.busy ? "disabled" : ""}>${draft.contexts.some(item => item.sourceFingerprint) ? "保存草稿" : "保存"}</button>` : draft.reportType === "routine" ? `<button class="btn secondary" type="button" data-maint-work-save-routine ${draft.busy ? "disabled" : ""}>暂存</button>` : draft.reportType === "nonroutine" ? `<button class="btn secondary" type="button" data-maint-work-save-nonroutine ${draft.busy ? "disabled" : ""}>保存</button>` : draft.reportType === "finalize" ? `<button class="btn secondary" type="button" data-maint-work-save-confirmation ${draft.busy ? "disabled" : ""}>保存</button>` : ""}<button class="btn" type="button" data-maint-work-submit ${draft.busy || importedSubmissionPending ? "disabled" : ""}>${importedSubmissionPending ? "正式报工（待开放）" : draft.reportType === "finalize" ? "确认并提交复核" : draft.reportType === "routine" ? "提交" : "提交并锁定"}</button></div>
+<div class="form-actions maintenance-work-report-actions">${isCreateNonroutine && Number(draft.draftVersion || 0) > 0 && hasRbac("maintenance.nonroutine.delete.own") ? `<button class="btn danger secondary" type="button" data-maint-work-delete-draft ${draft.busy ? "disabled" : ""}>删除草稿</button>` : ""}<button class="btn secondary" type="button" data-close="maintenanceWorkReportDialog">取消</button>${isCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-work-save-draft ${draft.busy ? "disabled" : ""}>${draft.contexts.some(item => item.sourceFingerprint||item.selectionId) ? "保存草稿" : "保存"}</button>` : draft.reportType === "routine" ? `<button class="btn secondary" type="button" data-maint-work-save-routine ${draft.busy ? "disabled" : ""}>暂存</button>` : draft.reportType === "nonroutine" ? `<button class="btn secondary" type="button" data-maint-work-save-nonroutine ${draft.busy ? "disabled" : ""}>保存</button>` : draft.reportType === "finalize" ? `<button class="btn secondary" type="button" data-maint-work-save-confirmation ${draft.busy ? "disabled" : ""}>保存</button>` : ""}<button class="btn" type="button" data-maint-work-submit ${draft.busy || importedSubmissionPending ? "disabled" : ""}>${importedSubmissionPending ? "正式报工（待开放）" : draft.reportType === "finalize" ? "确认并提交复核" : draft.reportType === "routine" ? "提交" : "提交并锁定"}</button></div>
     </form>`;
   if (maintenanceWorkUsesPicker(draft)) {
     maintenancePickerIndeterminate($("#maintenanceWorkReportPicker"), draft, true);
@@ -8150,10 +8296,11 @@ function maintenanceNonroutinePayload({ preserveIncomplete = false } = {}) {
     id: context.temporary ? "" : context.ownerId,
     clientId: context.clientId || "",
     temporary: !!context.temporary,
-    ...((context.manualManaged||context.sourceFingerprint)?{manualManaged:context.manualManaged===true,standardId:context.standardSnapshot?.id||'',standardVersion:context.standardSnapshot?.version??null}:{}),
+    ...(context.selectionId?{selectionId:context.selectionId,remark:context.remark||""}:draft.report.nonroutine.sourceSelectionRequired?{remark:context.remark||""}:{}),
+    ...((!context.selectionId&&(context.manualManaged||context.sourceFingerprint))?{manualManaged:context.manualManaged===true,standardId:context.standardSnapshot?.id||'',standardVersion:context.standardSnapshot?.version??null}:{}),
     chapter: context.chapter || "",
     title: context.label,
-    category: context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他",
+    category: context.selectionId || draft.report.nonroutine.sourceSelectionRequired || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他",
     standardHours: preserveIncomplete ? context.standardHours : Number(context.standardHours || 0),
     reportExplanation: context.reportExplanation || "",
     entries: maintenanceWorkReportEntries(context)
@@ -8245,6 +8392,9 @@ async function saveMaintenanceNonroutineReport() {
 async function submitMaintenanceWorkReport() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.busy) return;
+  if(draft.report.nonroutine?.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&!draft.contexts.length){
+    draft.message="请先从非例行数据库选择项目。";renderMaintenanceWorkReportDialog();return;
+  }
   if (draft.reportType === "routine" && !window.confirm("确认例行报工人员填写完整。")) return;
   draft.feedback = $("#maintWorkReportFeedback")?.value ?? draft.feedback ?? "";
   draft.releasePersonId = maintenanceWorkReleaseUserId() || draft.releasePersonId;
@@ -9194,7 +9344,7 @@ document.addEventListener("click", async event => {
   const close = event.target.closest("[data-close]");
   if (close?.dataset.close) {
     const dialog = document.getElementById(close.dataset.close);
-    if (dialog?.tagName === "DIALOG") closeDialog(dialog);
+    if (dialog?.tagName === "DIALOG" && !maintenanceDialogCloseBlocked(dialog)) closeDialog(dialog);
   }
   const more = event.target.closest("[data-more]");
   if (more) {
@@ -9306,6 +9456,26 @@ document.addEventListener("click", async event => {
     } else {
       const detail = document.createElement("div");
       detail.className = "maintenance-personal-audit-detail";
+  const removeAssignmentButton = event.target.closest("[data-maint-assignment-remove]");
+  if (removeAssignmentButton) {
+    removeAssignmentButton.disabled = true;
+    try {
+      const id = removeAssignmentButton.dataset.maintAssignmentRemove;
+      const ownerType = $("#maintDispatchOwnerType").value, ownerId = $("#maintDispatchOwnerId").value;
+      const { impact } = await maintenanceService.previewAssignmentRemoval(id, $("#maintDispatchExpectedUpdatedAt").value);
+      const draftNotice = impact.drafts.length ? `已有 ${impact.drafts.length} 份草稿保留原样，后续报工须重新核对人员。` : "无已有报工草稿。";
+      const reason = prompt(`删除派工：${impact.assignment.name} · ${impact.assignment.role}\n${draftNotice}\n请填写删除原因：`);
+      if (reason === null) return;
+      if (!reason.trim()) throw new Error("请填写删除原因");
+      if (!confirm(`确认只删除 ${impact.assignment.name} 的“${impact.assignment.role}”关联？\n${impact.notice}\n本窗口尚未保存的选择将放弃。`)) return;
+      await maintenanceService.removeAssignment(id, { expectedUpdatedAt: impact.expectedUpdatedAt, confirmation: impact.confirmation, reason: reason.trim() });
+      closeDialog($("#maintenanceDispatchDialog"));
+      await refreshMaintenance();
+      await openMaintenanceDispatchDialog(ownerType, ownerId);
+    } catch (error) { alert(error.message); }
+    finally { removeAssignmentButton.disabled = false; }
+    return;
+  }
       detail.textContent = "正在读取...";
       personalNonroutine.after(detail);
       personalNonroutine.setAttribute("aria-expanded", "true");
@@ -9428,7 +9598,7 @@ document.addEventListener("click", async event => {
   if (addonButton) {
     event.preventDefault();
     const flight = findMaintenanceFlight(addonButton.dataset.maintAddSubtask);
-    if (flight) await openMaintenanceSubtaskDialog(flight);
+    if (flight) await openMaintenanceSubtaskDialog(flight, {}, addonButton);
     else alert("维修机会已失效，请刷新后重试。");
     return;
   }
@@ -9454,26 +9624,6 @@ document.addEventListener("click", async event => {
     } catch (error) {
       alert(`刷新派工信息失败：${error.message}`);
     }
-    return;
-  }
-  const removeAssignmentButton = event.target.closest("[data-maint-assignment-remove]");
-  if (removeAssignmentButton) {
-    removeAssignmentButton.disabled = true;
-    try {
-      const id = removeAssignmentButton.dataset.maintAssignmentRemove;
-      const ownerType = $("#maintDispatchOwnerType").value, ownerId = $("#maintDispatchOwnerId").value;
-      const { impact } = await maintenanceService.previewAssignmentRemoval(id, $("#maintDispatchExpectedUpdatedAt").value);
-      const draftNotice = impact.drafts.length ? `已有 ${impact.drafts.length} 份草稿保留原样，后续报工须重新核对人员。` : "无已有报工草稿。";
-      const reason = prompt(`删除派工：${impact.assignment.name} · ${impact.assignment.role}\n${draftNotice}\n请填写删除原因：`);
-      if (reason === null) return;
-      if (!reason.trim()) throw new Error("请填写删除原因");
-      if (!confirm(`确认只删除 ${impact.assignment.name} 的“${impact.assignment.role}”关联？\n${impact.notice}\n本窗口尚未保存的选择将放弃。`)) return;
-      await maintenanceService.removeAssignment(id, { expectedUpdatedAt: impact.expectedUpdatedAt, confirmation: impact.confirmation, reason: reason.trim() });
-      closeDialog($("#maintenanceDispatchDialog"));
-      await refreshMaintenance();
-      await openMaintenanceDispatchDialog(ownerType, ownerId);
-    } catch (error) { alert(error.message); }
-    finally { removeAssignmentButton.disabled = false; }
     return;
   }
   const dispatchButton = event.target.closest("[data-maint-dispatch]");
@@ -9532,6 +9682,7 @@ document.addEventListener("click", async event => {
     renderMaintenanceWorkReportDialog();
     return;
   }
+  if(event.target.closest('[data-maint-select-new-nonroutine]')){await openMaintenanceWorkStandardPicker({add:true});return;}
   if(event.target.closest('[data-maint-work-standard]')){await openMaintenanceWorkStandardPicker();return;}
   if (event.target.closest("[data-maint-add-temp-nonroutine]") && state.maintenanceWorkReportDraft) {
     const draft = state.maintenanceWorkReportDraft;
@@ -9942,7 +10093,7 @@ document.addEventListener("dblclick", async event => {
 });
 
 document.addEventListener("click", event => {
-  if (event.target instanceof HTMLDialogElement) closeDialog(event.target);
+  if (event.target instanceof HTMLDialogElement && !event.target.hasAttribute('data-maintenance-light-dismiss')) closeDialog(event.target);
   if (!event.target.closest?.(".home-profile-wrap")) {
     const menu = $("#homeProfileMenu");
     if (menu) menu.hidden = true;
@@ -10661,6 +10812,8 @@ document.addEventListener("input", event => {
     const context = maintenanceWorkActiveContext();
     if (!context) return;
     const field = event.target.dataset.maintTempField;
+    if(field==="remark"){context.remark=event.target.value;return;}
+    if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;
     else if (field === "category") {
@@ -10850,15 +11003,27 @@ document.addEventListener("submit", event => {
   }
   if (event.target.id === "maintenanceSubtaskForm") {
     event.preventDefault();
+    const form=event.target,dialog=$("#maintenanceTaskDialog");
+    if(dialog.savingNonroutine)return;
+    const controls=dialog.querySelectorAll('button[type="submit"], [data-close="maintenanceTaskDialog"]');
+    const message=form.querySelector('[data-maint-subtask-error]');
+    dialog.savingNonroutine=true;
+    controls.forEach(control=>{control.disabled=true;});
+    message.hidden=true;
     (async () => {
       const id = $("#maintSubtaskId").value;
       const flightId = $("#maintSubtaskFlightId").value;
       const payload = maintenanceSubtaskPayloadFromForm();
       if (id) await maintenanceService.updateSubtask(id, payload);
       else await maintenanceService.createSubtask(flightId, payload);
-      $("#maintenanceTaskDialog").close();
-      await refreshMaintenance();
-    })().catch(error => alert(error.message));
+      dialog.close();
+    })().catch(error=>{
+      message.textContent=error.message;
+      message.hidden=false;
+    }).finally(()=>{
+      dialog.savingNonroutine=false;
+      controls.forEach(control=>{control.disabled=false;});
+    }).then(()=>{if(!message.hidden)return;return refreshMaintenance();}).catch(error=>alert(error.message));
     return;
   }
   if (event.target.id === "maintenanceDispatchForm") {
@@ -11064,6 +11229,8 @@ document.addEventListener("change", async event => {
     const context = maintenanceWorkActiveContext();
     if (!context) return;
     const field = event.target.dataset.maintTempField;
+    if(field==="remark"){context.remark=event.target.value;return;}
+    if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;
     else if (field === "category") {

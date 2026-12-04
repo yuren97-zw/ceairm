@@ -3,9 +3,9 @@ const source=fs.readFileSync(new URL('../public/app.js',import.meta.url),'utf8')
 const start=source.indexOf('async function openMaintenanceSubtaskDialog('),end=source.indexOf('async function openMaintenanceDispatchDialog(',start);
 function setup(apiRequest){
  let html='',message='',retry;const requests=[];
- const dialog={open:false,dataset:{},showModal(){this.open=true;}};
+ const dialog={open:false,dataset:{},setAttribute(){},showModal(){this.open=true;}};
  const body={get innerHTML(){return html;},set innerHTML(v){html=v;},querySelector(selector){return selector==='p'?{set textContent(v){message=v;}}:html.includes('data-maint-subtask-retry')?{addEventListener(_type,fn){retry=fn;}}:null;}};
- const ctx=vm.createContext({hasRbac:c=>c==='maintenance.content.manage',alert:()=>{},ensureMaintenanceDialogs:()=>{},$:s=>s==='#maintenanceTaskDialog'?dialog:body,
+ const ctx=vm.createContext({document:{activeElement:null},hasRbac:c=>c==='maintenance.content.manage',alert:()=>{},ensureMaintenanceDialogs:()=>{},$:s=>s==='#maintenanceTaskDialog'?dialog:body,
  maintenanceSubtaskFormHtml:(_f,_s,hours)=>'FORM HOURS '+hours,apiRequest:async url=>{requests.push(url);return apiRequest(url);}});
  vm.runInContext(source.slice(start,end),ctx);
  return {dialog,body,ctx,requests,message:()=>message,retry:()=>retry()};
