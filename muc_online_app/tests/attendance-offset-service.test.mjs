@@ -73,8 +73,10 @@ test('pure missing punches match historical shift and verified attendance, then 
  assert.equal(service.tasks.count(alternate).count,Number(chosen==='alternate'));
  records.set('l',{...confirmed,sourceReadAt:a.points[0].planned});
  assert.equal(lookup('one').defaultUserId,'alternate');
- const defaultRequest=service.submit(f.employee,{events:[ids[1]],note:'沿用推荐',assigneeUserId:lookup('one').defaultUserId},'one');
- assert.equal(JSON.parse(service.detail(f.employee,defaultRequest.id).responsibility_json).recommendation.selectionMode,'recommended');
+ const defaultRequest=service.submit(f.employee,{events:[ids[1]],note:'',assigneeUserId:lookup('one').defaultUserId},'one');
+ const defaultDetail=service.detail(f.employee,defaultRequest.id);
+ assert.equal(defaultDetail.note,'');
+ assert.equal(JSON.parse(defaultDetail.responsibility_json).recommendation.selectionMode,'recommended');
  records.set('admin',{...confirmed,input:{...confirmed.input,punches:[]}});
  assert.equal(lookup('no-match').defaultUserId,null);assert.equal(lookup('no-match').candidates.length,2);
  assert.throws(()=>lookup(''),{status:400});
