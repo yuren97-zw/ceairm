@@ -2,6 +2,8 @@ import {permissionHelp} from './permission-descriptions.mjs';
 import {loginAuditFilters,readLoginAudit,loginAuditXlsx} from './login-audit.mjs';
 import {createActionTaskRealtime} from './action-task-realtime.mjs';
 import { createOffsetService } from './attendance-offset-service.mjs';
+import { createMissingRecords, missingRecordScope, missingRecordStatuses } from './attendance-missing-records.mjs';
+import { missingRecordFilters } from './public/attendance-presentation.mjs';
 import {createHandoverService} from './handover-service.mjs';
 import {MAINTENANCE_REVIEW_ADDITION_SOURCES_SCHEMA,createReviewAdditionSources} from './maintenance-review-addition-sources.mjs';
 import {MAINTENANCE_REPORT_SOURCE_JOURNAL_SCHEMA,createReportSourceJournal} from './maintenance-report-source-journal.mjs';
@@ -8552,6 +8554,24 @@ async function routeRequestMain(req, res) {
     if(url.pathname.startsWith('/api/attendance/offsets')){
       let actor=requireLogin(req,res);if(!actor)return;
       const path=url.pathname.slice('/api/attendance/offsets'.length),month=url.searchParams.get('month')||offsetService.activeMonth();
+      if(method==='GET'&&path==='/missing-records')return send(res,200,{rows:missingRecords.list(actor,month),statuses:missingRecordStatuses},{'Cache-Control':'no-store'});
+      if(method==='GET'&&path==='/missing-records/history'){
+       const q=url.searchParams;
+       return send(res,200,{attempts:missingRecords.history(actor,{personId:q.get('personId'),date:q.get('date'),planned:Number(q.get('planned'))})},{'Cache-Control':'no-store'});
+      }
+      if(method==='GET'&&path==='/missing-records/export'){
+       if(!hasRbac(actor,'attendance.export'))return send(res,403,{error:'当前账号没有导出权限'});
+       const exportScope=actionScopePredicate(actor,'attendance.export');
+       const ids=new Set(db.prepare(`select p.id from personnel p where ${exportScope.sql}`).all(...exportScope.params).map(row=>row.id));
+       const params=Object.fromEntries(url.searchParams);
+       const rows=missingRecordFilters(missingRecords.list(actor,month).filter(row=>ids.has(row.personId)),params);
+       const cells=[['归属工作日','姓名','工号','部门','班组','班次','缺卡事项','计划打卡','处理状态','审批人','提交时间','更新时间','申请状态'],
+        ...rows.map(row=>[row.date,row.name,row.employeeNo,row.department,row.team,row.shift,row.type==='OnDuty'?'上班缺卡':'下班缺卡',
+         new Date(row.planned).toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'}),missingRecordStatuses[row.status],row.approver,
+         ...[row.submittedAt,row.updatedAt].map(at=>at?new Date(at).toLocaleString('sv-SE',{timeZone:'Asia/Shanghai'}):''),row.followUp])];
+       const body=attendanceXlsx({month,categories:[],people:[]},{tables:[['缺卡抵消记录',cells]]});
+       return sendBinary(res,200,body,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',{'Cache-Control':'no-store','Content-Disposition':`attachment; filename="missing-records-${month}.xlsx"`});
+      }
       if(method==='GET'&&path==='/balance')return send(res,200,offsetService.balance(actor,month));
       if(method==='GET'&&path==='/ledger')return send(res,200,offsetService.ledger(actor,month));
       if(method==='GET'&&path==='/routing-issues')return send(res,200,offsetService.routingIssues(actor));
@@ -13351,6 +13371,13 @@ const offsetService=createOffsetService({db,monthClose:{
 },listPeople:()=>db.prepare("select id from personnel where coalesce(data_status,'active')<>'deleted'").all().map(p=>p.id),hasPermission:(user,permission)=>user===offsetSystemActor||hasRbac(currentOffsetActor(user),permission),actionScopeAllows:(user,permission,personId)=>user===offsetSystemActor||actionScopeAllows(user,permission,personId),loadUser:id=>{const row=db.prepare('select * from users where id=?').get(id);return row&&!isDeletedAccountPerson(row)?toUser(row):null;},readDays:(...args)=>attendanceService.offsetSourceDays(...args),writesEnabled:process.env.ATTENDANCE_OFFSETS_WRITES_ENABLED==='true',existingActionsEnabled:process.env.ATTENDANCE_OFFSETS_EXISTING_ACTIONS_ENABLED==='true'||process.env.ATTENDANCE_OFFSETS_WRITES_ENABLED==='true'});
 
 const actionTaskRealtime=createActionTaskRealtime({versions:ids=>offsetService.tasks.revisions(ids),snapshot:user=>offsetService.tasks.fingerprint(user),currentUser,onError:error=>console.error('待处理实时同步检查失败',error.message)});
+
+const missingRecords=createMissingRecords({
+ db,hasPermission:hasRbac,activeMonth:offsetService.activeMonth,
+ writesEnabled:process.env.ATTENDANCE_OFFSETS_WRITES_ENABLED==='true',
+ scopeFor:actor=>missingRecordScope(actor,actionScopePredicate(actor,'attendance.read'),{superAccount:actor.id===SUPER_ACCOUNT_ID}),
+ readSource:(actor,month,scope)=>attendanceService.snapshot(actor,{month},'attendance.read',{detailLevel:'summary',offsetRecordScope:scope})
+});
 
 const handoverService=createHandoverService({db,audit,hasRbac,clock:Date.now,actionTask:offsetService.tasks,
   loadRoutineReports(flightIds){

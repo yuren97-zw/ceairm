@@ -145,12 +145,16 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   });
   return displaySettings(user);
  }
- function people(user,filters={}){
-  const s=scopeFor(user,'attendance.read');let where=`(${s.sql}) and coalesce(p.data_status,'active')<>'deleted'`;const params=[...s.params];
+ function people(user,filters={},offsetRecordScope=null){
+  const s=offsetRecordScope||scopeFor(user,'attendance.read');
+  let where=`(${s.sql}) and coalesce(p.data_status,'active')<>'deleted'`;const params=[...s.params];
   for(const [key,column] of [['department','department'],['team','home_team']])if(filters[key]){where+=` and coalesce(a.${key==='team'?'team':'department'},p.${column},'')=?`;params.push(filters[key]);}
   if(filters.personId){where+=' and p.id=?';params.push(filters.personId);}
   if(filters.query){where+=" and (p.name like ? escape '!' or p.employee_no like ? escape '!')";const q='%'+String(filters.query).replace(/[!%_]/g,'!$&')+'%';params.push(q,q);}
-  return db.prepare(`select p.id as personId,p.employee_no as employeeNo,p.name,coalesce(a.department,p.department,'') as department,coalesce(a.team,p.home_team,'') as team,a.user_id as userId,a.identity_issue as identityIssue,a.seen_at as directorySeenAt from personnel p left join attendance_people a on a.person_id=p.id where ${where} order by p.employee_no`).all(...params);
+  const department=offsetRecordScope?"coalesce(d.name,a.department,p.department,'')":"coalesce(a.department,p.department,'')";
+  const team=offsetRecordScope?"coalesce(t.name,a.team,p.home_team,'')":"coalesce(a.team,p.home_team,'')";
+  const organizations=offsetRecordScope?'left join organization_units d on d.id=p.department_id left join organization_units t on t.id=p.administrative_team_id':'';
+  return db.prepare(`select p.id as personId,p.employee_no as employeeNo,p.name,${department} as department,${team} as team,a.user_id as userId,a.identity_issue as identityIssue,a.seen_at as directorySeenAt from personnel p left join attendance_people a on a.person_id=p.id ${organizations} where ${where} order by p.employee_no`).all(...params);
  }
  function enqueue({from,to,user=null,id=uid(),system=false,source='manual',targets=null}){
   if(config.manualOnly&&source!=='manual')throw fail('当前阶段仅允许手动权威补查',409);
@@ -488,22 +492,22 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   try{acquired=acquire();if(!acquired)throw fail('其他实例正在同步，请稍后刷新假期目录',409);await fetchLeaveCatalog({force:true});return leaveCatalog(user);}
   finally{if(acquired)db.prepare("delete from attendance_leases where id='worker' and owner=?").run(owner);busy=false;}
  }
- function snapshot(user,filters={},permissionCode='attendance.read',{detailLevel='full',includeApprovalPlans=false,selfOnly=false,fresh=false,onTiming=()=>{}}={}){
+ function snapshot(user,filters={},permissionCode='attendance.read',{detailLevel='full',includeApprovalPlans=false,selfOnly=false,fresh=false,onTiming=()=>{},offsetRecordScope=null}={}){
   permission(user,permissionCode);permission(user,'attendance.read');
   if(!['full','summary','compact'].includes(detailLevel))throw fail('考勤明细级别无效');
-  if(detailLevel==='summary')permission(user,'attendance.stats.read');
+  if(detailLevel==='summary'&&!offsetRecordScope)permission(user,'attendance.stats.read');
   const started=performance.now(),at=clock();
   if(fresh)for(const key of ['dataVersion','approvalPlanVersion','leaveVersion'])hybrid.state(key,{fresh:true});
-  const dates=monthDates(filters.month||dayOf(at).slice(0,7)), members=people(user,filters),ids=new Set(members.map(p=>p.personId));
+  const dates=monthDates(filters.month||dayOf(at).slice(0,7)), members=people(user,filters,offsetRecordScope||undefined),ids=new Set(members.map(p=>p.personId));
   const contextFrom=new Date(Date.parse(dates[0]+'T00:00:00Z')-3*86400000).toISOString().slice(0,10);
   const contextTo=new Date(Date.parse(dates.at(-1)+'T00:00:00Z')+3*86400000).toISOString().slice(0,10);
   // Previous-workday context remains required by cross-midnight attribution, even for summaries.
   const contextDates=detailLevel==='full'?datesBetween(contextFrom,contextTo).filter(date=>date<dates[0]||date>dates.at(-1)):[];
-  const s=scopeFor(user,permissionCode);
+  const s=offsetRecordScope||scopeFor(user,permissionCode);
   const personSql=filters.personId?' and d.person_id=?':'',personParams=filters.personId?[filters.personId]:[];
   // 分类结果只由数据版本与请求形态决定；categories 在分类之后过滤，不参与缓存键。
   const accumulation=accumulationPolicies(db);
-  const cacheKey=json([accumulation.version,'attendanceSnapshotV1',RULE_VERSION,hybrid.state('dataVersion')||'',hybrid.state('approvalPlanVersion')||'',hybrid.state('leaveVersion')||'',detailLevel,permissionCode,dates[0],s.sql,json(s.params),filters.personId||'',filters.department||'',filters.team||'',filters.query||'',dayOf(at),Math.floor(clock()/SNAPSHOT_CACHE_BUCKET_MS)]);
+  const cacheKey=json([accumulation.version,'attendanceSnapshotV1',RULE_VERSION,hybrid.state('dataVersion')||'',hybrid.state('approvalPlanVersion')||'',hybrid.state('leaveVersion')||'',detailLevel,permissionCode,!!offsetRecordScope,dates[0],s.sql,json(s.params),filters.personId||'',filters.department||'',filters.team||'',filters.query||'',dayOf(at),Math.floor(clock()/SNAPSHOT_CACHE_BUCKET_MS)]);
   const cached=fresh?null:snapshotCache.get(cacheKey)||null;
   if(cached){snapshotCache.delete(cacheKey);snapshotCache.set(cacheKey,cached);onTiming('attendance_cache_hit',1);onTiming('attendance_read',0);onTiming('attendance_classify',0);}
   let peopleRows=cached?.peopleRows||null,updatedAtByPerson=cached?.updatedAtByPerson||null;
@@ -582,6 +586,7 @@ export function createAttendanceService({db,actionScopePredicate,actionScopeHasA
   while(snapshotCache.size>SNAPSHOT_CACHE_MAX)snapshotCache.delete(snapshotCache.keys().next().value);
   }
   if(selfOnly)return {month:dates[0].slice(0,7),people:peopleRows,generatedAt:iso(),accumulationVersion:sourceHash(accumulation.version),dataVersion:hybrid.state('dataVersion')||''};
+  if(offsetRecordScope)return peopleRows;
   const classifiedAt=performance.now();
   const leaveTypes=leaveCatalog(user);
   const settings=displaySettings(user);

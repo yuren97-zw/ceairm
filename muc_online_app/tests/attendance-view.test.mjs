@@ -52,6 +52,27 @@ test('compact header keeps only month beside the title in live and offline views
   s.view.destroy();
  }
 });
+test('missing records open on demand, show corrections by default and preserve monthly totals when drilling down',async()=>{
+ const base={personId:'p',name:'测试',employeeNo:'001',date:'2026-10-01',department:'一部门',team:'一组',planned:1790812800000,type:'OffDuty'};
+ const pending={...base,current:true,status:'pending',hasHistory:true};
+ const corrected={...base,date:'2026-10-02',current:false,status:'corrected'};
+ const offset={...base,date:'2026-10-03',current:true,status:'offset'};
+ let loads=0;
+ const s=setup({data:summarySeed(),onLoadMissingRecords:async()=>{loads++;return {rows:[pending,offset,corrected],statuses:{pending:'待审批',offset:'已抵消',corrected:'源记录已更正'}};},
+  onMissingHistory:async()=>({attempts:[{status:'pending',note:'本人说明 <示例>',reason:'审批意见示例',activity:[]}]})});
+ assert.equal(loads,0);
+ await s.listeners.get('click')({target:s.button({tab:'missing-records'})});await flush();
+ assert.equal(loads,1);
+ assert.match(s.content.innerHTML,/待跟进.*待审批.*处理记录.*源记录已更正/s);
+ assert.match(s.content.innerHTML,/原始缺卡 <strong>2<\/strong>/);
+ await s.listeners.get('click')({target:s.button({missingMetric:'remaining'})});
+ assert.match(s.content.innerHTML,/原始缺卡 <strong>2<\/strong>/);
+ assert.doesNotMatch(s.content.innerHTML,/2026-10-02|2026-10-03/);
+ await s.listeners.get('click')({target:s.button({missingDetail:'0'})});
+ assert.match(s.modal.innerHTML,/申请说明：本人说明 &lt;示例&gt;/);
+ assert.match(s.modal.innerHTML,/审批意见：审批意见示例/);
+ s.view.destroy();
+});
 test('sync view keeps task history and warnings without the removed service status text',()=>{
  const s=setup({initialState:{tab:'sync'},status:{configuration:{enabled:true,configured:true,eventsEnabled:true,eventScopeConfigured:true},hybrid:{stream:{connected:true},requestWarning:true},runs:[{from:'2026-10-01',to:'2026-10-02',status:'completed',source:'daily',counts:{done:2}}]}});
  assert.match(s.content.innerHTML,/2026-10-01 至 2026-10-02/);

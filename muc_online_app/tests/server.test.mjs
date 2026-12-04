@@ -6559,6 +6559,16 @@ test('attendance person API returns the confirmed points behind the missing-punc
   const row=detail.payload.people[0].days.find(day=>day.date===date);
   assert.deepEqual(row.missingPunchCounts,counts);
   assert.deepEqual(row.missingPunchDetails.map(({type,planned,offset})=>[type,planned,offset]),[['OnDuty',planned,false],['OffDuty',planned+8*3600000,false]]);
+  const path='/api/attendance/offsets/missing-records';
+  assert.equal((await request(path+'?month=2026-09')).res.statusCode,401);
+  const records=await request(path+'?month=2026-09',{cookie});
+  assert.equal(records.res.statusCode,200);
+  assert.deepEqual(records.payload.rows.filter(row=>row.personId===id&&row.date===date)
+   .map(({type,planned,status})=>[type,planned,status]),[['OnDuty',planned,'unrequested'],['OffDuty',planned+8*3600000,'unrequested']]);
+  assert.equal((await request(path+'/history?'+new URLSearchParams({personId:id,date,planned}),{cookie})).res.statusCode,404);
+  const workbook=await requestRaw(path+'/export?month=2026-09&count=remaining',{cookie});
+  assert.equal(workbook.statusCode,200);
+  assert.equal(workbook.body.subarray(0,2).toString(),'PK');
  }finally{db.prepare('delete from attendance_days where person_id=? and work_date=?').run(id,date);}
 });
 
