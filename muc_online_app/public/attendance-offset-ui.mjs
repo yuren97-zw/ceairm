@@ -185,7 +185,7 @@ export async function openPersonalAttendance(api,kind,onChange=()=>{},onOpenDay=
    catch(error){if(dialog.open)body.querySelector('[role=alert]').textContent=error.message;return;}
    finally{button.disabled=false;}
    if(!dialog.open)return;
-   const form=openOffsetSheet('本人申请抵消',`<form><p>当前账期可用次数：${balance.available??'待核算'}。每个事项占用1次，提交后冻结。</p>${items.map(i=>`<label><input type="checkbox" name="item" data-kind="${esc(i.type)}" value="${esc(i.eventId)}">${esc(i.type==='day_off_missing'?'白班下班缺卡':'白班早退')} · 1次</label>`).join('')}<textarea required name="note" maxlength="2000" placeholder="申请说明"></textarea><label class="offset-approver">审批人<select name="assigneeUserId" required disabled><option value="">请先选择事项</option></select><small aria-live="polite"></small></label><p role="alert"></p><footer><button type="submit" disabled>确认并冻结次数</button></footer></form>`);
+   const form=openOffsetSheet('本人申请抵消',`<form><p>当前账期可用次数：${balance.available??'待核算'}。每个事项占用1次，提交后冻结。</p>${items.map(i=>`<label class="offset-application-item"><input type="checkbox" name="item" data-kind="${esc(i.type)}" value="${esc(i.eventId)}"${i.type==='day_off_missing'?' checked':''}><span>${esc(i.type==='day_off_missing'?'白班下班缺卡':'白班早退')} · 1次</span></label>`).join('')}<details class="offset-application-note"><summary>申请说明（选填）</summary><textarea name="note" aria-label="申请说明" maxlength="2000" placeholder="请输入申请说明"></textarea></details><label class="offset-approver">审批人<select name="assigneeUserId" required disabled><option value="">请先选择事项</option></select><small aria-live="polite"></small></label><p role="alert"></p><footer><button type="submit" disabled>确认并冻结次数</button></footer></form>`);
    const select=form.querySelector('[name=assigneeUserId]'),hint=form.querySelector('.offset-approver small'),submit=form.querySelector('[type=submit]'),alert=form.querySelector('[role=alert]');
    const checked=()=>[...form.querySelectorAll('[name=item]:checked')];
    const selections=new Map(),choices=new Map();
@@ -232,6 +232,7 @@ export async function openPersonalAttendance(api,kind,onChange=()=>{},onOpenDay=
      else{select.disabled=false;submit.disabled=false;}
     }
    };
+   void refreshApprovers();
   };
  }catch(e){if(dialog.open)body.textContent=e.message;}
 }

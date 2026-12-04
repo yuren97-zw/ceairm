@@ -94,7 +94,14 @@
 .offset-sheet .home-att-table [data-home-attendance-kind=issues] th:nth-child(4){width:156px}
 .offset-sheet [data-home-attendance-kind=issues] [data-open-day],
 .offset-sheet [data-home-attendance-kind=issues] [data-open-day] .att-tag.att-tone{max-width:100%;white-space:normal;overflow-wrap:anywhere}
-.offset-sheet [data-home-attendance-kind=issues] [data-apply]{white-space:nowrap;padding-inline:0}
+.offset-sheet [data-home-attendance-kind=issues] [data-apply]{display:block;max-width:100%;margin-top:4px;padding:4px 6px;border:1px solid #bed7e2;border-radius:6px;background:#edf6fa;color:#0f5f7a;font-size:12px;font-weight:600;white-space:nowrap}
+.offset-sheet [data-home-attendance-kind=issues] [data-apply]:hover{background:#dceff7}
+.offset-sheet [data-home-attendance-kind=issues] [data-apply]:disabled{opacity:.65;cursor:wait}
+.offset-sheet .offset-application-item{display:flex;align-items:center;gap:8px;min-height:44px;width:fit-content}
+.offset-sheet .offset-application-item input[type=checkbox]{flex:none;width:16px;height:16px;min-height:0;margin:0;accent-color:#0f5f7a}
+.offset-sheet .offset-application-note{margin:8px 0 12px}
+.offset-sheet .offset-application-note summary{width:fit-content;padding:8px 0;color:#0f5f7a;cursor:pointer}
+.offset-sheet .offset-application-note textarea{display:block;margin-top:4px}
 .offset-sheet .home-personal-table .home-punch-date,.offset-sheet .home-personal-table .home-punch-time{display:block;white-space:nowrap}
 .offset-sheet .home-personal-table .home-punch-date{font-size:12px;color:#65758a}
 .offset-sheet .home-personal-table small{font-size:12px;line-height:1.45}

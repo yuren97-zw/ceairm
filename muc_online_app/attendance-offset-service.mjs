@@ -578,7 +578,9 @@ export function createOffsetService({db,clock=Date.now,hasPermission,actionScope
   submit(user,body,key){
    requirePermission(user,'attendance.offset.submit');writable();if(!user.personId)throw fail('账号尚未绑定人员',409);
    if(monthlyRule('9999-12')&&activeMonth()<'2026-11')throw fail('兑换额度从2026年11月开始使用',409);
-   if(!Array.isArray(body.events)||!body.events.length||body.events.length>20||new Set(body.events).size!==body.events.length||typeof body.note!=='string'||!body.note.trim()||body.note.length>2000)throw fail('请选择独立异常并填写说明');
+   if(!Array.isArray(body.events)||!body.events.length||body.events.length>20||new Set(body.events).size!==body.events.length)throw fail('请选择独立异常');
+   const note=body.note===undefined?'':body.note;
+   if(typeof note!=='string'||note.length>2000)throw fail('申请说明须为不超过2000字的文本');
    return op(user,'submit',key,body,()=>{
     const month=activeMonth();
     if(body.events.some(id=>!db.prepare('select id from attendance_offset_events where id=?').get(id))){
@@ -601,7 +603,7 @@ export function createOffsetService({db,clock=Date.now,hasPermission,actionScope
     const route={kind:'applicant_selected',assignee:selected,candidates:[{userId:selected.id,reachable:true}],selection,basis:missingOnly?'work_date_shift_attendance_category':null};
     const recommendation=missingOnly?{date:workDate,shift:selection.shift,recommendedUserId:selection.defaultUserId,finalApproverId:selected.id,selectionMode:!selection.defaultUserId?'manual':selection.defaultUserId===selected.id?'recommended':'changed'}:null;
     const responsibility={status:route.kind,route_kind:route.kind,applicant_class:applicantClass,work_date:events[0].work_date,applicationDate:dayOf(clock()),shift:route.shift??route.selection?.shift,team:(route.shift??route.selection?.shift)||'未取得当日排班',route_basis:route.basis||null,...(recommendation?{recommendation}:{}),candidates:route.candidates,recommendedUserIds:route.selection?route.selection.candidates.filter(c=>c.recommended).map(c=>c.id):[],assignee_user_id:route.assignee?.id||'',leader_person_id:route.assignee?.personId||null,assigneeName:route.assignee?.name||null};
-    const id=randomUUID();db.prepare("insert into attendance_offset_requests values(?,?,?,?,?,?,'pending',1,?,?)").run(id,user.personId,month,responsibility.assignee_user_id,JSON.stringify(responsibility),body.note,at(),at());
+    const id=randomUUID();db.prepare("insert into attendance_offset_requests values(?,?,?,?,?,?,'pending',1,?,?)").run(id,user.personId,month,responsibility.assignee_user_id,JSON.stringify(responsibility),note,at(),at());
     insertRouteCandidates(id,route.kind,route.candidates);
     for(const event of events){const itemId=randomUUID();db.prepare('insert into attendance_offset_claims values(?,?)').run(event.id,itemId);adjust(user.personId,month,'freeze',itemId);db.prepare("insert into attendance_offset_items values(?,?,?,?,?,'pending',0,null,null,null)").run(itemId,id,event.id,event.evidence_hash,event.revision);}
     for(const candidate of route.candidates.filter(c=>c.reachable))tasks.upsert({sourceModule:'attendance',sourceType:'offset_approval',sourceId:id,assigneeUserId:candidate.userId,title:`考勤 · 抵消审批 · ${user.name||user.employeeNo||'员工'} · ${events[0].work_date} · ${events.length}项`});
