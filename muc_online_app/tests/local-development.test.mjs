@@ -32,6 +32,11 @@ test('production, LAN, remote database, external configuration and inherited sec
  for(const change of [{NODE_ENV:'production'},{HOST:'0.0.0.0'},{PORT:'8788'},{DATABASE_URL:'postgresql://remote/production'},{ATTENDANCE_ENV_FILE:'/private/config'},{DINGTALK_APP_SECRET:'secret'},{COS_SECRET_ID:'secret'},{WECHAT_APP_ID:'secret'},{INITIAL_ADMIN_PASSWORD:'secret'},{MUC_LOCAL_DEVELOPMENT_PROFILE:'unknown'}])assert.equal(approvedLocalDevelopment(app,{...base,...change}),false);
  assert.equal(approvedLocalDevelopment('/Users/developer/Documents/project/muc_online_app',base),false);assert.equal(approvedLocalDevelopment(app,{...base,MUC_LOCAL_DEVELOPMENT_PROFILE:'toString'}),false);
 });
+test('local maintenance startup forwards the explicit nonroutine source selection switch',()=>{
+ const key='MUC_NONROUTINE_SOURCE_SELECTION_ENABLED';
+ assert.equal(localDevelopmentEnvironment(app,'maintenance-personnel',{[key]:'1'})[key],'1');
+ assert.equal(localDevelopmentEnvironment(app,'maintenance-personnel')[key],undefined);
+});
 test('every real synchronizer and non-local runtime path must remain disabled',()=>{
  const base=localDevelopmentEnvironment(app,'attendance-leave');
  for(const key of ['ATTENDANCE_SYNC_ENABLED','ATTENDANCE_WORKER_ENABLED','ATTENDANCE_EVENTS_ENABLED','ATTENDANCE_APPROVAL_PLANS_ENABLED','ATTENDANCE_APPROVAL_PLAN_DUE_ENABLED','ATTENDANCE_VALIDATION_ENABLED'])assert.equal(approvedLocalDevelopment(app,{...base,[key]:'true'}),false);

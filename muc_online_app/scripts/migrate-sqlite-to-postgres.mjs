@@ -100,6 +100,7 @@ const tables = [
   "maintenance_subtask_import_attempts",
   "maintenance_nonroutine_import_sources",
   "maintenance_nonroutine_manual_sources",
+  "maintenance_nonroutine_selections",
   "maintenance_nonroutine_review_cases",
   "maintenance_nonroutine_review_seats",
   "maintenance_nonroutine_review_opinions",
