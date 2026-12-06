@@ -46,7 +46,10 @@ test('DingTalk day report reconciles a single overnight down-punch by its workda
  assert.equal(day.category,'夜班');
  assert.equal(day.punchDetails[1].status,'钉钉报表确认');
  assert.deepEqual(day.punchDetails[1].rawStatus,['NotSigned']);
- assert.equal(day.punchDetails[1].actual,null);assert.equal(day.overtime.seconds,null);
+ assert.equal(day.punchDetails[1].actual,null);
+ assert.equal(day.overtime.actual,null);
+ assert.equal(day.overtime.seconds,0);
+ assert.equal(day.overtime.status,'钉钉报表确认 · 出差');
  assert.equal(day.missingPunchPoints.length,0);
  fail=true;assert.equal((await sync()).category,'夜班');
  fail=false;result='';day=await sync();assert.equal(day.category,'待核对');
