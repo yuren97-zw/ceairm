@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {createHandoverService,HANDOVER_STATUSES,HANDOVER_BASELINE_STATUSES} from '../handover-service.mjs';
-const HANDOVER_TABLES=['handover','handover_opportunity','handover_recipient','handover_change_log','handover_shift_baseline'];
+const HANDOVER_TABLES=['handover','handover_opportunity','handover_recipient','handover_change_log','handover_shift_baseline','handover_submission_snapshot'];
 function fixture(){
  const db=new DatabaseSync(':memory:');
  const service=createHandoverService({db,clock:()=>Date.parse('2026-11-14T08:00:00+08:00')});
@@ -12,7 +12,7 @@ function insertHandover(db,id='hdo-1'){
  db.prepare("insert into handover(id,status,created_by,created_by_name,created_at,from_team_id,from_team_name,to_team_id,to_team_name,updated_at) values(?,'draft','u1','张三','2026-11-14T08:00:00.000Z','TEAM-LINE-1','一组','TEAM-LINE-2','二组','2026-11-14T08:00:00.000Z')").run(id);
  return id;
 }
-test('handover migration creates the five tables and re-applies idempotently',()=>{
+test('handover migrations create all tables and re-apply idempotently',()=>{
  const {db,service}=fixture();
  const tables=db.prepare("select name from sqlite_master where type='table'").all().map(r=>r.name);
  for(const table of HANDOVER_TABLES)assert.ok(tables.includes(table),`缺少表 ${table}`);
