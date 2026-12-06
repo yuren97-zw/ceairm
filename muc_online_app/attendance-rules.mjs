@@ -1,6 +1,6 @@
 import {attendanceCategoryAllowed} from './public/attendance-presentation.mjs';
 // Canonical attendance model: timestamps are milliseconds, work dates are Asia/Shanghai.
-export const RULE_VERSION = 'attendance-api-1.11';
+export const RULE_VERSION = 'attendance-api-1.12';
 const workDateFormatter=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai'});
 export const dayOf=value=>{const date=new Date(value);return Number.isNaN(date.getTime())?'Invalid Date':workDateFormatter.format(date);};
 export const stamp = value => {
@@ -151,6 +151,12 @@ export function classifyDay(input, now=Date.now(), sourceReadAt=null, context={}
     :null;
   const overnightExemption=overnightApproval?{point:overnightPoint,approval:overnightApproval}:null;
   const result={date,category:'待核对',shift:null,purposes:[],issues,reason:'',punchDetails:context.includePunchDetails===false?[]:describePunches(input,now,overnightExemption),overtime:calculateOvertime(input,now),ruleVersion:RULE_VERSION};
+  if(input.crossNightReport?.pointResult==='出差'){
+    const point=points.find(p=>p.type==='OffDuty'&&p.planned===result.overtime.planned);
+    if(point&&crossNightReportStatus(input,point,now)==='confirmed'){
+      result.overtime={...result.overtime,seconds:0,status:'钉钉报表确认 · 出差',reason:'钉钉报表确认下班卡点为出差，下班缺卡次数为0；按计划下班时间记0，实际下班打卡为空'};
+    }
+  }
   if(scheduleInterpretation){
     result.scheduleInterpretation=scheduleInterpretation;
     const status=input.scheduleConflict?'有效打卡（排班待核对）':'有效打卡（无排班）';

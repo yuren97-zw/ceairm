@@ -33,13 +33,24 @@ test('an overnight report cannot exempt another date, a different plan, or a sec
  const report={date:a.date,planId:'2',planned:off,downMissing:0,pointResult:'出差'};
  const baseline={...a,crossNightReport:report};
  assert.equal(classifyDay(baseline,now,now).category,'夜班');
+ const zero=classifyDay(baseline,now,now).overtime;
+ assert.equal(zero.seconds,0);
+ assert.equal(zero.status,'钉钉报表确认 · 出差');
+ assert.equal(zero.planned,off);
+ assert.equal(zero.actual,null);
+ assert.equal(calculateOvertime(baseline,now).seconds,null);
+ assert.equal(classifyDay(baseline,off-1).overtime.seconds,null);
+ assert.equal(classifyDay({...baseline,crossNightReport:{...report,pointResult:'正常'}},now).overtime.seconds,null);
  for(const changed of [{date:'2026-09-22'},{planId:'other'},{planned:off+1000}]){
   assert.equal(classifyDay({...baseline,crossNightReport:{...report,...changed}},now,now).category,'缺卡');
  }
  const extra={type:'OffDuty',planned:off-3600000,planId:'3'};
  assert.equal(classifyDay({...baseline,points:[...a.points,extra]},now,now).category,'缺卡');
  const early={...a.points[1],actual:off-60000,timeResult:'Early',source:'USER'};
- assert.equal(classifyDay({...baseline,punches:[...a.punches,early]},now,now).category,'早退');
+ const withActual=classifyDay({...baseline,punches:[...a.punches,early]},now,now);
+ assert.equal(withActual.category,'早退');
+ assert.equal(withActual.overtime.actual,early.actual);
+ assert.equal(withActual.overtime.status,'已计算');
 });
 test('purpose conflict does not erase reliable night shift',()=>{const a=input();a.approvals=[trip('派驻培训')];const r=classifyDay(a,now);assert.equal(r.category,'夜班');assert.equal(r.purposes[0].status,'conflict');assert.ok(r.issues.length);});
 test('approved business travel fully covering an early departure preserves the day shift and the raw punch',async()=>{
