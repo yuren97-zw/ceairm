@@ -7021,7 +7021,8 @@ function maintenanceRowsFromRows(rows) {
     const rowNumber=originalRows[index+(hasHeader?1:0)].rowNumber;
     const invalid=!maintenanceImportDate(item.date)||!item.aircraftNo?'日期或机号无效':maintenanceFlightNumberError(item);
     if(invalid)errors.push({rowNumber,detail:invalid});
-    return { ...item, rowNumber, date, standardHours: Number(item.standardHours || 0) || 0 };
+    const providedFlightFields=Object.keys(item).filter(field=>hasHeader?map[field]>=0:item[field]!==undefined);
+    return { ...item, providedFlightFields, rowNumber, date, standardHours: Number(item.standardHours || 0) || 0 };
   }).filter(Boolean);
   return { rows: parsed, skipped, errors };
 }
@@ -7183,7 +7184,7 @@ async function runMaintenanceImport(commit) {
     }
     $('#maintenanceImportProgress').textContent=commit?'正在导入，请勿关闭或重复提交…':'正在校验…';
     const endpoint=session.type==='dispatch'?`dispatch-import/${commit?'commit':'preview'}`:session.type==='flights'?'flights/import':'subtasks/import';
-    const data=await apiRequest(`/maintenance/${endpoint}`,{method:'POST',body:{rows:session.rows,validateOnly:!commit,requestId:session.requestId}});
+    const data=await apiRequest(`/maintenance/${endpoint}`,{method:'POST',body:{rows:session.rows,validateOnly:!commit,requestId:session.requestId,...(commit&&session.type==="flights"?{previewToken:session.flightPreviewToken}:{})}});
     if(session.type==='dispatch') {
       session.results=data.results;
       if(!commit)session.rows=session.rows.map((row,index)=>({...row,matchedFlightId:data.results[index].flightId,expectedUpdatedAt:data.results[index].expectedUpdatedAt}));
@@ -7193,8 +7194,9 @@ async function runMaintenanceImport(commit) {
     } else if(session.type==='flights') {
       session.valid=!!data.valid || commit;
       session.summary=data.summary;
+      if(!commit)session.flightPreviewToken=data.previewToken;
       session.results=(data.errors||[]).map(item=>({...item,ok:false,error:item.detail}));
-      $('#maintenanceImportPreview').innerHTML=maintenanceFlightImportFeedback(data.summary,data.errors||[],commit);
+      $('#maintenanceImportPreview').innerHTML=maintenanceFlightImportFeedback(data.summary,data.errors||[],commit,data.changes);
       $('#maintenanceImportProgress').textContent=commit?'导入成功':data.valid?'全部通过，可以确认导入。':'存在异常，请修改对应表格行后重新检查。';
       $('#maintenanceImportConfirm').textContent='确认导入';
     } else {
@@ -7236,8 +7238,12 @@ function maintenanceSubtaskImportSummary(summary,committed=false) {
 function maintenanceSubtaskImportFeedback(summary,errors,committed=false) {
   return `<p>${escapeHtml(maintenanceSubtaskImportSummary(summary,committed))}</p>${errors.map(item=>`<div class="maintenance-import-row">第 ${escapeHtml(item.rowNumber)} 行：${escapeHtml(item.detail||item.error||'校验失败')}</div>`).join('')}`;
 }
-function maintenanceFlightImportFeedback(summary,errors,committed=false) {
-  return `<p>${escapeHtml(maintenanceFlightImportSummary(summary,committed))}</p>${errors.map(item=>`<div class="maintenance-import-row">第 ${escapeHtml(item.rowNumber)} 行 · ${escapeHtml(item.field||'校验')}：${escapeHtml(item.detail||item.error||'校验失败')}</div>`).join('')}`;
+function maintenanceFlightImportFeedback(summary,errors,committed=false,changes=[]) {
+  const labels={flight_no:"进港航班号",departure_flight_no:"出港航班号",aircraft_no:"机号",aircraft_type:"机型",stand:"机位",
+    planned_arrival:"落地时间",planned_departure:"起飞时间",work_kind:"维修机会"};
+  const updates=changes.map(change=>`<div class="maintenance-import-row">第 ${escapeHtml(change.rowNumber)} 行 · ${escapeHtml(change.flightNo)} · ${change.fields.map(field=>
+    `${escapeHtml(labels[field.key])} ${escapeHtml(field.before||"空")} → ${escapeHtml(field.after||"空")}`).join("，")}</div>`).join("");
+  return `<p>${escapeHtml(maintenanceFlightImportSummary(summary,committed))}</p>${updates}${errors.map(item=>`<div class="maintenance-import-row">第 ${escapeHtml(item.rowNumber)} 行 · ${escapeHtml(item.field||"校验")}：${escapeHtml(item.detail||"校验失败")}</div>`).join("")}`;
 }
 
 async function refreshMaintenance() {
