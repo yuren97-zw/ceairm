@@ -1178,9 +1178,46 @@ test('flight plan preview counts unique opportunities, lists original error rows
  const done=await call({rows});assert.equal(done.res.statusCode,200);assert.equal(done.payload.created,1);assert.equal(done.payload.summary.updated,1);
  assert.deepEqual(db.prepare('select * from maintenance_assignments where flight_id=?').all(id),assignmentsBefore);
  assert.equal(db.prepare('select status from maintenance_flights where id=?').get(id).status,'已派工');
- const second=await call({validateOnly:true,rows:[{...base,departureFlightNo:'DO-NOT-OVERWRITE'}]});assert.equal(second.payload.summary.updated,0);
- const existing=await call({rows:[{...base,departureFlightNo:'DO-NOT-OVERWRITE'}]});assert.equal(existing.payload.created,0);
- assert.equal(db.prepare('select departure_flight_no from maintenance_flights where id=?').get(id).departure_flight_no,'MU-FILL');
+ const second=await call({validateOnly:true,rows:[{...base,departureFlightNo:'MU-UPDATED-DEPARTURE'}]});assert.equal(second.payload.summary.updated,1);
+ const existing=await call({rows:[{...base,departureFlightNo:'MU-UPDATED-DEPARTURE'}]});assert.equal(existing.payload.created,0);
+ assert.equal(db.prepare('select departure_flight_no from maintenance_flights where id=?').get(id).departure_flight_no,'MU-UPDATED-DEPARTURE');
+});
+
+test('flight plan reimport matches flight number even when aircraft, stand, departure time and opportunity change',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=(rows,validateOnly=false,previewToken)=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows,validateOnly,previewToken}});
+  const original={date:'2026-12-13',flightNo:'FM9229#&',departureFlightNo:'FM9229#&',aircraftNo:'B5523',aircraftType:'73E',stand:'111',plannedArrival:'0825',plannedDeparture:'0940',workKind:'短停'};
+  const omitted={...original,flightNo:'FM-UNCHANGED-PLAN',departureFlightNo:'FM-UNCHANGED-PLAN'};
+  assert.equal((await call([original,{...original,date:'2026-12-14'},omitted])).payload.created,3);
+  const omittedBefore=db.prepare("select * from maintenance_flights where date=? and flight_no=?").get(omitted.date,omitted.flightNo);
+  const first=db.prepare("select id from maintenance_flights where date=? and flight_no=?").get(original.date,original.flightNo);
+  const update={...original,aircraftNo:'B5524',stand:'112',plannedDeparture:'',workKind:'航后'};
+  const preview=await call([update],true);
+  assert.equal(preview.payload.summary.updated,1);
+  assert.equal(preview.payload.summary.created,0);
+  assert.equal(db.prepare('select work_kind from maintenance_flights where id=?').get(first.id).work_kind,'短停');
+  assert.ok(preview.payload.changes[0].fields.some(field=>field.key==='planned_departure'&&field.after===''));
+  const result=await call([update],false,preview.payload.previewToken);
+  assert.equal(result.res.statusCode,200,JSON.stringify(result.payload));
+  assert.equal(result.payload.created,0);
+  const rows=db.prepare('select id,date,work_kind,aircraft_no,stand,planned_departure from maintenance_flights where flight_no=? order by date').all(original.flightNo);
+  assert.equal(rows.length,2);
+  assert.deepEqual({...rows[0]},{id:first.id,date:original.date,work_kind:'航后',aircraft_no:'B5524',stand:'112',planned_departure:''});
+  assert.equal(rows[1].work_kind,'短停');
+  assert.deepEqual(db.prepare("select * from maintenance_flights where id=?").get(omittedBefore.id),omittedBefore);
+  assert.equal((await call([update])).payload.summary.updated,0);
+  const conflict=await call([update,{...update,stand:'113'}]);
+  assert.equal(conflict.res.statusCode,400);
+  assert.equal(db.prepare('select stand from maintenance_flights where id=?').get(first.id).stand,'112');
+  const move={...update,stand:'114'};
+  const stale=(await call([move],true)).payload.previewToken;
+  assert.equal((await call([{...update,stand:'115'}])).res.statusCode,200);
+  assert.equal((await call([move],false,stale)).res.statusCode,409);
+  db.prepare("update maintenance_flights set status='已派工' where id=?").run(first.id);
+  const protectedPreview=await call([{...update,aircraftNo:'B5525'}],true);
+  assert.equal(protectedPreview.payload.valid,false);
+  assert.equal(db.prepare('select aircraft_no from maintenance_flights where id=?').get(first.id).aircraft_no,'B5524');
 });
 
 test("additional work import requires chapters, skips duplicate projects and rolls back the whole file on errors", async () => {
@@ -1278,7 +1315,7 @@ test("additional work import requires chapters, skips duplicate projects and rol
   }
 });
 
-test("departure flight number survives old updates and import only fills an empty value", async () => {
+test("departure flight number survives old updates and plan import updates explicit flight details", async () => {
   const login = await request("/api/login", { method: "POST", body: { username: "54002010", password: "muc2026" } });
   const cookie = String(login.res.headers["Set-Cookie"] || login.res.headers["set-cookie"] || "").split(";")[0];
   const base = { date: "2026-07-12", flightNo: "MU6406&", aircraftNo: "B-6406", aircraftType: "A321", stand: "117", plannedArrival: "0043+", plannedDeparture: "0130", workKind: "航后" };
@@ -1301,10 +1338,11 @@ test("departure flight number survives old updates and import only fills an empt
   assert.equal(imported.payload.created, 0);
   const after = db.prepare("select * from maintenance_flights where id=?").get(id);
   assert.equal(after.departure_flight_no, "MU6408");
-  for (const key of Object.keys(before).filter(key => !["departure_flight_no", "updated_by", "updated_at"].includes(key))) assert.equal(after[key], before[key]);
+  assert.equal(after.planned_arrival, "2222");
+  for (const key of Object.keys(before).filter(key => !["departure_flight_no", "planned_arrival", "updated_by", "updated_at"].includes(key))) assert.equal(after[key], before[key]);
   const repeated = await request("/api/maintenance/flights/import", { method: "POST", cookie, body: { rows: [{ ...base, departureFlightNo: "MU6409" }] } });
   assert.equal(repeated.res.statusCode, 200);
-  assert.equal(db.prepare("select departure_flight_no from maintenance_flights where id=?").get(id).departure_flight_no, "MU6408");
+  assert.equal(db.prepare("select departure_flight_no from maintenance_flights where id=?").get(id).departure_flight_no, "MU6409");
 });
 
 test("release-only report confirmation always waits for task-tree review", async () => {
