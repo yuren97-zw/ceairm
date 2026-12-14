@@ -13675,14 +13675,21 @@ function pumpInfoSync(forceHeartbeat=false){
 }
 // ===== 航班计划自动同步（定时轮询对象存储，见 flight-sync-cos.mjs）。默认关闭，桶名和执行账号配好后用 FLIGHT_SYNC_ENABLED=1 启用 =====
 let flightSyncCosClient = null;
-// 自动建出来的维修机会记在这个账号名下，口径与导入时的操作人校验一致：在岗、有效、有导入维修机会权限。
+// 自动建出来的维修机会记在这个账号名下，口径与导入时的操作人校验一致：在岗、有效，权限和维修范围都要够。
+// 缺哪一项都在这里说清楚，不要等同步到一半才整份计划被拒。
 function flightSyncActor() {
   const id = String(process.env.FLIGHT_SYNC_ACTOR_USER_ID || "").trim();
   if (!id) return { problem: "没有指定执行账号（FLIGHT_SYNC_ACTOR_USER_ID）" };
   const row = db.prepare("select u.* from users u join personnel p on p.id=u.person_id where u.id=? and coalesce(u.status,'active')='active' and p.data_status='active' and coalesce(p.employment_status,'') not in ('离职','停职')").get(id);
   const user = row ? toUser(row) : null;
   if (!user?.id) return { problem: `执行账号 ${id} 不存在或已停用` };
-  if (!hasRbac(user, "maintenance.opportunity.import")) return { problem: `执行账号 ${id}（${user.name}）没有导入维修机会的权限` };
+  const who = `执行账号 ${id}（${user.name}）`;
+  if (!hasRbac(user, "maintenance.opportunity.import")) return { problem: `${who}没有导入维修机会的权限` };
+  // 计划把已派工机会的类别改了，要把原派工退回
+  if (!hasRbac(user, "maintenance.assignment.manage")) return { problem: `${who}没有派工权限（维修机会的类别随计划变化时要退回派工）` };
+  if (process.env.FLIGHT_SYNC_CLEANUP === "1" && !hasRbac(user, "maintenance.opportunity.delete")) return { problem: `${who}没有删除维修机会的权限（打开对账清理要用）` };
+  // 范围不是全部的话，别人建的维修机会改不了、也删不了
+  if (!personnelAccess.hasAll(user, "maintenance")) return { problem: `${who}的维修范围不是全部（别人建的维修机会更新不了）` };
   return { user };
 }
 const flightSync = createFlightSync({
@@ -13763,4 +13770,4 @@ if (process.env.MUC_NO_LISTEN !== "1") {
 // are applied now; idempotent (audit unique key). No-op on an empty/fresh database.
 try{refreshMaintenanceStandardEffectiveReferences({id:'system',personId:'',name:'标准生效引用核对'});}catch(error){console.error('标准生效引用核对失败',error.message);}
 
-export { actionTaskRealtime, attendanceService, route, measuredRoute, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, db, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, seedRbac, authorizationProjects, personnelDeletion, personnelAccess, capabilityService, refreshMaintenanceStandardEffectiveReferences, maintenanceOvernightFeedbackService };
+export { actionTaskRealtime, attendanceService, route, measuredRoute, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport, flightSyncActor, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, db, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, seedRbac, authorizationProjects, personnelDeletion, personnelAccess, capabilityService, refreshMaintenanceStandardEffectiveReferences, maintenanceOvernightFeedbackService };
