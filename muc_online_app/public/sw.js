@@ -1,10 +1,10 @@
-const CACHE_NAME = "airline-operations-center-shell-v58";
+const CACHE_NAME = "airline-operations-center-shell-v59";
 const APP_SHELL = [
   "/",
   "/login",
   "/dashboard",
   "/config.js",
-  "/app.js?v=20261128-nonroutine-dialogs",
+  "/app.js?v=20261213-flight-plan-update",
   "/maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs",
   "/attendance.mjs?v=2",
   "/attendance-view.mjs",

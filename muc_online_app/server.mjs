@@ -6170,39 +6170,135 @@ function invalidateMaintenanceReportCategory(flightId, reportType, user, reason 
   return true;
 }
 
-function prepareMaintenanceFlightImport(rows) {
-  const prepared=[], errors=[], groups=new Map(), keys=new Set();
-  for (const [index,raw] of rows.entries()) {
-    const rowNumber=Number.isInteger(raw?.rowNumber) && raw.rowNumber>0 ? raw.rowNumber : index+1;
-    let rowKey='';
-    try {
-      const payload={...maintenanceFlightPayload(raw),source:'Excel导入',status:'未派工'};
-      const subPayload=maintenanceSubtaskPayload(raw);
-      if(subPayload.title||subPayload.cardNo||subPayload.content)assertMaintenanceLegacyTowCreation(subPayload.category);
+const flightImportFields = [
+  ["flight_no","flightNo","flight_no","航班号","进港航班号"],
+  ["departure_flight_no","departureFlightNo","departure_flight_no","出港航班号"],
+  ["aircraft_no","aircraftNo","aircraft_no","机号"],
+  ["aircraft_type","aircraftType","aircraft_type","机型"],
+  ["stand","stand","机位"],
+  ["planned_arrival","plannedArrival","planned_arrival","计划落地时间"],
+  ["planned_departure","plannedDeparture","planned_departure","计划起飞时间"],
+  ["work_kind","workKind","maintenanceOpportunity","maintenance_opportunity","work_kind","维修机会","workType","work_type","工作类型","工作种类"]
+];
+const flightImportNumber = value => String(value ?? "").trim().toUpperCase();
+
+function maintenanceFlightImportHasWork(flight) {
+  return flight.status !== "未派工" || flight.archived_at || flight.report_finalized_at || flight.routine_hours_snapshot ||
+    ["maintenance_assignments", "maintenance_subtasks", "maintenance_report_batches", "maintenance_report_drafts",
+     "maintenance_work_reports", "maintenance_hour_results", "maintenance_sortie_results"].some(table =>
+      db.prepare(`select 1 from ${table} where flight_id=? limit 1`).get(flight.id));
+}
+
+function prepareMaintenanceFlightImport(rows, manager) {
+  const prepared=[],errors=[],groups=new Map(),seenTargets=new Map(),seenNumbers=new Map();
+  const candidatesFor=db.prepare("select * from maintenance_flights where date=? and location_id=?");
+  const candidatesByScope=new Map();
+  for(const [index,raw] of rows.entries()){
+    const rowNumber=Number.isInteger(raw?.rowNumber)&&raw.rowNumber>0?raw.rowNumber:index+1;
+    try{
+      const payload={...maintenanceFlightPayload(raw),source:"Excel导入",status:"未派工"};
       payload.date=normalizeMaintenanceStatsDate(payload.date);
       const invalid=maintenanceFlightValidationError(payload);
       if(invalid)throw new Error(invalid);
-      const primaryNo=['航前','三方航前'].includes(payload.workKind)?payload.departureFlightNo:payload.flightNo||payload.departureFlightNo||'';
-      const key=[payload.date,payload.aircraftNo.toLowerCase(),payload.workKind,primaryNo.toLowerCase(),payload.location.id].join('|');
-      rowKey=key;keys.add(key);
-      let group=groups.get(key);
-      if(!group) {
-        const column=['航前','三方航前'].includes(payload.workKind)||!payload.flightNo && payload.departureFlightNo?'departure_flight_no':'flight_no';
-        const matches=db.prepare(`select * from maintenance_flights where date=? and lower(trim(aircraft_no))=? and work_kind=? and lower(trim(${column}))=? and location_id=?`).all(payload.date,payload.aircraftNo.toLowerCase(),payload.workKind,primaryNo.toLowerCase(),payload.location.id);
-        if(matches.length>1)throw new Error('匹配到多个维修机会，请核对航班计划');
-        group={existing:matches[0]||null,update:false};groups.set(key,group);
+      const subPayload=maintenanceSubtaskPayload(raw);
+      if(subPayload.title||subPayload.cardNo||subPayload.content)assertMaintenanceLegacyTowCreation(subPayload.category);
+      const arrival=flightImportNumber(payload.flightNo),departure=flightImportNumber(payload.departureFlightNo);
+      const preflight=["航前","三方航前"].includes(payload.workKind);
+      const primary=(preflight?departure:arrival)||departure;
+      const scope=JSON.stringify([payload.date,payload.location.id]);
+      const key=JSON.stringify([scope,primary||[flightImportNumber(payload.aircraftNo),payload.workKind]]);
+      for(const number of new Set([arrival,departure].filter(Boolean))){
+        const numberKey=JSON.stringify([scope,number]),previous=seenNumbers.get(numberKey);
+        if(previous&&previous!==key)throw new Error("本批有多行共用同一个航班号，请核对是否属于同一维修机会");
+        seenNumbers.set(numberKey,key);
       }
-      if(group.existing && !group.existing.departure_flight_no && payload.departureFlightNo)group.update=true;
-      prepared.push({raw,payload});
-    } catch(error) {
-      if(!rowKey) keys.add(JSON.stringify([String(raw?.date||''),String(raw?.aircraftNo||'').toLowerCase(),String(raw?.workKind||'航后'),String(raw?.flightNo||raw?.departureFlightNo||'').toLowerCase(),String(raw?.locationName||raw?.locationId||defaultMaintenanceLocationId)]));
-      const message=error.message || '校验失败';
-      const field=/地点/.test(message)?'作业地点':/出港/.test(message)?'出港航班号':/进港|航班号/.test(message)?'航班号':/日期|机号/.test(message)?'日期/机号':/机型|工时/.test(message)?'机型':'匹配';
-      errors.push({rowNumber,field,detail:message});
+      if(!candidatesByScope.has(scope))candidatesByScope.set(scope,candidatesFor.all(payload.date,payload.location.id));
+      const candidates=candidatesByScope.get(scope);
+      const matches=candidates.filter(row=>{
+        const oldArrival=flightImportNumber(row.flight_no),oldDeparture=flightImportNumber(row.departure_flight_no);
+        if(!primary)return !oldArrival&&!oldDeparture&&flightImportNumber(row.aircraft_no)===flightImportNumber(payload.aircraftNo)&&row.work_kind===payload.workKind;
+        return (arrival&&(arrival===oldArrival||arrival===oldDeparture))||(departure&&(departure===oldArrival||departure===oldDeparture));
+      });
+      if(matches.length>1)throw new Error("同日同地点匹配到多个同航班号的维修机会，请人工核对");
+      const existing=matches[0]??null;
+      if(existing){
+        const previous=seenTargets.get(existing.id);
+        if(previous&&previous!==key)throw new Error("本批不同航班行匹配到同一维修机会，请人工核对");
+        seenTargets.set(existing.id,key);
+      }
+      const supplied=Array.isArray(raw.providedFlightFields)?raw.providedFlightFields:null;
+      const fields=Object.fromEntries(flightImportFields.filter(([, ...aliases])=>aliases.some(alias=>Object.hasOwn(raw,alias)&&(!supplied||supplied.includes(alias))))
+        .map(([column,field])=>[column,payload[field]??""]));
+      if(existing){
+        for(const [column,value] of Object.entries(fields))if(String(existing[column]??"")===value)delete fields[column];
+      }
+      const group=groups.get(key);
+      const facts=JSON.stringify([existing?.id??null,fields]);
+      if(group&&group.facts!==facts)throw new Error("本批同航班号有不同的计划内容，请核对后只保留一份");
+      if(!group){
+        if(existing&&Object.keys(fields).length){
+          maintenanceCurrentMutationActor(manager,existing.id,"maintenance.opportunity.import");
+          const identityChanged=["flight_no","aircraft_no","aircraft_type","work_kind"].some(column=>Object.hasOwn(fields,column));
+          if(existing.archived_at||existing.report_finalized_at||["已提报","待复核","已确认"].includes(existing.status)||
+            (identityChanged&&maintenanceFlightImportHasWork(existing))){
+            throw new Error("原维修机会已有业务记录或已锁定，请人工核对本次计划变更");
+          }
+        }
+        groups.set(key,{existing,fields,facts,rowNumber,payload});
+      }
+      prepared.push({raw,payload,matchKey:key,group:groups.get(key)});
+    }catch(error){
+      const detail=error.message||"校验失败";
+      const field=/地点/.test(detail)?"作业地点":/航班号/.test(detail)?"航班号":/日期|机号/.test(detail)?"日期/机号":"匹配";
+      errors.push({rowNumber,field,detail});
     }
   }
   const items=[...groups.values()];
-  return {prepared,errors,summary:{dataRows:rows.length,total:keys.size,matched:items.filter(g=>g.existing).length,updated:items.filter(g=>g.update).length,created:items.filter(g=>!g.existing).length,abnormal:errors.length}};
+  const changes=items.filter(item=>item.existing&&Object.keys(item.fields).length).map(({existing,fields,rowNumber,payload})=>({
+    rowNumber,flightNo:payload.flightNo||payload.departureFlightNo,fields:Object.entries(fields).map(([key,after])=>({key,before:existing[key]??"",after}))
+  }));
+  const previewToken=crypto.createHash("sha256").update(JSON.stringify([rows,items.map(item=>[item.existing?.id,item.existing?.updated_at,item.fields])])).digest("hex");
+  return {prepared,errors,changes,previewToken,summary:{dataRows:rows.length,total:groups.size+errors.length,matched:items.filter(item=>item.existing).length,
+    updated:items.filter(item=>item.existing&&Object.keys(item.fields).length).length,created:items.filter(item=>!item.existing).length,abnormal:errors.length}};
+}
+
+function commitMaintenanceFlightImport(rows, manager, previewToken) {
+  return maintenanceTransaction(()=>{
+    const checked=prepareMaintenanceFlightImport(rows,manager);
+    if(previewToken!==undefined&&previewToken!==checked.previewToken)throw maintenanceReviewError("航班计划已变化，请重新检查预览",409);
+    if(!rows.length||checked.errors.length)throw Object.assign(maintenanceReviewError("航班计划校验失败，未导入任何数据"),
+      {details:{errors:checked.errors,summary:checked.summary}});
+    let created=0,subCreated=0;
+    const imported=new Map();
+    for(const {raw,payload,matchKey,group} of checked.prepared){
+      let flight=imported.get(matchKey);
+      if(!flight){
+        const {existing,fields}=group;
+        if(!existing){flight=insertMaintenanceFlight(payload,manager);created++;}
+        else{
+          const columns=Object.keys(fields);
+          if(columns.length){
+            const after={...fields,...(Object.hasOwn(fields,"work_kind")?{work_type:fields.work_kind}:{})};
+            db.prepare(`update maintenance_flights set ${Object.keys(after).map(column=>`${column}=?`).join(",")},updated_at=?,updated_by=? where id=?`)
+              .run(...Object.values(after),timestampAfter(existing.updated_at),manager.id,existing.id);
+            maintenanceLog(manager,"flight_import_updated","flight",existing.id,existing.id,JSON.stringify({
+              before:Object.fromEntries(Object.keys(after).map(column=>[column,existing[column]])),after
+            }));
+          }
+          flight=publicMaintenanceFlight(db.prepare("select * from maintenance_flights where id=?").get(existing.id));
+        }
+        imported.set(matchKey,flight);
+      }
+      const subPayload=maintenanceSubtaskPayload(raw);
+      if(subPayload.title||subPayload.cardNo||subPayload.content){
+        subPayload.title||=subPayload.cardNo||`${payload.workKind}非例行`;
+        insertMaintenanceSubtask(flight.id,subPayload,manager);
+        subCreated++;
+      }
+    }
+    audit(manager,"maintenance_import","maintenance","flights",`维修机会新增 ${created} 条，更新 ${checked.summary.updated} 条，非例行 ${subCreated} 条`);
+    return {created,subCreated,skipped:0,summary:checked.summary};
+  });
 }
 
 function maintenanceDispatchMutationContext(ownerType, ownerId, user, expectedUpdatedAt) {
@@ -9555,48 +9651,12 @@ async function routeRequestMain(req, res) {
       const p = await bodyJson(req);
       const rows = Array.isArray(p.rows) ? p.rows : [];
       if (p.validateOnly) {
-        const checked=prepareMaintenanceFlightImport(rows);
-        return send(res,200,{valid:rows.length>0 && !checked.errors.length,summary:checked.summary,errors:checked.errors});
+        const checked=prepareMaintenanceFlightImport(rows, manager);
+        return send(res,200,{valid:rows.length>0 && !checked.errors.length,summary:checked.summary,errors:checked.errors,changes:checked.changes,previewToken:checked.previewToken});
       }
-      let created = 0;
-      let subCreated = 0;
-      let skipped = 0;
-      const imported = new Map();
-      let summary;
-      maintenanceTransaction(() => {
-      const checked=prepareMaintenanceFlightImport(rows);
-      if(!rows.length || checked.errors.length)throw Object.assign(maintenanceReviewError('航班计划校验失败，未导入任何数据'),{details:{errors:checked.errors,summary:checked.summary}});
-      summary=checked.summary;
-      const importRows=checked.prepared;
-      for (const { raw, payload } of importRows) {
-        const primaryNo = ["航前", "三方航前"].includes(payload.workKind) ? payload.departureFlightNo : payload.flightNo || payload.departureFlightNo || "";
-        const matchKey = [payload.date, payload.aircraftNo.toLowerCase(), payload.workKind, primaryNo.toLowerCase(), payload.location.id].join("|");
-        let flight = imported.get(matchKey);
-        if (!flight) {
-          const numberColumn = ["航前", "三方航前"].includes(payload.workKind) || !payload.flightNo && payload.departureFlightNo ? "departure_flight_no" : "flight_no";
-          const matches = db.prepare(`select * from maintenance_flights where date=? and lower(trim(aircraft_no))=? and work_kind=? and lower(trim(${numberColumn}))=? and location_id=?`).all(payload.date, payload.aircraftNo.toLowerCase(), payload.workKind, primaryNo.toLowerCase(), payload.location.id);
-          if (matches.length > 1) throw maintenanceReviewError("匹配到多个维修机会，请先核对航班计划");
-          const existing = matches[0];
-          flight = existing ? publicMaintenanceFlight(existing) : insertMaintenanceFlight(payload, manager);
-          if (!existing) created++;
-          imported.set(matchKey, flight);
-        }
-        if (flight && !flight.departureFlightNo && payload.departureFlightNo) {
-          const updated = db.prepare("update maintenance_flights set departure_flight_no=?,updated_by=?,updated_at=? where id=? and coalesce(departure_flight_no,'')=''")
-            .run(payload.departureFlightNo, manager.id, now(), flight.id);
-          if (updated.changes) flight.departureFlightNo = payload.departureFlightNo;
-        }
-        const subPayload = maintenanceSubtaskPayload(raw);
-        if (subPayload.title || subPayload.cardNo || subPayload.content) {
-          subPayload.title ||= subPayload.cardNo || `${payload.workKind}非例行`;
-          insertMaintenanceSubtask(flight.id, subPayload, manager);
-          subCreated++;
-        }
-      }
-      audit(manager, "maintenance_import", "maintenance", "flights", `维修机会 ${created} 条，非例行 ${subCreated} 条`);
-      });
+      const result=commitMaintenanceFlightImport(rows,manager,p.previewToken);
       bumpMaintenanceVersion("", "maintenance.imported");
-      return send(res, 200, { created, subCreated, skipped, summary });
+      return send(res, 200, result);
     }
     if (method === "POST" && url.pathname === "/api/maintenance/flights") {
       const manager = requireLogin(req, res);
@@ -12131,48 +12191,12 @@ async function routeRequestMaintenance(req, res) {
       const p = await bodyJson(req);
       const rows = Array.isArray(p.rows) ? p.rows : [];
       if (p.validateOnly) {
-        const checked=prepareMaintenanceFlightImport(rows);
-        return send(res,200,{valid:rows.length>0 && !checked.errors.length,summary:checked.summary,errors:checked.errors});
+        const checked=prepareMaintenanceFlightImport(rows, manager);
+        return send(res,200,{valid:rows.length>0 && !checked.errors.length,summary:checked.summary,errors:checked.errors,changes:checked.changes,previewToken:checked.previewToken});
       }
-      let created = 0;
-      let subCreated = 0;
-      let skipped = 0;
-      const imported = new Map();
-      let summary;
-      maintenanceTransaction(() => {
-      const checked=prepareMaintenanceFlightImport(rows);
-      if(!rows.length || checked.errors.length)throw Object.assign(maintenanceReviewError('航班计划校验失败，未导入任何数据'),{details:{errors:checked.errors,summary:checked.summary}});
-      summary=checked.summary;
-      const importRows=checked.prepared;
-      for (const { raw, payload } of importRows) {
-        const primaryNo = ["航前", "三方航前"].includes(payload.workKind) ? payload.departureFlightNo : payload.flightNo || payload.departureFlightNo || "";
-        const matchKey = [payload.date, payload.aircraftNo.toLowerCase(), payload.workKind, primaryNo.toLowerCase(), payload.location.id].join("|");
-        let flight = imported.get(matchKey);
-        if (!flight) {
-          const numberColumn = ["航前", "三方航前"].includes(payload.workKind) || !payload.flightNo && payload.departureFlightNo ? "departure_flight_no" : "flight_no";
-          const matches = db.prepare(`select * from maintenance_flights where date=? and lower(trim(aircraft_no))=? and work_kind=? and lower(trim(${numberColumn}))=? and location_id=?`).all(payload.date, payload.aircraftNo.toLowerCase(), payload.workKind, primaryNo.toLowerCase(), payload.location.id);
-          if (matches.length > 1) throw maintenanceReviewError("匹配到多个维修机会，请先核对航班计划");
-          const existing = matches[0];
-          flight = existing ? publicMaintenanceFlight(existing) : insertMaintenanceFlight(payload, manager);
-          if (!existing) created++;
-          imported.set(matchKey, flight);
-        }
-        if (flight && !flight.departureFlightNo && payload.departureFlightNo) {
-          const updated = db.prepare("update maintenance_flights set departure_flight_no=?,updated_by=?,updated_at=? where id=? and coalesce(departure_flight_no,'')=''")
-            .run(payload.departureFlightNo, manager.id, now(), flight.id);
-          if (updated.changes) flight.departureFlightNo = payload.departureFlightNo;
-        }
-        const subPayload = maintenanceSubtaskPayload(raw);
-        if (subPayload.title || subPayload.cardNo || subPayload.content) {
-          subPayload.title ||= subPayload.cardNo || `${payload.workKind}非例行`;
-          insertMaintenanceSubtask(flight.id, subPayload, manager);
-          subCreated++;
-        }
-      }
-      audit(manager, "maintenance_import", "maintenance", "flights", `维修机会 ${created} 条，非例行 ${subCreated} 条`);
-      });
+      const result=commitMaintenanceFlightImport(rows,manager,p.previewToken);
       bumpMaintenanceVersion("", "maintenance.imported");
-      return send(res, 200, { created, subCreated, skipped, summary });
+      return send(res, 200, result);
     }
     if (method === "POST" && url.pathname === "/api/maintenance/flights") {
       const manager = requireLogin(req, res);
