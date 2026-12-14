@@ -185,13 +185,14 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
       const snapshot = parseFlightSnapshot(body, item);
       row.content_sha256 = snapshot.contentSha256;
       const rows = toImportRows(snapshot);
-      const checked = prepareImport(rows, actor);
+      const checked = prepareImport(rows, actor, { sync: true });
       if (checked.errors.length) {
         throw rejection(`导入校验未通过：${checked.errors.slice(0, 3).map(error => `第 ${error.rowNumber} 行${error.field}，${error.detail}`).join("；")}`);
       }
       row.updated_count = checked.summary.updated;
+      row.manual_count = checked.manualSkipped.length;
       if (checked.summary.created || checked.summary.updated) {
-        row.created_count = commitImport(rows, actor, checked.previewToken).created;
+        row.created_count = commitImport(rows, actor, checked.previewToken, { sync: true }).created;
         afterApply();
       }
       row.status = "applied";
@@ -205,7 +206,7 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
   }
 
   async function run(epoch, mode, actor) {
-    const result = { mode, listed: 0, applied: 0, created: 0, updated: 0, superseded: 0, stale: 0, rejected: 0, failed: 0, latest: "" };
+    const result = { mode, listed: 0, applied: 0, created: 0, updated: 0, manual: 0, superseded: 0, stale: 0, rejected: 0, failed: 0, latest: "" };
     const objects = await store.list(prefix);
     if (epoch !== state.epoch) return result;
     state.lastListedAt = now().toISOString();
@@ -262,7 +263,7 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
       const outcome = await apply(item, actor, epoch);
       if (!outcome) return result;
       result[outcome.status] += 1;
-      if (outcome.status === "applied") { result.created += outcome.created_count; result.updated += outcome.updated_count; result.latest = outcome.object_key; }
+      if (outcome.status === "applied") { result.created += outcome.created_count; result.updated += outcome.updated_count; result.manual += outcome.manual_count || 0; result.latest = outcome.object_key; }
     }
     db.prepare(`delete from ${TABLE} where processed_at<?`).run(shiftDateKey(today, -90));
     state.lastOkAt = now().toISOString();
