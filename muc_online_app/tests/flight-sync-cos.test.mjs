@@ -412,28 +412,39 @@ test("check mode only verifies listing; a hung check times out without blocking 
   assert.equal(hung.service.status().alert, "航班自动同步连不上云存储：检查超时：对象存储没有响应");
 });
 
-test("polling starts only when enabled, repeats at the interval and can be stopped", async () => {
-  const timers = [];
-  const fakeTimers = { setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer() {} };
+test("polling starts only when enabled, keeps repeating at the interval and can be stopped", async () => {
+  const timers = [], cleared = [];
+  const fakeTimers = { setTimer: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimer(id) { cleared.push(id); } };
   const db = new DatabaseSync(":memory:");
   db.exec(FLIGHT_SYNC_SCHEMA);
-  let fired = 0;
-  const build = config => createFlightSync({ db, store: { list: async () => { fired += 1; return []; }, read: async () => Buffer.alloc(0) },
+  let fired = 0, failNext = false;
+  const build = config => createFlightSync({ db, store: { list: async () => { fired += 1; if (failNext) { failNext = false; throw new Error("连不上对象存储"); } return []; }, read: async () => Buffer.alloc(0) },
     resolveActor: () => ({ user: { id: "a", name: "执行账号" } }), prepareImport: () => ({ errors: [], summary: { created: 0, updated: 0 } }), commitImport: () => ({ created: 0 }), ...fakeTimers, config });
   const service = build({ enabled: true, bucket: "b", region: "ap-beijing", intervalMs: 1000 });
+  const settle = () => new Promise(resolve => setTimeout(resolve, 10));
   service.start({ delayMs: 5 });
   service.start();                                                         // 重复启动不会多开
   assert.equal(service.intervalMs, 10000);                                 // 间隔有下限
   assert.deepEqual(timers.map(timer => timer.ms), [5]);
-  timers[0].fn();
-  assert.deepEqual(timers.map(timer => timer.ms), [5, 10000]);
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(fired, 1);                                                  // 启动后立刻先查一轮
+  // 一个定时器接一个定时器地触发，像真实运行那样：每一轮开始时下一轮必须已经排好，中间有一轮出错也一样。
+  // 线上曾经在这里断掉——只排了头两轮，之后的快照再也没人取。
+  for (const expected of [1, 2, 3, 4, 5]) {
+    timers[timers.length - 1].fn();
+    assert.deepEqual(timers.map(timer => timer.ms), [5, ...Array(expected).fill(10000)]);
+    failNext = expected === 3;
+    await settle();
+    assert.equal(fired, expected);
+  }
   service.stop();
+  assert.deepEqual(cleared, [timers.length]);                              // 停的时候把排好的那一轮撤掉
+  timers[timers.length - 1].fn();                                          // 已经撤掉的这一轮即使被调到，也不会再往下排
+  await settle();
+  assert.equal(timers.length, 6);
+  assert.equal(fired, 5);
   build({ enabled: false, bucket: "b", region: "ap-beijing" }).start();
-  await new Promise(resolve => setTimeout(resolve, 10));
-  assert.equal(timers.length, 2);
-  assert.equal(fired, 1);
+  await settle();
+  assert.equal(timers.length, 6);
+  assert.equal(fired, 5);
 });
 
 test("object storage adapter: the real SDK lists across pages and reads with a byte range", async t => {
