@@ -143,32 +143,43 @@ test("a running server turns snapshots in the bucket into opportunities through 
   assert.equal(empty.payload.status.alert, `今天（${DAY}）的航班计划还没有同步到系统`);
   assert.equal(empty.payload.status.bucket, BUCKET);
 
+  // 有人在页面上手工录了计划里的那班航后（停到别的机位）：自动同步认出它，不修改、不另建。
+  const manualRow = { date: DAY, flightNo: "MU9103&", aircraftNo: "B1002", aircraftType: "321", workKind: "航后", stand: "777", plannedArrival: "1905" };
+  const manual = await call(port, "/api/maintenance/flights", { method: "POST", cookie, body: manualRow });
+  assert.equal(manual.status, 201, JSON.stringify(manual.payload));
+
   upload(files, object("0800", "aaaaaaaa"), snapshot(plan()));
   const first = await poll();
-  assert.deepEqual([first.payload.result.applied, first.payload.result.created], [1, 3]);
+  assert.deepEqual([first.payload.result.applied, first.payload.result.created, first.payload.result.manual], [1, 2, 1], JSON.stringify(first.payload));
   assert.equal(first.payload.status.alert, "");
   assert.match(first.payload.status.todayAppliedAt, /^\d{4}-\d{2}-\d{2}T/);
-  assert.deepEqual(query(database, "select aircraft_no as tail, aircraft_type as type, stand, planned_arrival as arrival, planned_departure as departure, work_kind as kind, status, created_by as actor from maintenance_flights order by tail"), [
-    { tail: "B1001", type: "320", stand: "113", arrival: "0805", departure: "0930", kind: "短停", status: "未派工", actor: "54002010" },
-    { tail: "B1002", type: "321", stand: "120", arrival: "1905", departure: "", kind: "航后", status: "未派工", actor: "54002010" },
-    { tail: "B1003", type: "321", stand: "117", arrival: "", departure: "0720", kind: "航前", status: "未派工", actor: "54002010" }
+  assert.deepEqual(query(database, "select aircraft_no as tail, aircraft_type as type, stand, planned_arrival as arrival, planned_departure as departure, work_kind as kind, status, source, created_by as actor from maintenance_flights order by tail"), [
+    { tail: "B1001", type: "320", stand: "113", arrival: "0805", departure: "0930", kind: "短停", status: "未派工", source: "航班同步", actor: "54002010" },
+    { tail: "B1002", type: "321", stand: "777", arrival: "1905", departure: "", kind: "航后", status: "未派工", source: "手工录入", actor: "54002010" },
+    { tail: "B1003", type: "321", stand: "117", arrival: "", departure: "0720", kind: "航前", status: "未派工", source: "航班同步", actor: "54002010" }
+  ]);
+  assert.deepEqual(query(database, "select detail from audit_logs where action='maintenance_import' order by created_at"), [
+    { detail: "维修机会新增 2 条，更新 0 条，非例行 0 条，人工录入 1 条未改动" }
   ]);
   assert.equal((await poll()).payload.result.applied, 0);            // 处理过的快照不会再碰
 
-  upload(files, object("1730", "bbbbbbbb"), snapshot(plan({ standIn: "301", standOut: "301" })));
+  const moved = plan().map(row => ({ ...row, standIn: "301", standOut: "301" }));   // 三条的机位都换了
+  upload(files, object("1730", "bbbbbbbb"), snapshot(moved));
   const update = await poll();
-  assert.deepEqual([update.payload.result.applied, update.payload.result.created, update.payload.result.updated], [1, 0, 1]);
-  assert.equal(query(database, "select stand from maintenance_flights where work_kind='短停'")[0].stand, "301");
+  assert.deepEqual([update.payload.result.applied, update.payload.result.created, update.payload.result.updated, update.payload.result.manual], [1, 0, 2, 1], JSON.stringify(update.payload));
+  assert.deepEqual(query(database, "select aircraft_no as tail, stand, source from maintenance_flights order by tail"), [   // 两条跟着新快照走，人工录的那条原样
+    { tail: "B1001", stand: "301", source: "航班同步" }, { tail: "B1002", stand: "777", source: "手工录入" }, { tail: "B1003", stand: "301", source: "航班同步" }
+  ]);
 
-  upload(files, object("1800", "cccccccc"), snapshot(plan({ standIn: "301", standOut: "301" })));
+  upload(files, object("1800", "cccccccc"), snapshot(moved));
   cos.setDeny(403);                                                  // 刚成功过，这类抖动先观察十分钟，不马上打扰
   assert.match(String((await poll()).payload.result.error), /Access Denied/);
   cos.setDeny(0);
   const recovered = await poll();                                    // 恢复后漏掉的这份照常处理
-  assert.deepEqual([recovered.payload.result.applied, recovered.payload.result.created, recovered.payload.result.updated], [1, 0, 0]);
+  assert.deepEqual([recovered.payload.result.applied, recovered.payload.result.created, recovered.payload.result.updated, recovered.payload.result.manual], [1, 0, 0, 1], JSON.stringify(recovered.payload));
   assert.equal(recovered.payload.status.alert, "");
 
-  const tampered = snapshot(plan({ standIn: "301", standOut: "301" }));
+  const tampered = snapshot(moved);
   tampered.opportunities[0].standIn = "999";                         // 改了内容但没有重算哈希
   upload(files, object("1830", "dddddddd"), tampered);
   const refused = await poll();
@@ -176,7 +187,7 @@ test("a running server turns snapshots in the bucket into opportunities through 
   assert.match(refused.payload.status.alert, /^有 1 份航班快照没能导入，请人工核对（\d\d-\d\d：快照内容与 contentSha256 对不上/);
   assert.equal(query(database, "select stand from maintenance_flights where work_kind='短停'")[0].stand, "301");   // 被拒绝的快照不改动已有数据
   assert.deepEqual(query(database, "select status, created_count as created, updated_count as updated from maintenance_flight_sync_inbox order by object_key"), [
-    { status: "applied", created: 3, updated: 0 }, { status: "applied", created: 0, updated: 1 },
+    { status: "applied", created: 2, updated: 0 }, { status: "applied", created: 0, updated: 2 },
     { status: "applied", created: 0, updated: 0 }, { status: "rejected", created: 0, updated: 0 }
   ]);
 

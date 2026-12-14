@@ -35,25 +35,29 @@ function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), ac
     async list(prefix) { calls.list += 1; return [...files.keys()].filter(key => key.startsWith(prefix)).sort().map(key => ({ key, size: files.get(key).length })); },
     async read(key) { calls.read.push(key); if (!files.has(key)) throw new Error("NoSuchKey"); return files.get(key); }
   };
-  // 假的导入逻辑：按「日期 + 航班号」记账，返回新建和更新的条数；机号写成 BAD 时模拟既有的校验错误（rules.refuse 置为 false 相当于规则放开了）。
+  // 假的导入逻辑：按「日期 + 航班号」记账，返回新建和更新的条数；机号写成 BAD 时模拟既有的校验错误（rules.refuse 置为 false 相当于规则放开了），
+  // 机号写成 MANUAL 的行模拟「对上了人工录入的机会」：既有的导入逻辑会把它挑出来跳过。
   const keyOf = row => `${row.date}|${row.flightNo || row.departureFlightNo}`;
   const rules = { refuse: true };
-  const prepareImport = (rows, who) => {
-    calls.prepared.push({ rows, who });
+  const manualRows = rows => rows.filter(row => row.aircraftNo === "MANUAL").map(row => ({ rowNumber: row.rowNumber, flightNo: row.flightNo || row.departureFlightNo }));
+  const prepareImport = (rows, who, options) => {
+    calls.prepared.push({ rows, who, options });
     const errors = rules.refuse ? rows.filter(row => row.aircraftNo === "BAD").map(row => ({ rowNumber: row.rowNumber, field: "匹配", detail: "同日同地点匹配到多个同航班号的维修机会，请人工核对" })) : [];
+    const manualSkipped = manualRows(rows), live = rows.filter(row => row.aircraftNo !== "MANUAL");
     let created = 0, updated = 0;
-    for (const row of rows) {
+    for (const row of live) {
       const existing = world.get(keyOf(row));
       if (!existing) created += 1; else if (JSON.stringify(existing) !== JSON.stringify(row)) updated += 1;
     }
-    return { errors, summary: { created, updated }, previewToken: `token-${calls.prepared.length}` };
+    return { errors, manualSkipped, summary: { created, updated, manualSkipped: manualSkipped.length }, previewToken: `token-${calls.prepared.length}` };
   };
-  const commitImport = (rows, who, token) => {
-    calls.committed.push({ rows, who: who.id, token });
+  const commitImport = (rows, who, token, options) => {
+    calls.committed.push({ rows, who: who.id, token, options });
+    const live = rows.filter(row => row.aircraftNo !== "MANUAL");
     let created = 0;
-    for (const row of rows) if (!world.has(keyOf(row))) created += 1;
-    for (const row of rows) world.set(keyOf(row), row);
-    return { created, subCreated: 0, skipped: 0 };
+    for (const row of live) if (!world.has(keyOf(row))) created += 1;
+    for (const row of live) world.set(keyOf(row), row);
+    return { created, subCreated: 0, skipped: rows.length - live.length };
   };
   const service = createFlightSync({ db, store: fakeStore, resolveActor: () => actor, prepareImport, commitImport,
     afterApply: () => { calls.bumped += 1; }, now, config: { enabled: true, bucket: "flight-sync-1", region: "ap-beijing", intervalMs: 60000, ...config } });
@@ -118,6 +122,8 @@ test("the first snapshot creates opportunities and later polls do not process it
   assert.equal(h.calls.committed.length, 1);
   assert.equal(h.calls.committed[0].token, "token-1");          // 提交带回预览令牌，与手工导入同一条路径
   assert.equal(h.calls.committed[0].who, "actor-1");
+  assert.deepEqual(h.calls.prepared[0].options, { sync: true });          // 以自动同步的身份走导入：来源记「航班同步」，不碰人工录入的机会
+  assert.deepEqual(h.calls.committed[0].options, { sync: true });
   assert.equal(h.calls.bumped, 1);                              // 入库后刷新页面
   assert.equal(h.world.size, 2);
   const again = await h.service.tick();
@@ -125,6 +131,20 @@ test("the first snapshot creates opportunities and later polls do not process it
   assert.equal(h.calls.committed.length, 1);
   assert.equal(h.calls.prepared.length, 1);                     // 已处理过的快照连导入校验都不再跑
   assert.deepEqual(h.inbox().map(row => [row.object_key, row.status, row.created_count]), [[`${PREFIX}0800_11111111.json`, "applied", 2]]);
+});
+
+test("rows that match an opportunity someone entered by hand are skipped, counted and never committed", async () => {
+  const h = harness();
+  const manual = item(DATE, { tail: "MANUAL", arrFlightNo: "MU1003&", depFlightNo: "MU1004&" });
+  h.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), manual]));
+  const result = await h.service.tick();
+  assert.deepEqual([result.applied, result.created, result.manual], [1, 1, 1]);
+  assert.equal(h.world.has(`${DATE}|MU1003&`), false);                       // 人工录入的那一行不进库
+  assert.deepEqual(h.inbox().map(row => [row.status, row.created_count]), [["applied", 1]]);
+  h.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE, { standIn: "115" }), manual]));   // 快照更新后，人工录入的机会照旧不动
+  const update = await h.service.tick();
+  assert.deepEqual([update.created, update.updated, update.manual], [0, 1, 1]);
+  assert.equal(h.world.has(`${DATE}|MU1003&`), false);
 });
 
 test("only the newest snapshot of a day is applied; a later snapshot updates what changed", async () => {

@@ -1138,7 +1138,7 @@ test("departure-only preflights support editing, repeat imports and additional w
 test("flight import rejects shifted columns before inserting any rows and normalizes dates", async () => {
   const login = await request("/api/login", { method: "POST", body: { username: "54002010", password: "muc2026" } });
   const cookie = String(login.res.headers["Set-Cookie"] || login.res.headers["set-cookie"] || "").split(";")[0];
-  const valid = { date: "2026/9/1", flightNo: "MUIMPORT", aircraftNo: "BIMPORT", workKind: "短停" };
+  const valid = { date: "2026/9/1", flightNo: "MUIMPORT", departureFlightNo: "MUIMPORT-OUT", aircraftNo: "BIMPORT", workKind: "短停" };
   const count = () => db.prepare("select count(*) as total from maintenance_flights").get().total;
   const before = count();
   for (const date of ["机号", "B6886", "2026-02-30", "2026-13-01", ""]) {
@@ -1165,9 +1165,9 @@ test('flight plan preview counts unique opportunities, lists original error rows
  const worker=createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:'summary-worker',name:'汇总测试人'});
  const dispatch=await request(`/api/maintenance/flights/${id}/dispatch`,{method:'POST',cookie,body:{expectedUpdatedAt:created.payload.flight.updatedAt,assignments:[{personId:worker.personId,role:'放行'}]}});assert.equal(dispatch.res.statusCode,200);
  const assignmentsBefore=db.prepare('select * from maintenance_assignments where flight_id=?').all(id);
- const rows=[{...base,rowNumber:3,departureFlightNo:'MU-FILL'},{...base,rowNumber:5,departureFlightNo:'MU-FILL'},{...base,rowNumber:8,flightNo:'MU-NEW-SUM',aircraftNo:'B-NEW-SUM'}];
+ const rows=[{...base,rowNumber:3,stand:'MU-FILL'},{...base,rowNumber:5,stand:'MU-FILL'},{...base,rowNumber:8,flightNo:'MU-NEW-SUM',aircraftNo:'B-NEW-SUM'}];
  const call=body=>request('/api/maintenance/flights/import',{method:'POST',cookie,body});
- const preview=await call({validateOnly:true,rows});assert.equal(preview.payload.valid,true);
+ const preview=await call({validateOnly:true,rows});assert.equal(preview.payload.valid,true,JSON.stringify(preview.payload));
  assert.deepEqual(preview.payload.summary,{dataRows:3,total:2,matched:1,updated:1,created:1,abnormal:0});
  assert.equal(preview.payload.flights,undefined);assert.equal(preview.payload.rows,undefined);
  assert.equal(db.prepare('select departure_flight_no from maintenance_flights where id=?').get(id).departure_flight_no,'');
@@ -1178,9 +1178,10 @@ test('flight plan preview counts unique opportunities, lists original error rows
  const done=await call({rows});assert.equal(done.res.statusCode,200);assert.equal(done.payload.created,1);assert.equal(done.payload.summary.updated,1);
  assert.deepEqual(db.prepare('select * from maintenance_assignments where flight_id=?').all(id),assignmentsBefore);
  assert.equal(db.prepare('select status from maintenance_flights where id=?').get(id).status,'已派工');
- const second=await call({validateOnly:true,rows:[{...base,departureFlightNo:'MU-UPDATED-DEPARTURE'}]});assert.equal(second.payload.summary.updated,1);
- const existing=await call({rows:[{...base,departureFlightNo:'MU-UPDATED-DEPARTURE'}]});assert.equal(existing.payload.created,0);
- assert.equal(db.prepare('select departure_flight_no from maintenance_flights where id=?').get(id).departure_flight_no,'MU-UPDATED-DEPARTURE');
+ const second=await call({validateOnly:true,rows:[{...base,stand:'MU-UPDATED-STAND'}]});assert.equal(second.payload.summary.updated,1);
+ const existing=await call({rows:[{...base,stand:'MU-UPDATED-STAND'}]});assert.equal(existing.payload.created,0);
+ assert.equal(db.prepare('select stand from maintenance_flights where id=?').get(id).stand,'MU-UPDATED-STAND');
+ assert.equal(db.prepare('select departure_flight_no from maintenance_flights where id=?').get(id).departure_flight_no,'');
 });
 
 test('flight plan reimport matches flight number even when aircraft, stand, departure time and opportunity change',async()=>{
@@ -1192,7 +1193,7 @@ test('flight plan reimport matches flight number even when aircraft, stand, depa
   assert.equal((await call([original,{...original,date:'2026-12-14'},omitted])).payload.created,3);
   const omittedBefore=db.prepare("select * from maintenance_flights where date=? and flight_no=?").get(omitted.date,omitted.flightNo);
   const first=db.prepare("select id from maintenance_flights where date=? and flight_no=?").get(original.date,original.flightNo);
-  const update={...original,aircraftNo:'B5524',stand:'112',plannedDeparture:'',workKind:'航后'};
+  const update={...original,aircraftNo:'B5524',stand:'112',plannedDeparture:'',workKind:'航后',departureFlightNo:''};
   const preview=await call([update],true);
   assert.equal(preview.payload.summary.updated,1);
   assert.equal(preview.payload.summary.created,0);
@@ -1218,6 +1219,83 @@ test('flight plan reimport matches flight number even when aircraft, stand, depa
   const protectedPreview=await call([{...update,aircraftNo:'B5525'}],true);
   assert.equal(protectedPreview.payload.valid,false);
   assert.equal(db.prepare('select aircraft_no from maintenance_flights where id=?').get(first.id).aircraft_no,'B5524');
+});
+
+test('flight plan reimport tells a tail swap apart: the old short turnaround becomes an arrival and a new departure is created',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=(rows,validateOnly=false)=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows,validateOnly}});
+  const original={date:'2026-11-20',flightNo:'MU2001#&',departureFlightNo:'MU2002#&',aircraftNo:'B2001',aircraftType:'A321',stand:'111',plannedArrival:'1505',plannedDeparture:'1700',workKind:'短停'};
+  assert.equal((await call([original])).payload.created,1);
+  const first=db.prepare("select id from maintenance_flights where date=? and flight_no=?").get(original.date,original.flightNo).id;
+  // 换飞机：进港是 B2001、出港换成 B2202，计划里从一行短停变成一行航后加一行航前
+  const swapped=[
+    {...original,rowNumber:1,departureFlightNo:'',plannedDeparture:'',workKind:'航后'},
+    {...original,rowNumber:2,flightNo:'',departureFlightNo:'MU2002#&',aircraftNo:'B2202',plannedArrival:'',stand:'112',workKind:'航前'}
+  ];
+  const preview=await call(swapped,true);
+  assert.equal(preview.payload.valid,true,JSON.stringify(preview.payload));
+  assert.deepEqual(preview.payload.summary,{dataRows:2,total:2,matched:1,updated:1,created:1,abnormal:0});
+  const done=await call(swapped);
+  assert.equal(done.res.statusCode,200,JSON.stringify(done.payload));
+  const rows=db.prepare('select id,work_kind,aircraft_no,flight_no,departure_flight_no,stand from maintenance_flights where date=? order by aircraft_no').all(original.date);
+  assert.deepEqual(rows.map(row=>({...row})),[
+    {id:first,work_kind:'航后',aircraft_no:'B2001',flight_no:'MU2001#&',departure_flight_no:'',stand:'111'},
+    {id:rows[1].id,work_kind:'航前',aircraft_no:'B2202',flight_no:'',departure_flight_no:'MU2002#&',stand:'112'}
+  ]);
+  const again=await call(swapped,true);
+  assert.deepEqual([again.payload.summary.matched,again.payload.summary.updated,again.payload.summary.created],[2,0,0]);
+});
+
+test('flight plan import compares pure flight numbers on the same side and lets a preflight grow into a short turnaround',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=(rows,validateOnly=false)=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows,validateOnly}});
+  const preflight={date:'2026-11-21',flightNo:'',departureFlightNo:'MU2102#',aircraftNo:'B2101',aircraftType:'A320',stand:'113',plannedDeparture:'0720',workKind:'航前'};
+  const arrival={date:'2026-11-21',flightNo:'MU2102&',aircraftNo:'B2102',aircraftType:'A320',plannedArrival:'0630',workKind:'航后'};
+  assert.equal((await call([preflight,arrival])).payload.created,2);       // 一行的进港号和另一行的出港号相同，是两个机会
+  const grown={...preflight,rowNumber:3,flightNo:'MU2101&',plannedArrival:'0610',workKind:'短停'};
+  const preview=await call([grown],true);
+  assert.equal(preview.payload.valid,true,JSON.stringify(preview.payload));
+  assert.deepEqual([preview.payload.summary.matched,preview.payload.summary.updated,preview.payload.summary.created],[1,1,0]);   // 进港号是新的，靠出港号认出原来的航前
+  assert.equal((await call([grown])).payload.created,0);
+  const stored=db.prepare("select work_kind,flight_no,departure_flight_no,aircraft_no from maintenance_flights where aircraft_no='B2101'").get();
+  assert.deepEqual({...stored},{work_kind:'短停',flight_no:'MU2101&',departure_flight_no:'MU2102#',aircraft_no:'B2101'});
+  const plain=await call([{...grown,flightNo:'MU2101',departureFlightNo:'MU2102'}],true);
+  assert.deepEqual([plain.payload.summary.matched,plain.payload.summary.updated,plain.payload.summary.created],[1,1,0]);    // 写法去掉了 #、&，照样是同一班
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_flights where date=?").get(preflight.date).n),2);
+  // 进港号已经认到记录的行，不再按出港号去认另一条：另一架飞机恰好以它新的出港号做航前，那条不能被改掉
+  assert.equal((await call([{...preflight,flightNo:'',departureFlightNo:'MU2103#',aircraftNo:'B2103',stand:'118',plannedDeparture:'0800'}])).payload.created,1);
+  const changed=await call([{...grown,departureFlightNo:'MU2103#'}],true);
+  assert.equal(changed.payload.valid,true,JSON.stringify(changed.payload));
+  assert.deepEqual([changed.payload.summary.matched,changed.payload.summary.updated,changed.payload.summary.created],[1,1,0]);
+  assert.deepEqual(changed.payload.changes[0].fields.map(field=>[field.key,field.after]),[['departure_flight_no','MU2103#']]);   // 改的是进港号认到的那条，只换了出港号
+  assert.equal((await call([{...grown,departureFlightNo:'MU2103#'}])).payload.created,0);
+  const untouched=db.prepare("select work_kind,aircraft_no,flight_no,departure_flight_no,stand from maintenance_flights where aircraft_no='B2103'").get();
+  assert.deepEqual({...untouched},{work_kind:'航前',aircraft_no:'B2103',flight_no:'',departure_flight_no:'MU2103#',stand:'118'});
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_flights where date=?").get(preflight.date).n),3);
+});
+
+test('flight plan import rejects two rows sharing a leg and categories that disagree with the flight numbers',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=rows=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows}});
+  const base={date:'2026-11-22',flightNo:'MU2201#&',departureFlightNo:'MU2202#&',aircraftNo:'B2201',aircraftType:'A321',workKind:'短停'};
+  const count=()=>Number(db.prepare("select count(*) n from maintenance_flights where date=?").get(base.date).n);
+  for (const [rows,pattern] of [
+    [[base,{...base,rowNumber:2,aircraftNo:'B2202'}],/不同的计划内容/],                     // 两架飞机同一个进港号：当成同一班但内容对不上
+    [[base,{...base,rowNumber:2,flightNo:'MU2203#&',aircraftNo:'B2202'}],/共用同一个出港航班号/],
+    [[base,{...base,rowNumber:2,flightNo:'',workKind:'航前'}],/共用同一个出港航班号/],
+    [[{...base,departureFlightNo:''}],/短停必须同时填写进港航班号和出港航班号/],
+    [[{...base,workKind:'航后'}],/航后只能填写进港航班号/],
+    [[{...base,workKind:'航前'}],/航前只能填写出港航班号/]
+  ]) {
+    const rejected=await call(rows);
+    assert.equal(rejected.res.statusCode,400,JSON.stringify(rejected.payload));
+    assert.match(rejected.payload.errors[0].detail,pattern);
+    assert.equal(count(),0);
+  }
+  assert.equal((await call([base])).payload.created,1);
 });
 
 test("additional work import requires chapters, skips duplicate projects and rolls back the whole file on errors", async () => {
@@ -1315,7 +1393,7 @@ test("additional work import requires chapters, skips duplicate projects and rol
   }
 });
 
-test("departure flight number survives old updates and plan import updates explicit flight details", async () => {
+test("departure flight number survives old updates and plan import updates times and stands", async () => {
   const login = await request("/api/login", { method: "POST", body: { username: "54002010", password: "muc2026" } });
   const cookie = String(login.res.headers["Set-Cookie"] || login.res.headers["set-cookie"] || "").split(";")[0];
   const base = { date: "2026-07-12", flightNo: "MU6406&", aircraftNo: "B-6406", aircraftType: "A321", stand: "117", plannedArrival: "0043+", plannedDeparture: "0130", workKind: "航后" };
@@ -1333,16 +1411,16 @@ test("departure flight number survives old updates and plan import updates expli
   assert.equal(cleared.res.statusCode, 200);
   db.prepare("update maintenance_flights set status='已派工' where id=?").run(id);
   const before = db.prepare("select * from maintenance_flights where id=?").get(id);
-  const imported = await request("/api/maintenance/flights/import", { method: "POST", cookie, body: { rows: [{ ...base, plannedArrival: "2222", departureFlightNo: "MU6408" }] } });
-  assert.equal(imported.res.statusCode, 200);
+  const imported = await request("/api/maintenance/flights/import", { method: "POST", cookie, body: { rows: [{ ...base, plannedArrival: "2222", stand: "118" }] } });
+  assert.equal(imported.res.statusCode, 200, JSON.stringify(imported.payload));
   assert.equal(imported.payload.created, 0);
   const after = db.prepare("select * from maintenance_flights where id=?").get(id);
-  assert.equal(after.departure_flight_no, "MU6408");
+  assert.equal(after.stand, "118");
   assert.equal(after.planned_arrival, "2222");
-  for (const key of Object.keys(before).filter(key => !["departure_flight_no", "planned_arrival", "updated_by", "updated_at"].includes(key))) assert.equal(after[key], before[key]);
-  const repeated = await request("/api/maintenance/flights/import", { method: "POST", cookie, body: { rows: [{ ...base, departureFlightNo: "MU6409" }] } });
+  for (const key of Object.keys(before).filter(key => !["stand", "planned_arrival", "updated_by", "updated_at"].includes(key))) assert.equal(after[key], before[key]);
+  const repeated = await request("/api/maintenance/flights/import", { method: "POST", cookie, body: { rows: [{ ...base, stand: "119" }] } });
   assert.equal(repeated.res.statusCode, 200);
-  assert.equal(db.prepare("select departure_flight_no from maintenance_flights where id=?").get(id).departure_flight_no, "MU6409");
+  assert.equal(db.prepare("select stand from maintenance_flights where id=?").get(id).stand, "119");
 });
 
 test("release-only report confirmation always waits for task-tree review", async () => {
@@ -3914,7 +3992,7 @@ test("pure routine auto confirmation shares finalization, exclusions, rollback a
   const deletionTrace=JSON.parse(db.prepare("select detail from maintenance_logs where flight_id=? and action='delete_flight'").get(deletableModuleFlight).detail);
   assert.equal(deletionTrace.before.moduleInstances.length,3);
   assert.equal((await request(`/api/maintenance/flights/${deletableModuleFlight}/report-modules`,{cookie})).res.statusCode,404);
-  const moduleImportRow={date:"2026-10-11",flightNo:"MODULE_IMPORT",aircraftNo:"BMODIMPORT",aircraftType:"A320",workKind:"短停"};
+  const moduleImportRow={date:"2026-10-11",flightNo:"MODULE_IMPORT",departureFlightNo:"MODULE_IMPORT_OUT",aircraftNo:"BMODIMPORT",aircraftType:"A320",workKind:"短停"};
   for (const created of [1,0]) {
     const imported=await request("/api/maintenance/flights/import",{method:"POST",cookie,body:{rows:[moduleImportRow]}});
     assert.equal(imported.res.statusCode,200,JSON.stringify(imported.payload));

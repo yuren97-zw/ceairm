@@ -6183,6 +6183,21 @@ const flightImportFields = [
   ["work_kind","workKind","maintenanceOpportunity","maintenance_opportunity","work_kind","维修机会","workType","work_type","工作类型","工作种类"]
 ];
 const flightImportNumber = value => String(value ?? "").trim().toUpperCase();
+// 识别维修机会看的是航段：哪一侧（进港 / 出港）的纯航班号。FOIS 原样写法带 #、& 等后缀，同一个航班的写法会变，所以去掉后缀再比。
+const flightImportLeg = value => flightImportNumber(value).replace(/[#&]+$/, "");
+const flightImportPreflight = kind => ["航前", "三方航前"].includes(kind);
+// 自动同步建出的维修机会的来源。页面手工新建的是「手工录入」，自动同步不碰它们。
+const FLIGHT_SYNC_SOURCE = "航班同步";
+const MANUAL_ENTRY_SOURCE = "手工录入";
+
+// 三种类别由进出港航班号的组成决定：短停两个号都有，航后只有进港号，航前只有出港号。
+function maintenanceFlightImportCompositionError(payload) {
+  const arrival = Boolean(payload.flightNo), departure = Boolean(payload.departureFlightNo);
+  if (payload.workKind === "短停") return arrival && departure ? "" : "短停必须同时填写进港航班号和出港航班号";
+  if (payload.workKind === "航后") return arrival && !departure ? "" : "航后只能填写进港航班号，请清空出港航班号";
+  if (payload.workKind === "航前") return departure && !arrival ? "" : "航前只能填写出港航班号，请清空进港航班号";
+  return "";
+}
 
 function maintenanceFlightImportHasWork(flight) {
   return flight.status !== "未派工" || flight.archived_at || flight.report_finalized_at || flight.routine_hours_snapshot ||
@@ -6191,82 +6206,117 @@ function maintenanceFlightImportHasWork(flight) {
       db.prepare(`select 1 from ${table} where flight_id=? limit 1`).get(flight.id));
 }
 
-function prepareMaintenanceFlightImport(rows, manager) {
-  const prepared=[],errors=[],groups=new Map(),seenTargets=new Map(),seenNumbers=new Map();
-  const candidatesFor=db.prepare("select * from maintenance_flights where date=? and location_id=?");
-  const candidatesByScope=new Map();
-  for(const [index,raw] of rows.entries()){
-    const rowNumber=Number.isInteger(raw?.rowNumber)&&raw.rowNumber>0?raw.rowNumber:index+1;
-    try{
-      const payload={...maintenanceFlightPayload(raw),source:"Excel导入",status:"未派工"};
-      payload.date=normalizeMaintenanceStatsDate(payload.date);
-      const invalid=maintenanceFlightValidationError(payload);
-      if(invalid)throw new Error(invalid);
-      const subPayload=maintenanceSubtaskPayload(raw);
-      if(subPayload.title||subPayload.cardNo||subPayload.content)assertMaintenanceLegacyTowCreation(subPayload.category);
-      const arrival=flightImportNumber(payload.flightNo),departure=flightImportNumber(payload.departureFlightNo);
-      const preflight=["航前","三方航前"].includes(payload.workKind);
-      const primary=(preflight?departure:arrival)||departure;
-      const scope=JSON.stringify([payload.date,payload.location.id]);
-      const key=JSON.stringify([scope,primary||[flightImportNumber(payload.aircraftNo),payload.workKind]]);
-      for(const number of new Set([arrival,departure].filter(Boolean))){
-        const numberKey=JSON.stringify([scope,number]),previous=seenNumbers.get(numberKey);
-        if(previous&&previous!==key)throw new Error("本批有多行共用同一个航班号，请核对是否属于同一维修机会");
-        seenNumbers.set(numberKey,key);
+// 检查一批航班计划（手工导入 Excel 和自动同步共用），逐行到已有的机会里找“同日、同地点、同一侧、同一个航班号”的记录。
+// options.sync=true 表示自动同步：新建的机会来源记为「航班同步」，对上「手工录入」机会的行跳过，不修改也不另建。
+function prepareMaintenanceFlightImport(rows, manager, options = {}) {
+  const sync = options.sync === true;
+  const legOf = (row, side) => flightImportLeg(side === "进港" ? row.flight_no : row.departure_flight_no);
+  const isManualEntry = row => sync && row.source === MANUAL_ENTRY_SOURCE;
+  const prepared = [], errors = [], groups = new Map(), skippedManual = [];
+  const entries = [], seenSides = new Map(), claimed = new Map();
+  const candidatesFor = db.prepare("select * from maintenance_flights where date=? and location_id=?");
+  const candidatesByScope = new Map();
+  const fail = (rowNumber, error) => {
+    const detail = error.message || "校验失败";
+    const field = /地点/.test(detail) ? "作业地点" : /航班号/.test(detail) ? "航班号" : /日期|机号/.test(detail) ? "日期/机号" : "匹配";
+    errors.push({ rowNumber, field, detail });
+  };
+  // 第一步：规范化并校验每一行。同一侧的航班号在一批里落到两行上，就是真的重号，整批交给人工。
+  for (const [index, raw] of rows.entries()) {
+    const rowNumber = Number.isInteger(raw?.rowNumber) && raw.rowNumber > 0 ? raw.rowNumber : index + 1;
+    try {
+      const payload = { ...maintenanceFlightPayload(raw), source: sync ? FLIGHT_SYNC_SOURCE : "Excel导入", status: "未派工" };
+      payload.date = normalizeMaintenanceStatsDate(payload.date);
+      const invalid = maintenanceFlightValidationError(payload) || maintenanceFlightImportCompositionError(payload);
+      if (invalid) throw new Error(invalid);
+      const subPayload = maintenanceSubtaskPayload(raw);
+      if (subPayload.title || subPayload.cardNo || subPayload.content) assertMaintenanceLegacyTowCreation(subPayload.category);
+      const arrival = flightImportLeg(payload.flightNo), departure = flightImportLeg(payload.departureFlightNo);
+      const preflight = flightImportPreflight(payload.workKind);
+      const scope = JSON.stringify([payload.date, payload.location.id]);
+      // 一行的身份是它的主航段：航前认出港号，其余先认进港号；两个号都没有（停场、热备机）退回机号 + 类别
+      const primary = preflight ? departure : arrival || departure, side = preflight || !arrival ? "出港" : "进港";
+      const key = JSON.stringify([scope, primary ? [side, primary] : [flightImportNumber(payload.aircraftNo), payload.workKind]]);
+      for (const [legSide, number, field] of [["进港", arrival, "flightNo"], ["出港", departure, "departureFlightNo"]]) {
+        if (!number) continue;
+        const sideKey = JSON.stringify([scope, legSide, number]), previous = seenSides.get(sideKey);
+        if (previous && previous !== key) throw new Error(`本批有多个维修机会共用同一个${legSide}航班号 ${payload[field]}，请核对`);
+        seenSides.set(sideKey, key);
       }
-      if(!candidatesByScope.has(scope))candidatesByScope.set(scope,candidatesFor.all(payload.date,payload.location.id));
-      const candidates=candidatesByScope.get(scope);
-      const matches=candidates.filter(row=>{
-        const oldArrival=flightImportNumber(row.flight_no),oldDeparture=flightImportNumber(row.departure_flight_no);
-        if(!primary)return !oldArrival&&!oldDeparture&&flightImportNumber(row.aircraft_no)===flightImportNumber(payload.aircraftNo)&&row.work_kind===payload.workKind;
-        return (arrival&&(arrival===oldArrival||arrival===oldDeparture))||(departure&&(departure===oldArrival||departure===oldDeparture));
-      });
-      if(matches.length>1)throw new Error("同日同地点匹配到多个同航班号的维修机会，请人工核对");
-      const existing=matches[0]??null;
-      if(existing){
-        const previous=seenTargets.get(existing.id);
-        if(previous&&previous!==key)throw new Error("本批不同航班行匹配到同一维修机会，请人工核对");
-        seenTargets.set(existing.id,key);
+      if (!candidatesByScope.has(scope)) candidatesByScope.set(scope, candidatesFor.all(payload.date, payload.location.id));
+      entries.push({ raw, payload, rowNumber, key, arrival, departure, candidates: candidatesByScope.get(scope), existing: null, manual: false });
+    } catch (error) { fail(rowNumber, error); }
+  }
+  // 第二步：找已有机会。先进港侧、再出港侧，两行争同一条记录时进港侧优先（换飞机拆成航后 + 航前时，旧记录跟着进港号走）；
+  // 按主航段没找到的，再看另一个号，而且只认本批还没人认领的记录。
+  const locate = (entry, by) => {
+    const number = by === "进港" ? entry.arrival : by === "出港" ? entry.departure : "";
+    const hits = by === "机号"
+      ? entry.candidates.filter(row => !legOf(row, "进港") && !legOf(row, "出港") && flightImportNumber(row.aircraft_no) === flightImportNumber(entry.payload.aircraftNo) && row.work_kind === entry.payload.workKind)
+      : entry.candidates.filter(row => legOf(row, by) === number);
+    // 已被本批另一行认领的不再给；认领的恰好是同一身份（同一行重复出现）时照旧算对上
+    const available = hits.filter(row => !claimed.has(row.id) || claimed.get(row.id) === entry.key);
+    const records = sync ? available.filter(row => !isManualEntry(row)) : available;
+    if (sync && !records.length && available.some(isManualEntry)) { entry.manual = true; return; }
+    if (records.length > 1) throw new Error("同日同地点匹配到多个同航班号的维修机会，请人工核对");
+    if (records.length) { claimed.set(records[0].id, entry.key); entry.existing = records[0]; }
+  };
+  const pending = entry => !entry.existing && !entry.manual;
+  // 每一轮开始前才筛名单：上一轮已经认到记录的行不再参加后面几轮
+  const passes = [
+    [entry => entry.arrival && !flightImportPreflight(entry.payload.workKind), "进港"],
+    [entry => pending(entry) && entry.departure && (flightImportPreflight(entry.payload.workKind) || !entry.arrival), "出港"],
+    [entry => pending(entry) && entry.arrival && entry.departure, "出港"],
+    [entry => pending(entry) && !entry.arrival && !entry.departure, "机号"]
+  ];
+  for (const [pick, by] of passes) {
+    for (const entry of entries) {
+      if (!pick(entry)) continue;
+      try { locate(entry, by); } catch (error) { fail(entry.rowNumber, error); }
+    }
+  }
+  // 第三步：算出每一行的改动并做保护检查。
+  for (const entry of entries) {
+    if (errors.some(error => error.rowNumber === entry.rowNumber)) continue;
+    const { raw, payload, key, rowNumber } = entry, existing = entry.existing;
+    if (entry.manual) { skippedManual.push({ rowNumber, flightNo: payload.flightNo || payload.departureFlightNo }); continue; }
+    try {
+      const supplied = Array.isArray(raw.providedFlightFields) ? raw.providedFlightFields : null;
+      const fields = Object.fromEntries(flightImportFields.filter(([, ...aliases]) => aliases.some(alias => Object.hasOwn(raw, alias) && (!supplied || supplied.includes(alias))))
+        .map(([column, field]) => [column, payload[field] ?? ""]));
+      if (existing) {
+        for (const [column, value] of Object.entries(fields)) if (String(existing[column] ?? "") === value) delete fields[column];
       }
-      const supplied=Array.isArray(raw.providedFlightFields)?raw.providedFlightFields:null;
-      const fields=Object.fromEntries(flightImportFields.filter(([, ...aliases])=>aliases.some(alias=>Object.hasOwn(raw,alias)&&(!supplied||supplied.includes(alias))))
-        .map(([column,field])=>[column,payload[field]??""]));
-      if(existing){
-        for(const [column,value] of Object.entries(fields))if(String(existing[column]??"")===value)delete fields[column];
-      }
-      const group=groups.get(key);
-      const facts=JSON.stringify([existing?.id??null,fields]);
-      if(group&&group.facts!==facts)throw new Error("本批同航班号有不同的计划内容，请核对后只保留一份");
-      if(!group){
-        if(existing&&Object.keys(fields).length){
-          maintenanceCurrentMutationActor(manager,existing.id,"maintenance.opportunity.import");
-          const identityChanged=["flight_no","aircraft_no","aircraft_type","work_kind"].some(column=>Object.hasOwn(fields,column));
-          if(existing.archived_at||existing.report_finalized_at||["已提报","待复核","已确认"].includes(existing.status)||
-            (identityChanged&&maintenanceFlightImportHasWork(existing))){
+      const group = groups.get(key);
+      const facts = JSON.stringify([existing?.id ?? null, fields]);
+      if (group && group.facts !== facts) throw new Error("本批同航班号有不同的计划内容，请核对后只保留一份");
+      if (!group) {
+        if (existing && Object.keys(fields).length) {
+          maintenanceCurrentMutationActor(manager, existing.id, "maintenance.opportunity.import");
+          const identityChanged = ["flight_no", "aircraft_no", "aircraft_type", "work_kind"].some(column => Object.hasOwn(fields, column));
+          if (existing.archived_at || existing.report_finalized_at || ["已提报", "待复核", "已确认"].includes(existing.status) ||
+            (identityChanged && maintenanceFlightImportHasWork(existing))) {
             throw new Error("原维修机会已有业务记录或已锁定，请人工核对本次计划变更");
           }
         }
-        groups.set(key,{existing,fields,facts,rowNumber,payload});
+        groups.set(key, { existing, fields, facts, rowNumber, payload });
       }
-      prepared.push({raw,payload,matchKey:key,group:groups.get(key)});
-    }catch(error){
-      const detail=error.message||"校验失败";
-      const field=/地点/.test(detail)?"作业地点":/航班号/.test(detail)?"航班号":/日期|机号/.test(detail)?"日期/机号":"匹配";
-      errors.push({rowNumber,field,detail});
-    }
+      prepared.push({ raw, payload, matchKey: key, group: groups.get(key) });
+    } catch (error) { fail(rowNumber, error); }
   }
-  const items=[...groups.values()];
-  const changes=items.filter(item=>item.existing&&Object.keys(item.fields).length).map(({existing,fields,rowNumber,payload})=>({
-    rowNumber,flightNo:payload.flightNo||payload.departureFlightNo,fields:Object.entries(fields).map(([key,after])=>({key,before:existing[key]??"",after}))
+  const items = [...groups.values()];
+  const changes = items.filter(item => item.existing && Object.keys(item.fields).length).map(({ existing, fields, rowNumber, payload }) => ({
+    rowNumber, flightNo: payload.flightNo || payload.departureFlightNo, fields: Object.entries(fields).map(([key, after]) => ({ key, before: existing[key] ?? "", after }))
   }));
-  const previewToken=crypto.createHash("sha256").update(JSON.stringify([rows,items.map(item=>[item.existing?.id,item.existing?.updated_at,item.fields])])).digest("hex");
-  return {prepared,errors,changes,previewToken,summary:{dataRows:rows.length,total:groups.size+errors.length,matched:items.filter(item=>item.existing).length,
-    updated:items.filter(item=>item.existing&&Object.keys(item.fields).length).length,created:items.filter(item=>!item.existing).length,abnormal:errors.length}};
+  const previewToken = crypto.createHash("sha256").update(JSON.stringify([rows, items.map(item => [item.existing?.id, item.existing?.updated_at, item.fields]), sync, skippedManual])).digest("hex");
+  return { prepared, errors, changes, previewToken, manualSkipped: skippedManual, summary: { dataRows: rows.length, total: groups.size + errors.length + skippedManual.length,
+    matched: items.filter(item => item.existing).length, updated: items.filter(item => item.existing && Object.keys(item.fields).length).length,
+    created: items.filter(item => !item.existing).length, abnormal: errors.length, ...(sync ? { manualSkipped: skippedManual.length } : {}) } };
 }
 
-function commitMaintenanceFlightImport(rows, manager, previewToken) {
-  return maintenanceTransaction(()=>{
-    const checked=prepareMaintenanceFlightImport(rows,manager);
+function commitMaintenanceFlightImport(rows, manager, previewToken, options = {}) {
+  return maintenanceTransaction(() => {
+    const checked = prepareMaintenanceFlightImport(rows, manager, options);
     if(previewToken!==undefined&&previewToken!==checked.previewToken)throw maintenanceReviewError("航班计划已变化，请重新检查预览",409);
     if(!rows.length||checked.errors.length)throw Object.assign(maintenanceReviewError("航班计划校验失败，未导入任何数据"),
       {details:{errors:checked.errors,summary:checked.summary}});
@@ -6298,8 +6348,9 @@ function commitMaintenanceFlightImport(rows, manager, previewToken) {
         subCreated++;
       }
     }
-    audit(manager,"maintenance_import","maintenance","flights",`维修机会新增 ${created} 条，更新 ${checked.summary.updated} 条，非例行 ${subCreated} 条`);
-    return {created,subCreated,skipped:0,summary:checked.summary};
+    const manual=checked.manualSkipped.length;
+    audit(manager,"maintenance_import","maintenance","flights",`维修机会新增 ${created} 条，更新 ${checked.summary.updated} 条，非例行 ${subCreated} 条${manual?`，人工录入 ${manual} 条未改动`:""}`);
+    return {created,subCreated,skipped:manual,summary:checked.summary};
   });
 }
 
