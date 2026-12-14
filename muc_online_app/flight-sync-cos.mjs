@@ -147,7 +147,7 @@ function withDeadline(promise, ms) {
 // createFlightSync 不直接依赖 server.mjs：数据库、对象存储、导入逻辑、执行账号都由调用方注入，
 // 定时器和一次性检查都在这里，将来云函数来「敲门」时复用同一个 tick()。
 //   store         { list(prefix) -> [{key,size}], read(key) -> Buffer }
-//   resolveActor  () -> { user } 或 { problem }，user 是既有的用户对象，要有导入维修机会权限
+//   resolveActor  () -> { user } 或 { problem }，user 是既有的用户对象；它要有哪些权限和维修范围由调用方校验（server.mjs 的 flightSyncActor）
 //   prepareImport / commitImport  既有的航班计划导入校验与提交；afterApply 在成功入库后刷新页面
 //   readFollowUps  () -> { alert, ... }，由调用方从业务数据里读出「同步之后要人跟进的事」，并进页面提醒
 //   reconcile      (rows, actor) -> { deleted, vanished }，快照入库之后对账：清掉计划里已经没有的机会（config.cleanup 打开时才调）

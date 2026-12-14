@@ -25,7 +25,7 @@ process.env.COS_SECRET_KEY = "test-secret-key";
 process.env.COS_BUCKET = "test-bucket-1234567890";
 process.env.COS_REGION = "ap-shanghai";
 
-const { measuredRoute, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, db, capabilityService, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport } = await import("../server.mjs");
+const { measuredRoute, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, db, capabilityService, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport, flightSyncActor } = await import("../server.mjs");
 function installFailureTrigger(name,table,event,condition,message){
   if(![name,table].every(value=>/^[a-z_]+$/.test(value))||!['insert','update'].includes(event))throw Error('Invalid failure fixture identity');
   const literal=message.replaceAll("'","''");
@@ -1474,6 +1474,35 @@ test('reconciliation clears undispatched opportunities the latest plan no longer
   const mergedRow={...base,flightNo:'MU2510&',departureFlightNo:'MU2511#&',aircraftNo:'B2510',workKind:'短停'};
   const merged=reconcileMaintenanceFlightsAfterImport([...plan,mergedRow],actor);
   assert.deepEqual([merged.deleted,merged.vanished.length,Number(db.prepare("select count(*) n from maintenance_flights where aircraft_no in ('B2510','B2511')").get().n)],[1,2,1]);
+});
+
+test("the acting account of the automatic sync is checked for everything the sync needs before any snapshot is applied", async t => {
+  const before={actor:process.env.FLIGHT_SYNC_ACTOR_USER_ID,cleanup:process.env.FLIGHT_SYNC_CLEANUP};
+  t.after(()=>{for(const [key,value] of [["FLIGHT_SYNC_ACTOR_USER_ID",before.actor],["FLIGHT_SYNC_CLEANUP",before.cleanup]])if(value===undefined)delete process.env[key];else process.env[key]=value;});
+  delete process.env.FLIGHT_SYNC_CLEANUP;
+  // 超级账号什么都有，直接可用
+  process.env.FLIGHT_SYNC_ACTOR_USER_ID='54002010';
+  assert.equal(flightSyncActor().user?.id,'54002010');
+  // 普通账号：每缺一项都点名，补齐之前同步不开始
+  const template=db.prepare("select * from users where id='54002010'").get();
+  const account=createMaintenanceTestAccount(template,{id:'flight-sync-actor',name:'航班同步执行账号'});
+  process.env.FLIGHT_SYNC_ACTOR_USER_ID=account.id;
+  assert.match(flightSyncActor().problem,/没有导入维修机会的权限/);
+  const role={...db.prepare("select * from rbac_roles where code='worker'").get(),id:'flight-sync-actor-role',code:'flight_sync_actor_test_role',system_role:0};
+  db.prepare(`insert into rbac_roles(${Object.keys(role).join(',')}) values(${Object.keys(role).map(()=>'?').join(',')})`).run(...Object.values(role));
+  db.prepare('insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)').run(account.id,role.id,new Date().toISOString());
+  const grant=code=>db.prepare('insert into rbac_role_permissions(role_id,permission_id) values(?,?)').run(role.id,db.prepare('select id from rbac_permissions where code=?').get(code).id);
+  const allScope=()=>db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(account.id);
+  grant('maintenance.opportunity.import');
+  assert.match(flightSyncActor().problem,/没有派工权限/);                 // 类别随计划变化时要退回派工
+  grant('maintenance.assignment.manage');
+  assert.match(flightSyncActor().problem,/维修范围不是全部/);             // 范围不够，别人建的机会改不了
+  allScope();
+  assert.equal(flightSyncActor().user?.id,account.id);                    // 不对账时这样够了
+  process.env.FLIGHT_SYNC_CLEANUP='1';
+  assert.match(flightSyncActor().problem,/没有删除维修机会的权限/);
+  grant('maintenance.opportunity.delete');
+  assert.equal(flightSyncActor().user?.id,account.id);
 });
 
 test("additional work import requires chapters, skips duplicate projects and rolls back the whole file on errors", async () => {
