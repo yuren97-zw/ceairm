@@ -25,7 +25,7 @@ process.env.COS_SECRET_KEY = "test-secret-key";
 process.env.COS_BUCKET = "test-bucket-1234567890";
 process.env.COS_REGION = "ap-shanghai";
 
-const { measuredRoute, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, db, capabilityService } = await import("../server.mjs");
+const { measuredRoute, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, db, capabilityService, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport } = await import("../server.mjs");
 function installFailureTrigger(name,table,event,condition,message){
   if(![name,table].every(value=>/^[a-z_]+$/.test(value))||!['insert','update'].includes(event))throw Error('Invalid failure fixture identity');
   const literal=message.replaceAll("'","''");
@@ -1216,9 +1216,15 @@ test('flight plan reimport matches flight number even when aircraft, stand, depa
   assert.equal((await call([{...update,stand:'115'}])).res.statusCode,200);
   assert.equal((await call([move],false,stale)).res.statusCode,409);
   db.prepare("update maintenance_flights set status='已派工' where id=?").run(first.id);
-  const protectedPreview=await call([{...update,aircraftNo:'B5525'}],true);
+  const tailOnly=await call([{...update,aircraftNo:'B5525'}],true);        // 已派工、还没报工：只换机号可以按计划改
+  assert.equal(tailOnly.payload.valid,true,JSON.stringify(tailOnly.payload));
+  assert.equal((await call([{...update,aircraftNo:'B5525'}])).payload.summary.updated,1);
+  assert.equal(db.prepare('select aircraft_no from maintenance_flights where id=?').get(first.id).aircraft_no,'B5525');
+  db.prepare("update maintenance_flights set status='已提报' where id=?").run(first.id);
+  const protectedPreview=await call([{...update,aircraftNo:'B5525',stand:'116'}],true);   // 已经提报的不再自动改，连机位也不动
   assert.equal(protectedPreview.payload.valid,false);
-  assert.equal(db.prepare('select aircraft_no from maintenance_flights where id=?').get(first.id).aircraft_no,'B5524');
+  assert.match(protectedPreview.payload.errors[0].detail,/已提报或已锁定/);
+  assert.equal(db.prepare('select stand from maintenance_flights where id=?').get(first.id).stand,'112');
 });
 
 test('flight plan reimport tells a tail swap apart: the old short turnaround becomes an arrival and a new departure is created',async()=>{
@@ -1296,6 +1302,178 @@ test('flight plan import rejects two rows sharing a leg and categories that disa
     assert.equal(count(),0);
   }
   assert.equal((await call([base])).payload.created,1);
+});
+
+test('flight plan reimport keeps dispatch when only tail, stand or times change and returns a dispatched opportunity to undispatched when its category changes',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=(rows,validateOnly=false,previewToken)=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows,validateOnly,previewToken}});
+  const original={date:'2026-11-23',flightNo:'MU2301#&',departureFlightNo:'MU2302#&',aircraftNo:'B2301',aircraftType:'A321',stand:'121',plannedArrival:'0800',plannedDeparture:'0900',workKind:'短停'};
+  assert.equal((await call([original])).payload.created,1);
+  const id=db.prepare("select id from maintenance_flights where date=? and flight_no=?").get(original.date,original.flightNo).id;
+  const worker=createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:'redispatch-worker',name:'重新派工测试人'});
+  const dispatch=async()=>request(`/api/maintenance/flights/${id}/dispatch`,{method:'POST',cookie,body:{expectedUpdatedAt:(await request(`/api/maintenance/flights/${id}`,{cookie})).payload.flight.updatedAt,assignments:[{personId:worker.personId,role:'放行'}]}});
+  assert.equal((await dispatch()).res.statusCode,200);
+  db.prepare(`insert into maintenance_report_drafts(id,flight_id,report_type,payload_json,version,updated_by,updated_by_name,created_at,updated_at)
+    values('draft-redispatch',?, 'routine','{"entries":[]}',1,'54002010','测试',?,?)`).run(id,new Date().toISOString(),new Date().toISOString());
+  // 只换机号、机位、时刻：派工保留
+  const moved=await call([{...original,aircraftNo:'B2302',stand:'122',plannedDeparture:'0910'}]);
+  assert.equal(moved.res.statusCode,200,JSON.stringify(moved.payload));
+  assert.equal(moved.payload.redispatched,0);
+  assert.deepEqual(db.prepare('select status,aircraft_no,stand,planned_departure from maintenance_flights where id=?').all(id).map(row=>({...row})),[{status:'已派工',aircraft_no:'B2302',stand:'122',planned_departure:'0910'}]);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_assignments where flight_id=?').get(id).n),1);
+  // 类别变了（短停变成航后）：原来的派工对不上，退回未派工，预填的例行草稿作废
+  const split={...original,aircraftNo:'B2302',workKind:'航后',departureFlightNo:'',plannedDeparture:''};
+  const done=await call([split]);
+  assert.equal(done.res.statusCode,200,JSON.stringify(done.payload));
+  assert.equal(done.payload.redispatched,1);
+  assert.deepEqual(db.prepare('select work_kind,aircraft_no,departure_flight_no,status from maintenance_flights where id=?').all(id).map(row=>({...row})),[{work_kind:'航后',aircraft_no:'B2302',departure_flight_no:'',status:'未派工'}]);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_assignments where flight_id=?').get(id).n),0);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_report_drafts where flight_id=?').get(id).n),0);
+  const trace=JSON.parse(db.prepare("select detail from maintenance_logs where flight_id=? and action='flight_import_redispatch'").get(id).detail);
+  assert.deepEqual([trace.before.workKind,trace.before.assignments.map(item=>item.personId),trace.after],['短停',[worker.personId],{workKind:'航后'}]);
+  // 页面提醒里列出这条，重新派工之后就不再提醒
+  const followUps=maintenanceFlightSyncFollowUps();
+  assert.deepEqual(followUps.redispatched.map(item=>item.id),[id]);
+  assert.deepEqual(followUps.suspended,[]);
+  assert.match(followUps.alert,/1 条维修机会因航班计划变化改了类别，已退回未派工，请重新派工（MU2301#&（B2302））/);
+  assert.equal((await dispatch()).res.statusCode,200);
+  assert.equal(maintenanceFlightSyncFollowUps().alert,'');
+});
+
+test('automatic sync leaves opportunities that already have reports alone, applies the rest of the plan and says what needs attention',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=rows=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows}});
+  const actorRow=db.prepare("select id,person_id,name from users where id='54002010'").get();
+  const actor={id:actorRow.id,personId:actorRow.person_id,name:actorRow.name};
+  const day='2026-11-24',base={date:day,aircraftType:'A321'};
+  const rows=[
+    {...base,rowNumber:1,flightNo:'MU2401#&',departureFlightNo:'MU2402#&',aircraftNo:'B2401',stand:'131',plannedArrival:'0800',plannedDeparture:'0900',workKind:'短停'},
+    {...base,rowNumber:2,flightNo:'MU2403&',departureFlightNo:'',aircraftNo:'B2402',stand:'132',plannedArrival:'1000',plannedDeparture:'',workKind:'航后'},
+    {...base,rowNumber:3,flightNo:'',departureFlightNo:'MU2404#&',aircraftNo:'B2403',stand:'133',plannedArrival:'',plannedDeparture:'0700',workKind:'航前'}
+  ];
+  assert.equal((await call(rows)).payload.created,3);
+  const idOf=tail=>db.prepare('select id from maintenance_flights where date=? and aircraft_no=?').get(day,tail).id;
+  const [shortTurn,reported,untouched]=[idOf('B2401'),idOf('B2402'),idOf('B2403')];
+  const worker=createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:'sync-report-worker',name:'同步报工测试人'});
+  for(const flightId of [shortTurn,reported]){
+    const shown=await request(`/api/maintenance/flights/${flightId}`,{cookie});
+    const dispatched=await request(`/api/maintenance/flights/${flightId}/dispatch`,{method:'POST',cookie,body:{expectedUpdatedAt:shown.payload.flight.updatedAt,assignments:[{personId:worker.personId,role:'放行'}]}});
+    assert.equal(dispatched.res.statusCode,200,JSON.stringify(dispatched.payload));
+  }
+  db.prepare("update maintenance_flights set status='已提报' where id=?").run(reported);     // 这条已经提报
+  db.prepare("update maintenance_assignments set status='已提报' where flight_id=?").run(reported);
+  // 新一份计划：短停改成航后、已提报的那条换了机位、没派工的那条换了机位，另有一班新的
+  const plan=[
+    {...rows[0],departureFlightNo:'',plannedDeparture:'',workKind:'航后'},
+    {...rows[1],stand:'139'},
+    {...rows[2],stand:'138'},
+    {...base,rowNumber:4,flightNo:'MU2405&',departureFlightNo:'',aircraftNo:'B2404',stand:'134',plannedArrival:'1100',plannedDeparture:'',workKind:'航后'}
+  ];
+  const checked=prepareMaintenanceFlightImport(plan,actor,{sync:true});
+  assert.deepEqual(checked.errors,[]);
+  assert.deepEqual(checked.suspended.map(item=>item.id),[reported]);
+  assert.deepEqual([checked.summary.redispatched,checked.summary.suspended,checked.summary.updated,checked.summary.created],[1,1,2,1]);   // 退回未派工的那条也算在更新里
+  const committed=commitMaintenanceFlightImport(plan,actor,checked.previewToken,{sync:true});
+  assert.deepEqual([committed.created,committed.redispatched,committed.suspended],[1,1,1]);
+  const flight=flightId=>({...db.prepare('select work_kind,aircraft_no,stand,status,source from maintenance_flights where id=?').get(flightId)});
+  assert.deepEqual(flight(shortTurn),{work_kind:'航后',aircraft_no:'B2401',stand:'131',status:'未派工',source:'Excel导入'});   // 类别变了，派工退回
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_assignments where flight_id=?').get(shortTurn).n),0);
+  assert.deepEqual(flight(reported),{work_kind:'航后',aircraft_no:'B2402',stand:'132',status:'已提报',source:'Excel导入'});    // 已提报的没动，机位还是旧的
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_assignments where flight_id=? and status='已提报'").get(reported).n),1);
+  assert.deepEqual(flight(untouched),{work_kind:'航前',aircraft_no:'B2403',stand:'138',status:'未派工',source:'Excel导入'});   // 其余照常
+  assert.equal(flight(idOf('B2404')).source,'航班同步');
+  const suspendedLogs=()=>db.prepare("select detail from maintenance_logs where flight_id=? and action='flight_import_suspended' order by created_at").all(reported).map(row=>row.detail);
+  assert.deepEqual(JSON.parse(suspendedLogs()[0]).changes,['stand']);
+  const again=prepareMaintenanceFlightImport(plan,actor,{sync:true});
+  commitMaintenanceFlightImport(plan,actor,again.previewToken,{sync:true});                // 同一条同样的变化再来一次，不重复记
+  assert.equal(suspendedLogs().length,1);
+  const followUps=maintenanceFlightSyncFollowUps();
+  assert.deepEqual([followUps.redispatched.map(item=>item.id),followUps.suspended.map(item=>item.id)],[[shortTurn],[reported]]);
+  assert.equal(followUps.alert,'有 1 条维修机会因航班计划变化改了类别，已退回未派工，请重新派工（MU2401#&（B2401））；有 1 条维修机会已有报工，没能按最新航班计划更新，请人工核对（MU2403&（B2402））');
+  // 计划改回与已提报的那条一致（机位又是 132），别的都不变：不用人工动，提醒自己消失；之后又不一致会重新留痕
+  const settled=commitMaintenanceFlightImport([plan[0],{...plan[1],stand:'132'},plan[2],plan[3]],actor,prepareMaintenanceFlightImport([plan[0],{...plan[1],stand:'132'},plan[2],plan[3]],actor,{sync:true}).previewToken,{sync:true});
+  assert.deepEqual([settled.created,settled.summary.updated,settled.suspended,settled.resolved],[0,0,0,1]);
+  assert.deepEqual(maintenanceFlightSyncFollowUps().suspended,[]);
+  commitMaintenanceFlightImport(plan,actor,prepareMaintenanceFlightImport(plan,actor,{sync:true}).previewToken,{sync:true});
+  assert.equal(suspendedLogs().length,2);
+  assert.deepEqual(maintenanceFlightSyncFollowUps().suspended.map(item=>item.id),[reported]);
+  // 同样的计划走手工导入：整批不导入，由人核对
+  const manual=await call(plan);
+  assert.equal(manual.res.statusCode,400);
+  assert.match(manual.payload.errors[0].detail,/已提报或已锁定/);
+  assert.equal(db.prepare('select stand from maintenance_flights where id=?').get(reported).stand,'132');
+  // 人工在页面上改过这条之后，提醒消失
+  db.prepare("insert into maintenance_logs(id,owner_type,owner_id,flight_id,user_id,user_name,action,detail,created_at) values('log-manual-edit','flight',?,?,'54002010','测试','update_flight','',?)").run(reported,reported,new Date(Date.now()+1000).toISOString());
+  assert.deepEqual(maintenanceFlightSyncFollowUps().suspended,[]);
+});
+
+test('reconciliation clears undispatched opportunities the latest plan no longer has and flags the rest for a person',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const call=rows=>request('/api/maintenance/flights/import',{method:'POST',cookie,body:{rows}});
+  const actorRow=db.prepare("select id,person_id,name from users where id='54002010'").get();
+  const actor={id:actorRow.id,personId:actorRow.person_id,name:actorRow.name};
+  const day='2026-11-25',base={date:day,aircraftType:'A321'};
+  const rows=[
+    {...base,flightNo:'MU2501#&',departureFlightNo:'MU2502#&',aircraftNo:'B2501',workKind:'短停'},
+    {...base,flightNo:'MU2503&',departureFlightNo:'',aircraftNo:'B2502',workKind:'航后'},
+    {...base,flightNo:'',departureFlightNo:'MU2504#&',aircraftNo:'B2503',workKind:'航前'},
+    {...base,flightNo:'MU2505&',departureFlightNo:'',aircraftNo:'B2504',workKind:'航后'},                  // 会派工
+    {...base,flightNo:'MU2506&',departureFlightNo:'',aircraftNo:'B2505',workKind:'航后',chapter:'05',title:'检查',category:'单项工作',standardHours:1},   // 挂了非例行，没派工
+    {...base,flightNo:'MU2507&',departureFlightNo:'',aircraftNo:'B2506',workKind:'航后'},                  // 没人动过
+    {...base,flightNo:'MU2508&',departureFlightNo:'',aircraftNo:'B2507',workKind:'航后'}                   // 没派工，但非例行已经提报过
+  ];
+  assert.equal((await call(rows)).payload.created,7);
+  assert.equal((await call([{...base,aircraftNo:'B2598',workKind:'停场'}])).payload.created,1);            // 不归航班计划管的类别
+  const manual=await request('/api/maintenance/flights',{method:'POST',cookie,body:{...base,flightNo:'MU2599&',aircraftNo:'B2599',workKind:'航后'}});
+  assert.equal(manual.res.statusCode,201,JSON.stringify(manual.payload));
+  const idOf=tail=>db.prepare('select id from maintenance_flights where date=? and aircraft_no=?').get(day,tail).id;
+  const ids=['B2501','B2502','B2503','B2504','B2505','B2506','B2507'].map(idOf);
+  const [,, ,dispatched,withSubtask,untouched,reportedOnly]=ids;
+  const parked=idOf('B2598'),manualId=idOf('B2599');
+  const stamp=new Date().toISOString();
+  db.prepare(`insert into maintenance_report_batches(id,flight_id,report_type,status,version,created_at,updated_at) values('batch-reported',?,'nonroutine','已提报',1,?,?)`).run(reportedOnly,stamp,stamp);
+  const worker=createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:'reconcile-worker',name:'对账测试人'});
+  const shown=await request(`/api/maintenance/flights/${dispatched}`,{cookie});
+  assert.equal((await request(`/api/maintenance/flights/${dispatched}/dispatch`,{method:'POST',cookie,body:{expectedUpdatedAt:shown.payload.flight.updatedAt,assignments:[{personId:worker.personId,role:'放行'}]}})).res.statusCode,200);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_subtasks where flight_id=?').get(withSubtask).n),1);
+  // 新计划里只剩前三条：没派工的都清掉（挂了非例行的跟着一起走）；派了工的和报过工的留给人工；手工录入的和停场的不碰
+  const plan=rows.slice(0,3);
+  const result=reconcileMaintenanceFlightsAfterImport(plan,actor);
+  assert.deepEqual([result.deleted,result.vanished.map(item=>item.flightNo).sort()],[2,['MU2505&','MU2508&']],JSON.stringify(result));
+  const existing=id=>Boolean(db.prepare('select 1 from maintenance_flights where id=?').get(id));
+  assert.deepEqual([dispatched,withSubtask,untouched,reportedOnly,parked,manualId].map(existing),[true,false,false,true,true,true]);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_subtasks where flight_id=?').get(withSubtask).n),0);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_flights where date=?').get(day).n),7);
+  for(const id of [withSubtask,untouched])assert.match(JSON.parse(db.prepare("select detail from maintenance_logs where flight_id=? and action='delete_flight'").get(id).detail).reason,/最新计划里已经没有这个航班/);
+  const vanished=()=>db.prepare("select flight_id,detail from maintenance_logs where action='flight_import_vanished' order by flight_id").all().map(row=>({...row}));
+  assert.deepEqual(vanished().map(row=>row.flight_id),[dispatched,reportedOnly].sort());
+  assert.deepEqual([dispatched,reportedOnly].map(id=>JSON.parse(vanished().find(row=>row.flight_id===id).detail)),[
+    {reason:'最新航班计划里已经没有这个航班',status:'已派工',reported:false,problem:''},
+    {reason:'最新航班计划里已经没有这个航班',status:'未派工',reported:true,problem:''}
+  ]);
+  const followUps=maintenanceFlightSyncFollowUps();
+  assert.deepEqual(followUps.vanished.map(item=>item.id),[dispatched,reportedOnly].sort());
+  assert.ok(![dispatched,reportedOnly].some(id=>[...followUps.redispatched,...followUps.suspended].some(item=>item.id===id)));     // 别的用例留下的跟进事项不在这几条上
+  const vanishedAlert=followUps.alert.split("；").find(part=>part.includes("在最新航班计划里已经没有了"));
+  assert.match(vanishedAlert,/^有 2 条维修机会在最新航班计划里已经没有了，但已派工或已有记录，请人工确认（.*）$/);
+  assert.ok(['MU2505&（B2504）','MU2508&（B2507）'].every(label=>vanishedAlert.includes(label)),vanishedAlert);
+  const again=reconcileMaintenanceFlightsAfterImport(plan,actor);
+  assert.deepEqual([again.deleted,again.vanished.length,vanished().length],[0,2,2]);                     // 再对一次账：不重复留痕
+  // 这两条又回到计划里：不删也不改（已派工、报过工的原样），提醒自己消失；再少下去会重新留痕
+  const restored=reconcileMaintenanceFlightsAfterImport(rows,actor);
+  assert.deepEqual([restored.deleted,restored.vanished.length,vanished().length],[0,0,2]);
+  assert.deepEqual(maintenanceFlightSyncFollowUps().vanished,[]);
+  reconcileMaintenanceFlightsAfterImport(plan,actor);
+  assert.equal(vanished().length,4);
+  // 换飞机又改回去：航后并回短停之后，多出来的那条航前没人认领，对账时清掉
+  assert.equal((await call([{...base,flightNo:'MU2510&',departureFlightNo:'',aircraftNo:'B2510',workKind:'航后'},{...base,flightNo:'',departureFlightNo:'MU2511#&',aircraftNo:'B2511',workKind:'航前'}])).payload.created,2);
+  assert.equal((await call([{...base,flightNo:'MU2510&',departureFlightNo:'MU2511#&',aircraftNo:'B2510',workKind:'短停'}])).payload.summary.updated,1);
+  const mergedRow={...base,flightNo:'MU2510&',departureFlightNo:'MU2511#&',aircraftNo:'B2510',workKind:'短停'};
+  const merged=reconcileMaintenanceFlightsAfterImport([...plan,mergedRow],actor);
+  assert.deepEqual([merged.deleted,merged.vanished.length,Number(db.prepare("select count(*) n from maintenance_flights where aircraft_no in ('B2510','B2511')").get().n)],[1,2,1]);
 });
 
 test("additional work import requires chapters, skips duplicate projects and rolls back the whole file on errors", async () => {

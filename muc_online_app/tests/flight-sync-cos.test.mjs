@@ -25,42 +25,44 @@ function snapshot(day, items) {
     legCount: { arr: items.length, dep: items.length }, opportunityCount: items.length, contentSha256: sha(items), opportunities: items };
 }
 
-function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), actor = { user: { id: "actor-1", name: "航班同步" } }, store } = {}) {
+function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), actor = { user: { id: "actor-1", name: "航班同步" } }, store, followUps = null, reconcile = defaultReconcile } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(FLIGHT_SYNC_SCHEMA);
   const files = new Map();
-  const calls = { list: 0, read: [], prepared: [], committed: [], bumped: 0 };
+  const calls = { list: 0, read: [], prepared: [], committed: [], reconciled: [], bumped: 0 };
   const world = new Map();
   const fakeStore = store || {
     async list(prefix) { calls.list += 1; return [...files.keys()].filter(key => key.startsWith(prefix)).sort().map(key => ({ key, size: files.get(key).length })); },
     async read(key) { calls.read.push(key); if (!files.has(key)) throw new Error("NoSuchKey"); return files.get(key); }
   };
   // 假的导入逻辑：按「日期 + 航班号」记账，返回新建和更新的条数；机号写成 BAD 时模拟既有的校验错误（rules.refuse 置为 false 相当于规则放开了），
-  // 机号写成 MANUAL 的行模拟「对上了人工录入的机会」：既有的导入逻辑会把它挑出来跳过。
+  // 机号写成 MANUAL 的行模拟「对上了人工录入的机会」：既有的导入逻辑会把它挑出来跳过；
+  // 写成 LOCKED 的行模拟「已有报工、这次不动」：同步时挂起（其余照常），并算作退回未派工之外的另一类跟进事项。
   const keyOf = row => `${row.date}|${row.flightNo || row.departureFlightNo}`;
   const rules = { refuse: true };
   const manualRows = rows => rows.filter(row => row.aircraftNo === "MANUAL").map(row => ({ rowNumber: row.rowNumber, flightNo: row.flightNo || row.departureFlightNo }));
   const prepareImport = (rows, who, options) => {
     calls.prepared.push({ rows, who, options });
     const errors = rules.refuse ? rows.filter(row => row.aircraftNo === "BAD").map(row => ({ rowNumber: row.rowNumber, field: "匹配", detail: "同日同地点匹配到多个同航班号的维修机会，请人工核对" })) : [];
-    const manualSkipped = manualRows(rows), live = rows.filter(row => row.aircraftNo !== "MANUAL");
+    const manualSkipped = manualRows(rows), suspended = rows.filter(row => row.aircraftNo === "LOCKED").map(row => ({ id: `lock-${row.rowNumber}`, rowNumber: row.rowNumber, flightNo: row.flightNo || row.departureFlightNo }));
+    const live = rows.filter(row => !["MANUAL", "LOCKED"].includes(row.aircraftNo));
     let created = 0, updated = 0;
     for (const row of live) {
       const existing = world.get(keyOf(row));
       if (!existing) created += 1; else if (JSON.stringify(existing) !== JSON.stringify(row)) updated += 1;
     }
-    return { errors, manualSkipped, summary: { created, updated, manualSkipped: manualSkipped.length }, previewToken: `token-${calls.prepared.length}` };
+    return { errors, manualSkipped, suspended, summary: { created, updated, manualSkipped: manualSkipped.length, suspended: suspended.length }, previewToken: `token-${calls.prepared.length}` };
   };
   const commitImport = (rows, who, token, options) => {
     calls.committed.push({ rows, who: who.id, token, options });
-    const live = rows.filter(row => row.aircraftNo !== "MANUAL");
+    const live = rows.filter(row => !["MANUAL", "LOCKED"].includes(row.aircraftNo));
     let created = 0;
     for (const row of live) if (!world.has(keyOf(row))) created += 1;
     for (const row of live) world.set(keyOf(row), row);
-    return { created, subCreated: 0, skipped: rows.length - live.length };
+    return { created, subCreated: 0, skipped: rows.filter(row => row.aircraftNo === "MANUAL").length, redispatched: 0, suspended: rows.filter(row => row.aircraftNo === "LOCKED").length };
   };
   const service = createFlightSync({ db, store: fakeStore, resolveActor: () => actor, prepareImport, commitImport,
-    afterApply: () => { calls.bumped += 1; }, now, config: { enabled: true, bucket: "flight-sync-1", region: "ap-beijing", intervalMs: 60000, ...config } });
+    afterApply: () => { calls.bumped += 1; }, readFollowUps: followUps, reconcile: (rows, who) => reconcile(rows, who, world, calls), now, config: { enabled: true, bucket: "flight-sync-1", region: "ap-beijing", intervalMs: 60000, ...config } });
   return {
     db, calls, world, service, files, rules,
     put(key, value) { files.set(key, Buffer.isBuffer(value) ? value : body(value)); },
@@ -68,6 +70,13 @@ function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), ac
   };
 }
 const only = key => ({ async list() { return [{ key, size: 10 }]; } });
+// 假的对账：台账里不在这次计划中的行当作计划里已经没有了，直接清掉
+const defaultReconcile = (rows, who, world, calls) => {
+  calls.reconciled.push({ count: rows.length, who: who.id });
+  const stale = [...world.keys()].filter(key => !rows.some(row => `${row.date}|${row.flightNo || row.departureFlightNo}` === key));
+  for (const key of stale) world.delete(key);
+  return { deleted: stale.length, vanished: [] };
+};
 
 test("snapshot parsing matches the Python tool's canonical hash and import rows match the import file", () => {
   // 期望哈希由取数工具的 json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False) 算出。
@@ -215,6 +224,67 @@ test("a snapshot the import rules refuse is recorded, raises an alert with the r
   assert.equal(h.service.status().alert, "今天（2026-12-15）的航班计划还没有同步到系统");
 });
 
+test("rows the import logic suspends are counted while the rest of the snapshot is still applied", async () => {
+  const h = harness();
+  const locked2 = () => item(DATE, { tail: "LOCKED", arrFlightNo: "MU1003&", depFlightNo: "MU1005&" });
+  const locked = item(DATE, { tail: "LOCKED", arrFlightNo: "MU1003&", depFlightNo: "MU1004&" });
+  h.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), locked]));
+  const result = await h.service.tick();
+  assert.deepEqual([result.applied, result.created, result.redispatched, result.suspended], [1, 1, 0, 1]);
+  assert.equal(h.world.has(`${DATE}|MU1003&`), false);                        // 挂起的那一行没有入库
+  assert.deepEqual(h.inbox().map(row => [row.object_key, row.status]), [[`${PREFIX}0800_11111111.json`, "applied"]]);   // 整份快照算导入成功
+  // 一份新快照里只有已提报的那条变了：没有别的改动也要走一遍提交，挂起才留得下痕；页面不用刷新
+  h.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE), item(DATE, { tail: "LOCKED", arrFlightNo: "MU1003&", depFlightNo: "MU1005&" })]));
+  const only = await h.service.tick();
+  assert.deepEqual([only.applied, only.created, only.updated, only.suspended], [1, 0, 0, 1]);
+  assert.equal(h.calls.committed.length, 2);
+  assert.equal(h.calls.bumped, 1);
+  h.put(`${PREFIX}1000_33333333.json`, snapshot(DATE, [item(DATE), locked2()]));   // 与上一份完全一样：仍然走一遍提交（之前挂起的可能恢复了，要了结），页面不刷新
+  const same = await h.service.tick();
+  assert.deepEqual([same.applied, same.created, same.updated, same.suspended], [1, 0, 0, 1]);
+  assert.equal(h.calls.committed.length, 3);
+  assert.equal(h.calls.bumped, 1);
+});
+
+test("follow-ups read from the business data join the page alert and stand on their own", async () => {
+  const notice = "有 1 条维修机会已有报工，没能按最新航班计划更新，请人工核对（MU1003&）";
+  const h = harness({ followUps: () => ({ alert: notice, redispatched: [], suspended: [{ id: "f1" }] }), config: { alertAfter: "00:00" } });
+  await h.service.tick();                                                     // 还没有当天的快照：两条提醒接在一起
+  assert.equal(h.service.status().alert, `今天（${DATE}）的航班计划还没有同步到系统；${notice}`);
+  assert.deepEqual(h.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 1, vanished: 0 });
+  h.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE)]));
+  await h.service.tick();
+  assert.equal(h.service.status().alert, notice);                             // 没有别的告警时它自己就是那条提醒
+  const plain = harness();
+  assert.equal(plain.service.status().followUps, null);
+  assert.deepEqual(plain.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 0, vanished: 0 });
+});
+
+test("cleanup runs once the snapshot is in, only when switched on", async () => {
+  const off = harness();
+  off.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), second(DATE)]));
+  await off.service.tick();
+  off.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE)]));
+  const untouched = await off.service.tick();
+  assert.deepEqual([untouched.cleaned, off.world.size, off.calls.reconciled.length], [0, 2, 0]);    // 开关没开：计划里少了的那条留着
+  assert.equal(off.service.status().cleanup, false);
+
+  const on = harness({ config: { cleanup: true } });
+  on.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), second(DATE)]));
+  const first = await on.service.tick();
+  assert.deepEqual([first.cleaned, on.calls.reconciled.length, on.calls.bumped], [0, 1, 1]);        // 入库之后对账，这次没有多余的
+  on.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE)]));
+  const later = await on.service.tick();
+  assert.deepEqual([later.applied, later.created, later.updated, later.cleaned, on.world.size], [1, 0, 0, 1, 1]);   // 没有字段变化也要对账：少了的那条清掉
+  assert.deepEqual(on.calls.reconciled.at(-1), { count: 1, who: "actor-1" });
+  assert.equal(on.service.status().cleanup, true);
+
+  const broken = harness({ config: { cleanup: true }, reconcile: () => { throw new Error("delete refused"); } });
+  broken.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE)]));
+  const result = await broken.service.tick();
+  assert.deepEqual([result.applied, result.rejected, result.failed], [1, 0, 0]);                    // 对账出错不算同步失败
+});
+
 test("a rejected snapshot does not come back once a newer one has been applied, and its alert clears", async () => {
   let clock = new Date("2026-12-14T01:00:00Z");
   const h = harness({ now: () => clock });
@@ -252,7 +322,7 @@ test("a transient read failure is retried on later polls and stops after the att
   await stuck.service.tick();
   assert.equal(stuckReads, 2);                                             // 到上限后不再重试，等人工处理
   assert.equal(stuck.service.status().alert, "有 1 份航班快照没能导入，请人工核对（12-14：AccessDenied）");
-  assert.deepEqual(stuck.service.status().attention, { rejected: 0, failed: 1 });
+  assert.deepEqual(stuck.service.status().attention, { rejected: 0, failed: 1, redispatched: 0, suspended: 0, vanished: 0 });
 });
 
 test("status raises the stale-snapshot alert after the cutoff and clears once a snapshot lands", async () => {

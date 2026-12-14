@@ -6199,11 +6199,125 @@ function maintenanceFlightImportCompositionError(payload) {
   return "";
 }
 
-function maintenanceFlightImportHasWork(flight) {
-  return flight.status !== "未派工" || flight.archived_at || flight.report_finalized_at || flight.routine_hours_snapshot ||
-    ["maintenance_assignments", "maintenance_subtasks", "maintenance_report_batches", "maintenance_report_drafts",
-     "maintenance_work_reports", "maintenance_hour_results", "maintenance_sortie_results"].some(table =>
-      db.prepare(`select 1 from ${table} where flight_id=? limit 1`).get(flight.id));
+// 不能再按航班计划自动修改的维修机会：已经提报（含待复核、已确认、已归档），或者非例行已有正式认定工时。
+// 只是派了工、还没报工的可以改：只换机号、机位、时刻就保留派工；类别变了要退回未派工（见 resetMaintenanceDispatchAfterImport）。
+function maintenanceFlightImportLocked(flight) {
+  if (["已提报", "待复核", "已确认"].includes(flight.status) || flight.archived_at || flight.report_finalized_at) return true;
+  return !!db.prepare(`select 1 from maintenance_nonroutine_assessments where flight_id=? and effective_hours is not null
+    union all select 1 from maintenance_nonroutine_posting_receipts p join maintenance_nonroutine_review_cases c on c.id=p.case_id where c.flight_id=? limit 1`).get(flight.id, flight.id);
+}
+
+// 已派工的机会要改类别时，原来的派工要退回。只有派工都还停在「已派工」、没有反馈和报工结果的才退得干净。
+function maintenanceDispatchResettable(flightId) {
+  const assignments = db.prepare("select id,status from maintenance_assignments where owner_type='flight' and owner_id=?").all(flightId);
+  return assignments.length > 0 && assignments.every(row => row.status === "已派工") &&
+    !assignments.some(row => ["maintenance_feedback", "maintenance_hour_results", "maintenance_sortie_results"]
+      .some(table => db.prepare(`select 1 from ${table} where assignment_id=? limit 1`).get(row.id)));
+}
+
+// 类别随航班计划变了：原来的派工对不上新的类别。按手工改类别的方式作废放行和例行的报工，再退回未派工，由派工员重新派工。
+// 非例行工作和它的派工不动，跟着机会走。
+function resetMaintenanceDispatchAfterImport(existing, workKind, manager) {
+  const assignments = db.prepare("select * from maintenance_assignments where owner_type='flight' and owner_id=?").all(existing.id);
+  for (const reportType of ["release", "routine"]) invalidateMaintenanceReportCategory(existing.id, reportType, manager, "维修机会类别随航班计划变化已修改");
+  db.prepare("delete from maintenance_report_drafts where flight_id=? and report_type='routine'").run(existing.id);
+  db.prepare("delete from maintenance_assignments where owner_type='flight' and owner_id=?").run(existing.id);
+  reconcileMaintenanceTreeStatus(existing.id, manager.id, { preserveConfirmed: false });
+  maintenanceLog(manager, "flight_import_redispatch", "flight", existing.id, existing.id, JSON.stringify({
+    reason: "维修机会类别随航班计划变化，原派工已退回",
+    before: { workKind: existing.work_kind, assignments: assignments.map(row => ({ personId: row.person_id, name: row.user_name, role: row.role, assignedBy: row.assigned_by })) },
+    after: { workKind }
+  }));
+}
+
+// 自动同步之后要人跟进的两类事，从留痕里读出来给页面提醒：服务重启后提醒还在，处理完就不再列。
+function maintenanceFlightSyncFollowUps() {
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const rows = db.prepare(`select l.flight_id,l.action,l.created_at,f.flight_no,f.departure_flight_no,f.aircraft_no,f.status,f.archived_at,f.report_finalized_at
+    from maintenance_logs l join maintenance_flights f on f.id=l.flight_id
+    where l.action in ('flight_import_redispatch','flight_import_suspended','flight_import_vanished') and l.created_at>=? order by l.created_at`).all(since);
+  const label = row => `${row.flight_no || row.departure_flight_no}${row.aircraft_no ? `（${row.aircraft_no}）` : ""}`;
+  const redispatched = [], suspended = [], vanished = [];
+  for (const row of rows) {
+    if ([redispatched, suspended, vanished].some(list => list.some(item => item.id === row.flight_id))) continue;
+    // 人工在页面上改过这条、或者之后计划又与它一致了（flight_import_resolved），就不再提醒；被删掉的（对账清掉或人工删除）查不到机会，自然不再列
+    const edited = db.prepare("select 1 from maintenance_logs where flight_id=? and action='update_flight' and created_at>? limit 1").get(row.flight_id, row.created_at);
+    if (row.action === "flight_import_redispatch") {
+      if (row.status === "未派工") redispatched.push({ id: row.flight_id, label: label(row) });     // 重新派工后状态就变了，不再提醒
+    } else if (!edited && maintenanceImportAttention(row.flight_id, row.action)) {
+      if (row.action === "flight_import_suspended" && maintenanceFlightImportLocked({ ...row, id: row.flight_id })) suspended.push({ id: row.flight_id, label: label(row) });
+      if (row.action === "flight_import_vanished") vanished.push({ id: row.flight_id, label: label(row) });
+    }
+  }
+  const parts = [];
+  if (redispatched.length) parts.push(`有 ${redispatched.length} 条维修机会因航班计划变化改了类别，已退回未派工，请重新派工（${redispatched.slice(0, 3).map(item => item.label).join("、")}）`);
+  if (suspended.length) parts.push(`有 ${suspended.length} 条维修机会已有报工，没能按最新航班计划更新，请人工核对（${suspended.slice(0, 3).map(item => item.label).join("、")}）`);
+  if (vanished.length) parts.push(`有 ${vanished.length} 条维修机会在最新航班计划里已经没有了，但已派工或已有记录，请人工确认（${vanished.slice(0, 3).map(item => item.label).join("、")}）`);
+  return { redispatched, suspended, vanished, alert: parts.join("；") };
+}
+
+// 挂起、对账发现「计划里没有了」时各留一笔。这里取最近 24 小时内还没了结的那一笔：了结 = 人工在页面上改过，或之后计划又与它一致了（flight_import_resolved）。
+function maintenanceImportAttention(flightId, action) {
+  const last = db.prepare("select detail,created_at from maintenance_logs where flight_id=? and action=? and created_at>=? order by created_at desc limit 1")
+    .get(flightId, action, new Date(Date.now() - 24 * 3600 * 1000).toISOString());
+  if (!last) return null;
+  const resolved = db.prepare("select 1 from maintenance_logs where flight_id=? and action='flight_import_resolved' and detail like ? and created_at>=? limit 1")
+    .get(flightId, `%"${action}"%`, last.created_at);
+  return resolved ? null : last;
+}
+
+// 计划又与这条一致了：记一笔了结，页面提醒随之消失；之后再有不一致会重新留痕
+function resolveMaintenanceImportAttention(flightId, manager, action) {
+  if (!maintenanceImportAttention(flightId, action)) return false;
+  maintenanceLog(manager, "flight_import_resolved", "flight", flightId, flightId, JSON.stringify({ resolves: action, reason: "最新航班计划与这条维修机会已经一致" }), { touch: false });
+  return true;
+}
+
+const flightSyncPlanAirlines = /^(?:MU|FM|KN|CES)/;      // 东航集团的航班号（FOIS 里承运人是 MU 的，有的写成 CES 开头）
+
+// 对账：最新计划里已经没有的维修机会。导入之后再按同一套识别规则认一遍，认不到的就是计划里没有的。
+// 还没派工的就清，挂着的非例行工作、它的派工和报工草稿跟着机会一起走；页面手工录入的不碰；已经派工或已有人提报过报工的不删，留一笔让页面提醒人工确认。
+// 删除走手工删除的同一套约束，执行账号要有删除维修机会的权限。不抛错：清不掉也不让这次同步算失败。
+function reconcileMaintenanceFlightsAfterImport(rows, manager) {
+  const result = { deleted: 0, vanished: [] };
+  const checked = prepareMaintenanceFlightImport(rows, manager, { sync: true });
+  const covered = new Set([
+    ...checked.prepared.map(item => item.group.existing?.id), ...checked.suspended.map(item => item.id), ...checked.manualSkipped.map(item => item.id)
+  ].filter(Boolean));
+  for (const id of covered) resolveMaintenanceImportAttention(id, manager, "flight_import_vanished");     // 上次对账说它没有了，这次计划里又有了
+  const scopes = new Map();
+  for (const raw of rows) {
+    const payload = maintenanceFlightPayload(raw);
+    payload.date = normalizeMaintenanceStatsDate(payload.date);
+    scopes.set(JSON.stringify([payload.date, payload.location.id]), [payload.date, payload.location.id]);
+  }
+  for (const [date, locationId] of scopes.values()) {
+    for (const flight of db.prepare("select * from maintenance_flights where date=? and location_id=? order by id").all(date, locationId)) {
+      if (covered.has(flight.id) || flight.source === MANUAL_ENTRY_SOURCE) continue;
+      if (!["短停", "航后", "航前"].includes(flight.work_kind)) continue;                                   // 三方、热备机、停场等不归航班计划管
+      if (![flightImportLeg(flight.flight_no), flightImportLeg(flight.departure_flight_no)].some(number => flightSyncPlanAirlines.test(number))) continue;
+      // 已经有人提报过报工的不删。机会本身没派工时，状态不会因为非例行报了工而变，所以这里直接看报工记录，不能只看状态。
+      const reported = maintenanceFlightImportLocked(flight) || Boolean(db.prepare(`select 1 from maintenance_report_batches where flight_id=? and status in ('已提报','待复核','已确认')
+        union all select 1 from maintenance_hour_results where flight_id=? union all select 1 from maintenance_sortie_results where flight_id=? limit 1`).get(flight.id, flight.id, flight.id));
+      let problem = "";
+      if (flight.status === "未派工" && !reported) {
+        try {
+          deleteMaintenanceFlight(flight.id, manager, "航班计划同步：最新计划里已经没有这个航班");
+          result.deleted += 1;
+          continue;
+        } catch (error) {
+          problem = error.message || "删除失败";            // 多半是执行账号没有删除权限：不删，留给人工
+          result.problem ||= problem;
+        }
+      }
+      result.vanished.push({ id: flight.id, flightNo: flight.flight_no || flight.departure_flight_no, tail: flight.aircraft_no });
+      const detail = JSON.stringify({ reason: "最新航班计划里已经没有这个航班", status: flight.status, reported: Boolean(reported), problem });
+      if (maintenanceImportAttention(flight.id, "flight_import_vanished")?.detail === detail) continue;     // 同一条同样的情况不重复记
+      maintenanceLog(manager, "flight_import_vanished", "flight", flight.id, flight.id, detail, { touch: false });
+    }
+  }
+  if (result.deleted || result.vanished.length) audit(manager, "maintenance_import_cleanup", "maintenance", "flights", `航班计划对账：清理 ${result.deleted} 条，待人工确认 ${result.vanished.length} 条`);
+  return result;
 }
 
 // 检查一批航班计划（手工导入 Excel 和自动同步共用），逐行到已有的机会里找“同日、同地点、同一侧、同一个航班号”的记录。
@@ -6212,7 +6326,7 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
   const sync = options.sync === true;
   const legOf = (row, side) => flightImportLeg(side === "进港" ? row.flight_no : row.departure_flight_no);
   const isManualEntry = row => sync && row.source === MANUAL_ENTRY_SOURCE;
-  const prepared = [], errors = [], groups = new Map(), skippedManual = [];
+  const prepared = [], errors = [], groups = new Map(), skippedManual = [], suspended = [], suspendedKeys = new Set();
   const entries = [], seenSides = new Map(), claimed = new Map();
   const candidatesFor = db.prepare("select * from maintenance_flights where date=? and location_id=?");
   const candidatesByScope = new Map();
@@ -6257,7 +6371,7 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
     // 已被本批另一行认领的不再给；认领的恰好是同一身份（同一行重复出现）时照旧算对上
     const available = hits.filter(row => !claimed.has(row.id) || claimed.get(row.id) === entry.key);
     const records = sync ? available.filter(row => !isManualEntry(row)) : available;
-    if (sync && !records.length && available.some(isManualEntry)) { entry.manual = true; return; }
+    if (sync && !records.length && available.some(isManualEntry)) { entry.manual = true; entry.manualId = available.find(isManualEntry).id; return; }
     if (records.length > 1) throw new Error("同日同地点匹配到多个同航班号的维修机会，请人工核对");
     if (records.length) { claimed.set(records[0].id, entry.key); entry.existing = records[0]; }
   };
@@ -6279,7 +6393,8 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
   for (const entry of entries) {
     if (errors.some(error => error.rowNumber === entry.rowNumber)) continue;
     const { raw, payload, key, rowNumber } = entry, existing = entry.existing;
-    if (entry.manual) { skippedManual.push({ rowNumber, flightNo: payload.flightNo || payload.departureFlightNo }); continue; }
+    if (suspendedKeys.has(key)) continue;     // 同一条已挂起的机会，重复出现的行一并挂起
+    if (entry.manual) { skippedManual.push({ id: entry.manualId, rowNumber, flightNo: payload.flightNo || payload.departureFlightNo }); continue; }
     try {
       const supplied = Array.isArray(raw.providedFlightFields) ? raw.providedFlightFields : null;
       const fields = Object.fromEntries(flightImportFields.filter(([, ...aliases]) => aliases.some(alias => Object.hasOwn(raw, alias) && (!supplied || supplied.includes(alias))))
@@ -6290,37 +6405,45 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
       const group = groups.get(key);
       const facts = JSON.stringify([existing?.id ?? null, fields]);
       if (group && group.facts !== facts) throw new Error("本批同航班号有不同的计划内容，请核对后只保留一份");
+      // 已派工的机会类别要变：原来的派工要退回，提交时处理
+      const redispatch = Boolean(existing && Object.hasOwn(fields, "work_kind") && Object.keys(fields).length &&
+        db.prepare("select 1 from maintenance_assignments where owner_type='flight' and owner_id=? limit 1").get(existing.id));
       if (!group) {
         if (existing && Object.keys(fields).length) {
           maintenanceCurrentMutationActor(manager, existing.id, "maintenance.opportunity.import");
-          const identityChanged = ["flight_no", "aircraft_no", "aircraft_type", "work_kind"].some(column => Object.hasOwn(fields, column));
-          if (existing.archived_at || existing.report_finalized_at || ["已提报", "待复核", "已确认"].includes(existing.status) ||
-            (identityChanged && maintenanceFlightImportHasWork(existing))) {
-            throw new Error("原维修机会已有业务记录或已锁定，请人工核对本次计划变更");
+          if (redispatch) maintenanceCurrentMutationActor(manager, existing.id, "maintenance.assignment.manage");     // 退回未派工就是调整派工，要有派工权限
+          if (maintenanceFlightImportLocked(existing) || (redispatch && !maintenanceDispatchResettable(existing.id))) {
+            // 自动同步：这一条挂起不动，其余照常；手工导入：整批不导入，由人核对
+            if (!sync) throw new Error("原维修机会已提报或已锁定，请人工核对本次计划变更");
+            suspendedKeys.add(key);
+            suspended.push({ id: existing.id, rowNumber, flightNo: payload.flightNo || payload.departureFlightNo, tail: existing.aircraft_no, changes: Object.keys(fields) });
+            continue;
           }
         }
-        groups.set(key, { existing, fields, facts, rowNumber, payload });
+        groups.set(key, { existing, fields, facts, rowNumber, payload, redispatch });
       }
       prepared.push({ raw, payload, matchKey: key, group: groups.get(key) });
     } catch (error) { fail(rowNumber, error); }
   }
   const items = [...groups.values()];
+  const redispatched = items.filter(item => item.redispatch).length;
   const changes = items.filter(item => item.existing && Object.keys(item.fields).length).map(({ existing, fields, rowNumber, payload }) => ({
     rowNumber, flightNo: payload.flightNo || payload.departureFlightNo, fields: Object.entries(fields).map(([key, after]) => ({ key, before: existing[key] ?? "", after }))
   }));
-  const previewToken = crypto.createHash("sha256").update(JSON.stringify([rows, items.map(item => [item.existing?.id, item.existing?.updated_at, item.fields]), sync, skippedManual])).digest("hex");
-  return { prepared, errors, changes, previewToken, manualSkipped: skippedManual, summary: { dataRows: rows.length, total: groups.size + errors.length + skippedManual.length,
+  const previewToken = crypto.createHash("sha256").update(JSON.stringify([rows, items.map(item => [item.existing?.id, item.existing?.updated_at, item.fields]), sync, skippedManual, suspended])).digest("hex");
+  return { prepared, errors, changes, previewToken, manualSkipped: skippedManual, suspended, summary: { dataRows: rows.length, total: groups.size + errors.length + skippedManual.length + suspended.length,
     matched: items.filter(item => item.existing).length, updated: items.filter(item => item.existing && Object.keys(item.fields).length).length,
-    created: items.filter(item => !item.existing).length, abnormal: errors.length, ...(sync ? { manualSkipped: skippedManual.length } : {}) } };
+    created: items.filter(item => !item.existing).length, abnormal: errors.length,
+    ...(sync ? { manualSkipped: skippedManual.length, suspended: suspended.length, redispatched } : {}) } };
 }
 
 function commitMaintenanceFlightImport(rows, manager, previewToken, options = {}) {
   return maintenanceTransaction(() => {
-    const checked = prepareMaintenanceFlightImport(rows, manager, options);
+    const checked=prepareMaintenanceFlightImport(rows,manager,options);
     if(previewToken!==undefined&&previewToken!==checked.previewToken)throw maintenanceReviewError("航班计划已变化，请重新检查预览",409);
     if(!rows.length||checked.errors.length)throw Object.assign(maintenanceReviewError("航班计划校验失败，未导入任何数据"),
       {details:{errors:checked.errors,summary:checked.summary}});
-    let created=0,subCreated=0;
+    let created=0,subCreated=0,redispatched=0;
     const imported=new Map();
     for(const {raw,payload,matchKey,group} of checked.prepared){
       let flight=imported.get(matchKey);
@@ -6336,6 +6459,7 @@ function commitMaintenanceFlightImport(rows, manager, previewToken, options = {}
             maintenanceLog(manager,"flight_import_updated","flight",existing.id,existing.id,JSON.stringify({
               before:Object.fromEntries(Object.keys(after).map(column=>[column,existing[column]])),after
             }));
+            if(group.redispatch){resetMaintenanceDispatchAfterImport(existing,fields.work_kind,manager);redispatched++;}
           }
           flight=publicMaintenanceFlight(db.prepare("select * from maintenance_flights where id=?").get(existing.id));
         }
@@ -6348,9 +6472,22 @@ function commitMaintenanceFlightImport(rows, manager, previewToken, options = {}
         subCreated++;
       }
     }
+    // 挂起的那几条留一笔，页面提醒从这里读。同一条同样的变化不重复记；不改机会的更新时间，免得打扰正在报工的人。
+    for(const item of checked.suspended){
+      const detail=JSON.stringify({reason:"已有报工或已锁定，航班计划的变化没有自动更新",changes:item.changes});
+      if(maintenanceImportAttention(item.id,"flight_import_suspended")?.detail===detail)continue;
+      maintenanceLog(manager,"flight_import_suspended","flight",item.id,item.id,detail,{touch:false});
+    }
+    // 之前挂起的那条这次计划与它一致了（对上了、没有字段要改）：记一笔了结
+    let resolved=0;
+    if(options.sync===true)for(const id of new Set(checked.prepared.filter(item=>item.group.existing&&!Object.keys(item.group.fields).length).map(item=>item.group.existing.id))){
+      if(resolveMaintenanceImportAttention(id,manager,"flight_import_suspended"))resolved++;
+    }
     const manual=checked.manualSkipped.length;
-    audit(manager,"maintenance_import","maintenance","flights",`维修机会新增 ${created} 条，更新 ${checked.summary.updated} 条，非例行 ${subCreated} 条${manual?`，人工录入 ${manual} 条未改动`:""}`);
-    return {created,subCreated,skipped:manual,summary:checked.summary};
+    if(created||checked.summary.updated||subCreated||manual||redispatched||checked.suspended.length||resolved){
+      audit(manager,"maintenance_import","maintenance","flights",`维修机会新增 ${created} 条，更新 ${checked.summary.updated} 条，非例行 ${subCreated} 条${manual?`，人工录入 ${manual} 条未改动`:""}${redispatched?`，类别变化退回未派工 ${redispatched} 条`:""}${checked.suspended.length?`，已提报未更新 ${checked.suspended.length} 条`:""}${resolved?`，计划恢复一致 ${resolved} 条`:""}`);
+    }
+    return {created,subCreated,skipped:manual,redispatched,suspended:checked.suspended.length,resolved,summary:checked.summary};
   });
 }
 
@@ -13557,6 +13694,7 @@ const flightSync = createFlightSync({
     prefix: process.env.FLIGHT_SYNC_COS_PREFIX || "inbound/",
     intervalMs: Number(process.env.FLIGHT_SYNC_INTERVAL_MS) || 60000,
     alertAfter: process.env.FLIGHT_SYNC_ALERT_AFTER || "08:00",
+    cleanup: process.env.FLIGHT_SYNC_CLEANUP === "1",
     problem: !cosConfig.secretId || !cosConfig.secretKey ? "没有配置对象存储密钥（COS_SECRET_ID / COS_SECRET_KEY）"
       : !String(process.env.FLIGHT_SYNC_COS_BUCKET || "").trim() ? "没有配置中转桶（FLIGHT_SYNC_COS_BUCKET）" : ""
   },
@@ -13569,7 +13707,9 @@ const flightSync = createFlightSync({
   resolveActor: flightSyncActor,
   prepareImport: prepareMaintenanceFlightImport,
   commitImport: commitMaintenanceFlightImport,
-  afterApply: () => bumpMaintenanceVersion("", "maintenance.imported")
+  afterApply: () => bumpMaintenanceVersion("", "maintenance.imported"),
+  readFollowUps: maintenanceFlightSyncFollowUps,
+  reconcile: reconcileMaintenanceFlightsAfterImport
 });
 if (process.env.MUC_NO_LISTEN !== "1") flightSync.start();
 if (process.env.FLIGHT_SYNC_RUN_ONCE === "1" || process.env.FLIGHT_SYNC_CHECK_ONLY === "1") {
@@ -13623,4 +13763,4 @@ if (process.env.MUC_NO_LISTEN !== "1") {
 // are applied now; idempotent (audit unique key). No-op on an empty/fresh database.
 try{refreshMaintenanceStandardEffectiveReferences({id:'system',personId:'',name:'标准生效引用核对'});}catch(error){console.error('标准生效引用核对失败',error.message);}
 
-export { actionTaskRealtime, attendanceService, route, measuredRoute, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, db, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, seedRbac, authorizationProjects, personnelDeletion, personnelAccess, capabilityService, refreshMaintenanceStandardEffectiveReferences, maintenanceOvernightFeedbackService };
+export { actionTaskRealtime, attendanceService, route, measuredRoute, prepareMaintenanceFlightImport, commitMaintenanceFlightImport, maintenanceFlightSyncFollowUps, reconcileMaintenanceFlightsAfterImport, pumpInfoSync, pumpNonroutineSettlement, pumpNonroutineNotifications, pumpStandardReviewNotifications, db, parseRangeHeader, cosSignedUrl, verifyCosUploadedAttachment, attachmentDisposition, seedRbac, authorizationProjects, personnelDeletion, personnelAccess, capabilityService, refreshMaintenanceStandardEffectiveReferences, maintenanceOvernightFeedbackService };
