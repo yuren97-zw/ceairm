@@ -6276,7 +6276,7 @@ function resolveMaintenanceImportAttention(flightId, manager, action) {
 const flightSyncPlanAirlines = /^(?:MU|FM|KN|CES)/;      // 东航集团的航班号（FOIS 里承运人是 MU 的，有的写成 CES 开头）
 
 // 对账：最新计划里已经没有的维修机会。导入之后再按同一套识别规则认一遍，认不到的就是计划里没有的。
-// 只清没人动过的（未派工、没有非例行、没有报工草稿）；页面手工录入的不碰；已经派工或已有记录的不删，留一笔让页面提醒人工确认。
+// 还没派工的就清，挂着的非例行工作、它的派工和报工草稿跟着机会一起走；页面手工录入的不碰；已经派工或已有人提报过报工的不删，留一笔让页面提醒人工确认。
 // 删除走手工删除的同一套约束，执行账号要有删除维修机会的权限。不抛错：清不掉也不让这次同步算失败。
 function reconcileMaintenanceFlightsAfterImport(rows, manager) {
   const result = { deleted: 0, vanished: [] };
@@ -6296,11 +6296,11 @@ function reconcileMaintenanceFlightsAfterImport(rows, manager) {
       if (covered.has(flight.id) || flight.source === MANUAL_ENTRY_SOURCE) continue;
       if (!["短停", "航后", "航前"].includes(flight.work_kind)) continue;                                   // 三方、热备机、停场等不归航班计划管
       if (![flightImportLeg(flight.flight_no), flightImportLeg(flight.departure_flight_no)].some(number => flightSyncPlanAirlines.test(number))) continue;
-      const touched = db.prepare(`select 1 from maintenance_assignments where flight_id=?
-        union all select 1 from maintenance_subtasks where flight_id=? union all select 1 from maintenance_report_drafts where flight_id=?
-        union all select 1 from maintenance_report_batches where flight_id=? limit 1`).get(flight.id, flight.id, flight.id, flight.id);
+      // 已经有人提报过报工的不删。机会本身没派工时，状态不会因为非例行报了工而变，所以这里直接看报工记录，不能只看状态。
+      const reported = maintenanceFlightImportLocked(flight) || Boolean(db.prepare(`select 1 from maintenance_report_batches where flight_id=? and status in ('已提报','待复核','已确认')
+        union all select 1 from maintenance_hour_results where flight_id=? union all select 1 from maintenance_sortie_results where flight_id=? limit 1`).get(flight.id, flight.id, flight.id));
       let problem = "";
-      if (flight.status === "未派工" && !touched) {
+      if (flight.status === "未派工" && !reported) {
         try {
           deleteMaintenanceFlight(flight.id, manager, "航班计划同步：最新计划里已经没有这个航班");
           result.deleted += 1;
@@ -6311,7 +6311,7 @@ function reconcileMaintenanceFlightsAfterImport(rows, manager) {
         }
       }
       result.vanished.push({ id: flight.id, flightNo: flight.flight_no || flight.departure_flight_no, tail: flight.aircraft_no });
-      const detail = JSON.stringify({ reason: "最新航班计划里已经没有这个航班", status: flight.status, hasRecords: Boolean(touched), problem });
+      const detail = JSON.stringify({ reason: "最新航班计划里已经没有这个航班", status: flight.status, reported: Boolean(reported), problem });
       if (maintenanceImportAttention(flight.id, "flight_import_vanished")?.detail === detail) continue;     // 同一条同样的情况不重复记
       maintenanceLog(manager, "flight_import_vanished", "flight", flight.id, flight.id, detail, { touch: false });
     }
