@@ -149,7 +149,8 @@ function withDeadline(promise, ms) {
 //   store         { list(prefix) -> [{key,size}], read(key) -> Buffer }
 //   resolveActor  () -> { user } 或 { problem }，user 是既有的用户对象，要有导入维修机会权限
 //   prepareImport / commitImport  既有的航班计划导入校验与提交；afterApply 在成功入库后刷新页面
-export function createFlightSync({ db, store, resolveActor, prepareImport, commitImport, afterApply = () => {}, now = () => new Date(), setTimer = setTimeout, clearTimer = clearTimeout, config = {} }) {
+//   readFollowUps  () -> { alert, ... }，由调用方从业务数据里读出「同步之后要人跟进的事」，并进页面提醒
+export function createFlightSync({ db, store, resolveActor, prepareImport, commitImport, afterApply = () => {}, readFollowUps = null, now = () => new Date(), setTimer = setTimeout, clearTimer = clearTimeout, config = {} }) {
   const enabled = config.enabled === true;
   const bucket = String(config.bucket || "").trim();
   const region = String(config.region || "").trim();
@@ -191,9 +192,14 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
       }
       row.updated_count = checked.summary.updated;
       row.manual_count = checked.manualSkipped.length;
-      if (checked.summary.created || checked.summary.updated) {
-        row.created_count = commitImport(rows, actor, checked.previewToken, { sync: true }).created;
-        afterApply();
+      row.suspended_count = checked.suspended.length;      // 已有报工、这次没动的，其余照常
+      const changed = checked.summary.created || checked.summary.updated;
+      // 只有挂起、没有别的变化时也要走一遍提交：挂起要留痕，页面才会提醒
+      if (changed || checked.suspended.length) {
+        const committed = commitImport(rows, actor, checked.previewToken, { sync: true });
+        row.created_count = committed.created;
+        row.redispatched_count = committed.redispatched || 0;
+        if (changed) afterApply();
       }
       row.status = "applied";
       state.lastAppliedAt = now().toISOString();
@@ -206,7 +212,7 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
   }
 
   async function run(epoch, mode, actor) {
-    const result = { mode, listed: 0, applied: 0, created: 0, updated: 0, manual: 0, superseded: 0, stale: 0, rejected: 0, failed: 0, latest: "" };
+    const result = { mode, listed: 0, applied: 0, created: 0, updated: 0, manual: 0, redispatched: 0, suspended: 0, superseded: 0, stale: 0, rejected: 0, failed: 0, latest: "" };
     const objects = await store.list(prefix);
     if (epoch !== state.epoch) return result;
     state.lastListedAt = now().toISOString();
@@ -263,7 +269,10 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
       const outcome = await apply(item, actor, epoch);
       if (!outcome) return result;
       result[outcome.status] += 1;
-      if (outcome.status === "applied") { result.created += outcome.created_count; result.updated += outcome.updated_count; result.manual += outcome.manual_count || 0; result.latest = outcome.object_key; }
+      if (outcome.status === "applied") {
+        result.created += outcome.created_count; result.updated += outcome.updated_count; result.manual += outcome.manual_count || 0; result.latest = outcome.object_key;
+        result.redispatched += outcome.redispatched_count || 0; result.suspended += outcome.suspended_count || 0;
+      }
     }
     db.prepare(`delete from ${TABLE} where processed_at<?`).run(shiftDateKey(today, -90));
     state.lastOkAt = now().toISOString();
@@ -319,12 +328,15 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
         alert = `有 ${failures.length} 份航班快照没能导入，请人工核对${first.error ? `（${first.flight_date.slice(5)}：${first.error}）` : ""}`;
       } else if (state.lastAttemptAt && beijingMinute(at) >= alertAfter && !todayAppliedAt) alert = `今天（${today}）的航班计划还没有同步到系统`;
     }
+    // 同步之后要人跟进的事（类别变化退回未派工、已有报工没更新）由调用方从业务数据里读，接在后面一起提醒
+    const followUps = readFollowUps?.() || null;
+    if (followUps?.alert) alert = alert ? `${alert}；${followUps.alert}` : followUps.alert;
     return {
       enabled, running: state.running, bucket, region, prefix, intervalMs, alertAfter, today, alert,
       problem, actor: state.actor, lastAttemptAt: state.lastAttemptAt, lastOkAt: state.lastOkAt, lastListedAt: state.lastListedAt,
       lastAppliedAt: state.lastAppliedAt, todayAppliedAt, lastError: state.lastError,
-      attention: { rejected, failed }, failures: failures.slice(0, 3).map(row => ({ key: row.object_key, status: row.status, attempts: Number(row.attempts), error: row.error || "", processedAt: row.processed_at })),
-      ignoredKeys: state.ignoredKeys, lastResult: state.lastResult
+      attention: { rejected, failed, redispatched: followUps?.redispatched?.length || 0, suspended: followUps?.suspended?.length || 0 }, failures: failures.slice(0, 3).map(row => ({ key: row.object_key, status: row.status, attempts: Number(row.attempts), error: row.error || "", processedAt: row.processed_at })),
+      followUps, ignoredKeys: state.ignoredKeys, lastResult: state.lastResult
     };
   }
 

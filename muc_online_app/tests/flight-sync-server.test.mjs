@@ -152,6 +152,7 @@ test("a running server turns snapshots in the bucket into opportunities through 
   const first = await poll();
   assert.deepEqual([first.payload.result.applied, first.payload.result.created, first.payload.result.manual], [1, 2, 1], JSON.stringify(first.payload));
   assert.equal(first.payload.status.alert, "");
+  assert.deepEqual(first.payload.status.followUps, { redispatched: [], suspended: [], alert: "" });   // 真服务里从业务留痕读出来，目前没有要跟进的
   assert.match(first.payload.status.todayAppliedAt, /^\d{4}-\d{2}-\d{2}T/);
   assert.deepEqual(query(database, "select aircraft_no as tail, aircraft_type as type, stand, planned_arrival as arrival, planned_departure as departure, work_kind as kind, status, source, created_by as actor from maintenance_flights order by tail"), [
     { tail: "B1001", type: "320", stand: "113", arrival: "0805", departure: "0930", kind: "短停", status: "未派工", source: "航班同步", actor: "54002010" },
