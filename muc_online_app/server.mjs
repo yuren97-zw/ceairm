@@ -63,6 +63,7 @@ import { NONROUTINE_ADJUSTMENTS_SCHEMA, deliverNonroutineRecognition, mapRecogni
 import {NONROUTINE_ROLE_RESULTS_SCHEMA,writeNonroutineRoleResults} from './nonroutine-role-results.mjs';
 import { NONROUTINE_CROSS_PERIOD_SCHEMA, NONROUTINE_POSTING_RECEIPTS_SCHEMA, createNonroutineCrossPeriod } from "./nonroutine-cross-period.mjs";
 import { NONROUTINE_NOTIFICATIONS_SCHEMA, createNonroutineNotifications } from "./nonroutine-notifications.mjs";
+import { FLIGHT_SYNC_SCHEMA, createCosFlightStore, createFlightSync } from "./flight-sync-cos.mjs";
 import { createCapabilityService } from "./capability-service.mjs";
 import {
   RBAC_PERMISSION_DEFINITIONS,
@@ -1232,6 +1233,7 @@ async function initDb() {
   db.exec(NONROUTINE_CROSS_PERIOD_SCHEMA);
   db.exec(NONROUTINE_POSTING_RECEIPTS_SCHEMA);
   db.exec(NONROUTINE_NOTIFICATIONS_SCHEMA);
+  db.exec(FLIGHT_SYNC_SCHEMA);
   db.exec(`-- Keep shared-draft revisions monotonic across deletion, submission and recreation.
 create table if not exists maintenance_report_draft_versions(
   flight_id text not null,
@@ -11984,6 +11986,19 @@ async function routeRequestMaintenance(req, res) {
       if(!hasRbac(user,'maintenance.view') || !hasRbac(user,'maintenance.nonroutine.review.view'))return send(res,403,{error:'当前账号没有评议查看权限'});
       return send(res,200,{enabled:process.env.MUC_NONROUTINE_REVIEW_ENABLED==='1'});
     }
+    if (method === "GET" && url.pathname === "/api/maintenance/flight-sync/status") {
+      const viewer = requireLogin(req, res);
+      if (!viewer) return;
+      if (!maintenanceHasAccess(viewer)) return send(res, 403, { error: "当前账号没有维修查看权限" });
+      return send(res, 200, flightSync.status());
+    }
+    if (method === "POST" && url.pathname === "/api/maintenance/flight-sync/run") {
+      const manager = requireLogin(req, res);
+      if (!manager) return;
+      if (!hasRbac(manager, "maintenance.opportunity.import")) return send(res, 403, { error: "当前账号没有导入维修机会权限" });
+      const result = await flightSync.tick();
+      return send(res, 200, { result, status: flightSync.status() });
+    }
     if(method==='GET' && url.pathname==='/api/maintenance/nonroutine-reviews'){
       const user=requireLogin(req,res);if(!user)return;
       if(process.env.MUC_NONROUTINE_REVIEW_ENABLED!=='1')return send(res,404,{error:'非例行评议尚未启用'});
@@ -13469,6 +13484,54 @@ function pumpInfoSync(forceHeartbeat=false){
       }
       infoVersion=version;if(heartbeat)infoHeartbeat=Date.now();
     }catch(error){console.error('信息实时同步检查失败',error.message);}
+}
+// ===== 航班计划自动同步（定时轮询对象存储，见 flight-sync-cos.mjs）。默认关闭，桶名和执行账号配好后用 FLIGHT_SYNC_ENABLED=1 启用 =====
+let flightSyncCosClient = null;
+// 自动建出来的维修机会记在这个账号名下，口径与导入时的操作人校验一致：在岗、有效、有导入维修机会权限。
+function flightSyncActor() {
+  const id = String(process.env.FLIGHT_SYNC_ACTOR_USER_ID || "").trim();
+  if (!id) return { problem: "没有指定执行账号（FLIGHT_SYNC_ACTOR_USER_ID）" };
+  const row = db.prepare("select u.* from users u join personnel p on p.id=u.person_id where u.id=? and coalesce(u.status,'active')='active' and p.data_status='active' and coalesce(p.employment_status,'') not in ('离职','停职')").get(id);
+  const user = row ? toUser(row) : null;
+  if (!user?.id) return { problem: `执行账号 ${id} 不存在或已停用` };
+  if (!hasRbac(user, "maintenance.opportunity.import")) return { problem: `执行账号 ${id}（${user.name}）没有导入维修机会的权限` };
+  return { user };
+}
+const flightSync = createFlightSync({
+  db,
+  config: {
+    enabled: process.env.FLIGHT_SYNC_ENABLED === "1",
+    bucket: process.env.FLIGHT_SYNC_COS_BUCKET || "",
+    region: process.env.FLIGHT_SYNC_COS_REGION || cosConfig.region,
+    prefix: process.env.FLIGHT_SYNC_COS_PREFIX || "inbound/",
+    intervalMs: Number(process.env.FLIGHT_SYNC_INTERVAL_MS) || 60000,
+    alertAfter: process.env.FLIGHT_SYNC_ALERT_AFTER || "08:00",
+    problem: !cosConfig.secretId || !cosConfig.secretKey ? "没有配置对象存储密钥（COS_SECRET_ID / COS_SECRET_KEY）"
+      : !String(process.env.FLIGHT_SYNC_COS_BUCKET || "").trim() ? "没有配置中转桶（FLIGHT_SYNC_COS_BUCKET）" : ""
+  },
+  store: createCosFlightStore(() => {
+    // 独立的 SDK 客户端并带超时，同步卡住时不会拖住附件等既有功能；只有测试环境允许改请求地址，用来指向本机的假对象存储。
+    flightSyncCosClient ||= new COS({ SecretId: cosConfig.secretId, SecretKey: cosConfig.secretKey, Timeout: 20000,
+      ...(process.env.NODE_ENV === "test" && process.env.FLIGHT_SYNC_COS_ENDPOINT ? { Domain: process.env.FLIGHT_SYNC_COS_ENDPOINT } : {}) });
+    return flightSyncCosClient;
+  }, { bucket: process.env.FLIGHT_SYNC_COS_BUCKET || "", region: process.env.FLIGHT_SYNC_COS_REGION || cosConfig.region }),
+  resolveActor: flightSyncActor,
+  prepareImport: prepareMaintenanceFlightImport,
+  commitImport: commitMaintenanceFlightImport,
+  afterApply: () => bumpMaintenanceVersion("", "maintenance.imported")
+});
+if (process.env.MUC_NO_LISTEN !== "1") flightSync.start();
+if (process.env.FLIGHT_SYNC_RUN_ONCE === "1" || process.env.FLIGHT_SYNC_CHECK_ONLY === "1") {
+  // 上线前自检，配合 MUC_NO_LISTEN=1 使用：不监听端口，做完这一轮、打印状态后退出（有问题时退出码 1）。
+  // FLIGHT_SYNC_CHECK_ONLY=1 只验证能否连上并列出目录，不取快照也不写库；FLIGHT_SYNC_RUN_ONCE=1 会真的处理新快照。
+  flightSync.tick({ mode: process.env.FLIGHT_SYNC_CHECK_ONLY === "1" ? "check" : "apply" }).then(() => {
+    const report = flightSync.status();
+    console.log(JSON.stringify(report, null, 2));
+    if (process.env.MUC_NO_LISTEN === "1") process.exit(report.alert || report.problem ? 1 : 0);
+  }, error => {
+    console.error("航班同步检查失败", error.message);
+    if (process.env.MUC_NO_LISTEN === "1") process.exit(1);
+  });
 }
 if (process.env.MUC_NO_LISTEN !== "1") {
   attendanceService.start();
