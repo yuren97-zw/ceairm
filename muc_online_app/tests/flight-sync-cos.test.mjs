@@ -25,11 +25,11 @@ function snapshot(day, items) {
     legCount: { arr: items.length, dep: items.length }, opportunityCount: items.length, contentSha256: sha(items), opportunities: items };
 }
 
-function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), actor = { user: { id: "actor-1", name: "航班同步" } }, store, followUps = null } = {}) {
+function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), actor = { user: { id: "actor-1", name: "航班同步" } }, store, followUps = null, reconcile = defaultReconcile } = {}) {
   const db = new DatabaseSync(":memory:");
   db.exec(FLIGHT_SYNC_SCHEMA);
   const files = new Map();
-  const calls = { list: 0, read: [], prepared: [], committed: [], bumped: 0 };
+  const calls = { list: 0, read: [], prepared: [], committed: [], reconciled: [], bumped: 0 };
   const world = new Map();
   const fakeStore = store || {
     async list(prefix) { calls.list += 1; return [...files.keys()].filter(key => key.startsWith(prefix)).sort().map(key => ({ key, size: files.get(key).length })); },
@@ -62,7 +62,7 @@ function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), ac
     return { created, subCreated: 0, skipped: rows.filter(row => row.aircraftNo === "MANUAL").length, redispatched: 0, suspended: rows.filter(row => row.aircraftNo === "LOCKED").length };
   };
   const service = createFlightSync({ db, store: fakeStore, resolveActor: () => actor, prepareImport, commitImport,
-    afterApply: () => { calls.bumped += 1; }, readFollowUps: followUps, now, config: { enabled: true, bucket: "flight-sync-1", region: "ap-beijing", intervalMs: 60000, ...config } });
+    afterApply: () => { calls.bumped += 1; }, readFollowUps: followUps, reconcile: (rows, who) => reconcile(rows, who, world, calls), now, config: { enabled: true, bucket: "flight-sync-1", region: "ap-beijing", intervalMs: 60000, ...config } });
   return {
     db, calls, world, service, files, rules,
     put(key, value) { files.set(key, Buffer.isBuffer(value) ? value : body(value)); },
@@ -70,6 +70,13 @@ function harness({ config = {}, now = () => new Date("2026-12-14T01:00:00Z"), ac
   };
 }
 const only = key => ({ async list() { return [{ key, size: 10 }]; } });
+// 假的对账：台账里不在这次计划中的行当作计划里已经没有了，直接清掉
+const defaultReconcile = (rows, who, world, calls) => {
+  calls.reconciled.push({ count: rows.length, who: who.id });
+  const stale = [...world.keys()].filter(key => !rows.some(row => `${row.date}|${row.flightNo || row.departureFlightNo}` === key));
+  for (const key of stale) world.delete(key);
+  return { deleted: stale.length, vanished: [] };
+};
 
 test("snapshot parsing matches the Python tool's canonical hash and import rows match the import file", () => {
   // 期望哈希由取数工具的 json.dumps(sort_keys=True, separators=(",", ":"), ensure_ascii=False) 算出。
@@ -219,6 +226,7 @@ test("a snapshot the import rules refuse is recorded, raises an alert with the r
 
 test("rows the import logic suspends are counted while the rest of the snapshot is still applied", async () => {
   const h = harness();
+  const locked2 = () => item(DATE, { tail: "LOCKED", arrFlightNo: "MU1003&", depFlightNo: "MU1005&" });
   const locked = item(DATE, { tail: "LOCKED", arrFlightNo: "MU1003&", depFlightNo: "MU1004&" });
   h.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), locked]));
   const result = await h.service.tick();
@@ -231,6 +239,11 @@ test("rows the import logic suspends are counted while the rest of the snapshot 
   assert.deepEqual([only.applied, only.created, only.updated, only.suspended], [1, 0, 0, 1]);
   assert.equal(h.calls.committed.length, 2);
   assert.equal(h.calls.bumped, 1);
+  h.put(`${PREFIX}1000_33333333.json`, snapshot(DATE, [item(DATE), locked2()]));   // 与上一份完全一样：仍然走一遍提交（之前挂起的可能恢复了，要了结），页面不刷新
+  const same = await h.service.tick();
+  assert.deepEqual([same.applied, same.created, same.updated, same.suspended], [1, 0, 0, 1]);
+  assert.equal(h.calls.committed.length, 3);
+  assert.equal(h.calls.bumped, 1);
 });
 
 test("follow-ups read from the business data join the page alert and stand on their own", async () => {
@@ -238,13 +251,38 @@ test("follow-ups read from the business data join the page alert and stand on th
   const h = harness({ followUps: () => ({ alert: notice, redispatched: [], suspended: [{ id: "f1" }] }), config: { alertAfter: "00:00" } });
   await h.service.tick();                                                     // 还没有当天的快照：两条提醒接在一起
   assert.equal(h.service.status().alert, `今天（${DATE}）的航班计划还没有同步到系统；${notice}`);
-  assert.deepEqual(h.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 1 });
+  assert.deepEqual(h.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 1, vanished: 0 });
   h.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE)]));
   await h.service.tick();
   assert.equal(h.service.status().alert, notice);                             // 没有别的告警时它自己就是那条提醒
   const plain = harness();
   assert.equal(plain.service.status().followUps, null);
-  assert.deepEqual(plain.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 0 });
+  assert.deepEqual(plain.service.status().attention, { rejected: 0, failed: 0, redispatched: 0, suspended: 0, vanished: 0 });
+});
+
+test("cleanup runs once the snapshot is in, only when switched on", async () => {
+  const off = harness();
+  off.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), second(DATE)]));
+  await off.service.tick();
+  off.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE)]));
+  const untouched = await off.service.tick();
+  assert.deepEqual([untouched.cleaned, off.world.size, off.calls.reconciled.length], [0, 2, 0]);    // 开关没开：计划里少了的那条留着
+  assert.equal(off.service.status().cleanup, false);
+
+  const on = harness({ config: { cleanup: true } });
+  on.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE), second(DATE)]));
+  const first = await on.service.tick();
+  assert.deepEqual([first.cleaned, on.calls.reconciled.length, on.calls.bumped], [0, 1, 1]);        // 入库之后对账，这次没有多余的
+  on.put(`${PREFIX}0900_22222222.json`, snapshot(DATE, [item(DATE)]));
+  const later = await on.service.tick();
+  assert.deepEqual([later.applied, later.created, later.updated, later.cleaned, on.world.size], [1, 0, 0, 1, 1]);   // 没有字段变化也要对账：少了的那条清掉
+  assert.deepEqual(on.calls.reconciled.at(-1), { count: 1, who: "actor-1" });
+  assert.equal(on.service.status().cleanup, true);
+
+  const broken = harness({ config: { cleanup: true }, reconcile: () => { throw new Error("delete refused"); } });
+  broken.put(`${PREFIX}0800_11111111.json`, snapshot(DATE, [item(DATE)]));
+  const result = await broken.service.tick();
+  assert.deepEqual([result.applied, result.rejected, result.failed], [1, 0, 0]);                    // 对账出错不算同步失败
 });
 
 test("a rejected snapshot does not come back once a newer one has been applied, and its alert clears", async () => {
@@ -284,7 +322,7 @@ test("a transient read failure is retried on later polls and stops after the att
   await stuck.service.tick();
   assert.equal(stuckReads, 2);                                             // 到上限后不再重试，等人工处理
   assert.equal(stuck.service.status().alert, "有 1 份航班快照没能导入，请人工核对（12-14：AccessDenied）");
-  assert.deepEqual(stuck.service.status().attention, { rejected: 0, failed: 1, redispatched: 0, suspended: 0 });
+  assert.deepEqual(stuck.service.status().attention, { rejected: 0, failed: 1, redispatched: 0, suspended: 0, vanished: 0 });
 });
 
 test("status raises the stale-snapshot alert after the cutoff and clears once a snapshot lands", async () => {
