@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {createHandoverService} from '../handover-service.mjs';
-import {handoverXlsx} from '../handover-export.mjs';
+import {handoverExportTables,handoverXlsx} from '../handover-export.mjs';
 const CLOCK=Date.parse('2026-11-14T09:00:00+08:00');
 function fixture(){
  const db=new DatabaseSync(':memory:');
@@ -49,6 +49,58 @@ test('batch export honors aircraft, keyword and inclusive date bounds',()=>{
  assert.equal(sameDay.handovers.length,1,'提交当天的日期边界应包含');
  const after=service.exportData(user('u1'),{from:'2026-11-15'});
  assert.equal(after.handovers.length,0);
+});
+test('single and batch export follow the same identity scope as detail',()=>{
+ const {db,service,user,first}=fixture();
+ db.exec("create table organization_units(id text primary key, code text, name text)");
+ db.exec("insert into organization_units values('team-one','TEAM-LINE-1','一组'),('office','TEAM-OFFICE','办公室')");
+ for(const [id,team] of [['colleague','team-one'],['other-team','TEAM-LINE-3'],['office-user','office']]){
+  db.prepare('insert into personnel(id,administrative_team_id) values(?,?)').run(id,team);
+  db.prepare('insert into users(id,person_id) values(?,?)').run(id,id);
+ }
+ const id=first.handover.id;
+ const secondId=service.create(user('u3'),{otherItems:'第二班草稿'}).handover.id;
+ const permissions=['handover.view','handover.export'];
+ for(const [actor,expected] of [
+  [{id:'u1',permissions},[id]],
+  [{id:'u3',permissions},[id,secondId]],
+  [{id:'colleague',permissions},[id]],
+  [user('history-viewer'),[id,secondId]],
+  [{id:'other-team',permissions},[]],
+  [{id:'office-user',permissions},[]],
+ ]){
+  for(const handoverId of expected){
+   assert.equal(service.detail(actor,handoverId).handover.id,handoverId);
+   assert.equal(service.exportData(actor,{id:handoverId}).handovers[0].handover.id,handoverId);
+  }
+  assert.deepEqual(service.exportData(actor).handovers.map(entry=>entry.handover.id).sort(),[...expected].sort());
+ }
+ const viewOnly={id:'u1',permissions:['handover.view']};
+ assert.equal(service.detail(viewOnly,id).handover.id,id);
+ assert.throws(()=>service.exportData(viewOnly,{id}),{status:403});
+ assert.throws(()=>service.exportData(viewOnly),{status:403});
+});
+test('export identifies actual submission snapshots and retains historical selection status',()=>{
+ const {db,service,user,first}=fixture();
+ const actor=user('u1');
+ const legacyId=service.create(actor,{opportunities:[{flightId:'f1',note:'历史说明'}]}).handover.id;
+ const legacyOpp=db.prepare('select * from handover_opportunity where handover_id=?').get(legacyId);
+ db.prepare("update handover set status='accepted',submitted_at=? where id=?").run(new Date(CLOCK).toISOString(),legacyId);
+ const draft=service.create(actor,{toTeamId:'TEAM-LINE-2',recipients:['u3'],opportunities:[{flightId:'f1'},{flightId:'f3'}]});
+ const updated=service.update(actor,draft.handover.id,{expectedVersion:draft.handover.version,opportunities:[{flightId:'f1'}]});
+ db.exec("update maintenance_flights set status='已提报' where id='f1'");
+ service.submit(actor,draft.handover.id,{expectedVersion:updated.handover.version});
+ db.exec("update maintenance_flights set status='已确认' where id='f1'");
+ const {handovers}=service.exportData(actor);
+ const [, [, rows]]=handoverExportTables(handovers);
+ const exported=(id,flightId)=>rows.slice(1).find(row=>row[0]===id&&row[2]===flightId);
+ const statuses=row=>[row[9],row[13],row[15]];
+ assert.deepEqual(statuses(exported(first.handover.id,'f1')),['已派工','已确认','']);
+ assert.deepEqual(statuses(exported(draft.handover.id,'f1')),['已提报','已确认','']);
+ assert.deepEqual(statuses(exported(draft.handover.id,'f3')),['','已确认（归档）','已确认']);
+ assert.deepEqual(statuses(exported(legacyId,'f1')),['','已确认','已派工']);
+ assert.equal(exported(legacyId,'f1')[12],'历史说明');
+ assert.deepEqual(db.prepare('select * from handover_opportunity where id=?').get(legacyOpp.id),legacyOpp);
 });
 test('handover xlsx renders a real workbook with three sheets',()=>{
  const {service,user,first}=fixture();

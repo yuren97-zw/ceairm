@@ -1,11 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {createHandoverService} from '../handover-service.mjs';
 import {createActionTaskService} from '../action-task-service.mjs';
 const CLOCK=Date.parse('2026-11-14T09:00:00+08:00');
-function fixture({withTasks=false,clock=CLOCK,loadNonroutineDrafts,loadRoutineReports}={}){
- const db=new DatabaseSync(':memory:');
+function fixture({db=new DatabaseSync(':memory:'),withTasks=false,clock=CLOCK,loadNonroutineDrafts,loadRoutineReports}={}){
  db.exec("create table personnel(id text primary key,employee_no text,name text,position_code text,administrative_team_id text,data_status text default 'active',employment_status text default '在职')");
  db.exec("create table users(id text primary key,person_id text,status text default 'active')");
  db.exec("create table maintenance_flights(id text primary key,date text,aircraft_no text,flight_no text,aircraft_type text,work_kind text,stand text,planned_arrival text,planned_departure text,departure_flight_no text,location_id text,remark text default '',status text default '未派工',archived_at text)");
@@ -115,6 +117,64 @@ test('submitted handovers are locked: no edits, no recipient changes',()=>{
  assert.throws(()=>service.update(creator,created.handover.id,{otherItems:'x',expectedVersion:1}),/交接单已提交，不可修改/,'提交后一切编辑都被拒绝');
  const detail=service.detail(creator,created.handover.id);
  assert.deepEqual(detail.changes,[],'提交后无修改留痕需求');
+});
+test('submission saves all selected snapshots before the status change and rolls them back together on failure',t=>{
+ const directory=mkdtempSync(join(tmpdir(),'handover-submit-'));
+ const file=join(directory,'test.sqlite');
+ const db=new DatabaseSync(file),observer=new DatabaseSync(file);
+ t.after(()=>{observer.close();db.close();rmSync(directory,{recursive:true,force:true});});
+ const {service,user}=fixture({db});
+ const creator=user('u1');
+ const draft=service.create(creator,{...draftPayload,opportunities:[{flightId:'f1'},{flightId:'f2'},{flightId:'f3'}]});
+ const id=draft.handover.id;
+ const updated=service.update(creator,id,{expectedVersion:draft.handover.version,opportunities:[{flightId:'f1'},{flightId:'f2'}]});
+ db.exec("update maintenance_flights set stand='新桥位',status='已提报' where id='f1'");
+ const read=()=>service.detail(creator,id);
+ assert.equal(read().opportunities[0].snapshot.stand,'桥位3');
+ assert.ok(read().opportunities.every(row=>row.submittedSnapshot===null));
+ db.exec(`create trigger check_handover_submit before update of status on handover when new.status='pending' begin
+  select case when (select count(*) from handover_submission_snapshot s join handover_opportunity o on o.id=s.opportunity_id where o.handover_id=new.id and o.removed_at is null)<>2
+   then raise(abort,'快照须先于状态落库') end;
+  select raise(abort,'模拟提交写入失败');
+ end`);
+ const expectedVersion=updated.handover.version;
+ assert.throws(()=>service.submit(creator,id,{expectedVersion}),/模拟提交写入失败/);
+ assert.equal(read().handover.status,'draft');
+ assert.equal(read().handover.version,expectedVersion);
+ assert.equal(read().handover.submittedAt,null);
+ assert.equal(db.prepare('select count(*) c from handover_submission_snapshot').get().c,0);
+ db.exec('drop trigger check_handover_submit');
+ const committedState=()=>observer.prepare('select h.status,count(s.opportunity_id) as snapshots from handover h join handover_opportunity o on o.handover_id=h.id left join handover_submission_snapshot s on s.opportunity_id=o.id where h.id=? group by h.status').get(id);
+ let duringCommit;
+ db.function('observe_committed_handover',()=>{duringCommit=committedState();return 0;});
+ db.exec("create trigger observe_submit before update of status on handover when new.status='pending' begin select observe_committed_handover(); end");
+ assert.equal(service.submit(creator,id,{expectedVersion}).handover.status,'pending');
+ assert.equal(duringCommit.status,'draft');
+ assert.equal(duringCommit.snapshots,0);
+ assert.equal(committedState().status,'pending');
+ assert.equal(committedState().snapshots,2);
+ db.exec("update maintenance_flights set stand='导出时桥位',status='已确认' where id='f1'");
+ const byFlight=new Map(read().opportunities.map(row=>[row.flightId,row]));
+ assert.equal(byFlight.get('f1').submittedSnapshot.stand,'新桥位');
+ assert.equal(byFlight.get('f1').submittedSnapshot.status,'已提报');
+ assert.equal(byFlight.get('f1').liveStatus,'已确认');
+ assert.equal(byFlight.get('f2').submittedSnapshot.stand,'桥位5');
+ assert.equal(byFlight.get('f3').submittedSnapshot,null);
+ assert.equal(byFlight.get('f3').snapshot.stand,'桥位1');
+ assert.throws(()=>service.submit(creator,id,{expectedVersion}),{status:409});
+ assert.equal(db.prepare('select count(*) c from handover_submission_snapshot').get().c,2);
+});
+test('a removed maintenance record requires deselection before the draft can submit',()=>{
+ const {db,service,user}=fixture();
+ const actor=user('u1');
+ const {handover}=service.create(actor,draftPayload);
+ db.exec("delete from maintenance_flights where id='f1'");
+ assert.throws(()=>service.submit(actor,handover.id,{expectedVersion:handover.version}),/维修机会不存在：f1，请取消勾选后重试/);
+ const updated=service.update(actor,handover.id,{expectedVersion:handover.version,opportunities:[]});
+ const submitted=service.submit(actor,handover.id,{expectedVersion:updated.handover.version});
+ assert.equal(submitted.handover.status,'pending');
+ assert.equal(submitted.opportunities[0].submittedSnapshot,null);
+ assert.equal(submitted.opportunities[0].snapshot.aircraftNo,'B-1234');
 });
 test('confirm is recipient-only, atomic and final',()=>{
  const {service,user,db}=fixture();

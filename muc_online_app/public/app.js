@@ -6001,7 +6001,7 @@ function handoverDetailBodyHtml(){
       ${entry.removedAt?`<small class="handover-meta">该机会已于 ${handoverTime(entry.removedAt)} 被取消勾选（历史保留）。</small>`:""}
       ${open?`<div class="execute-flight-body">
         ${handoverFlightTimesHtml(merged)}
-        ${!live?'<small class="handover-meta">该维修机会已不存在，以下为提交时快照；非例行数量无法实时读取。</small>':""}
+        ${!live?`<small class="handover-meta">该维修机会已不存在，以下为${entry.submittedSnapshot?"提交时":"勾选时"}快照。非例行数量无法实时读取。</small>`:""}
         ${handoverOpportunityBodyHtml(live||merged)}
       </div>`:""}
       ${noteBody}

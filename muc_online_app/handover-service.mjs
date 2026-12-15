@@ -27,6 +27,7 @@ const uid=prefix=>`${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(6).
 export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=null,actionTask=null,loadNonroutineDrafts=()=>new Map(),loadRoutineReports=()=>new Map()}={}){
  if(!db)throw failure('缺少数据库连接');
  db.exec(fs.readFileSync(new URL('./migrations/035_team_handover.sql',import.meta.url),'utf8'));
+ db.exec(fs.readFileSync(new URL('./migrations/074_handover_submission_snapshot.sql',import.meta.url),'utf8'));
  const now=()=>new Date(clock()).toISOString();
  const requirePermission=(user,code)=>{if(!hasRbac||!hasRbac(user,code))throw failure('没有执行该操作的权限',403);};
  const teamName=teamId=>{
@@ -36,13 +37,14 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   return db.prepare('select name from organization_units where id=? or code=?').get(teamId,teamId)?.name||teamId;
  };
  // 班组校验：接受固定代码或组织表行 id（personnel.administrative_team_id 存行 id）。
- const validateTeam=(teamId,{allowEmpty=false,label='接班班组'}={})=>{
+ const validateTeam=(teamId,{allowEmpty=false,allowUnknown=false,label='接班班组'}={})=>{
   const value=String(teamId||'').trim();
   if(!value){if(allowEmpty)return null;throw failure(`请选择${label}`);}
   const fixed=HANDOVER_TEAMS.find(t=>t.id===value);
   if(fixed)return {id:fixed.id,name:fixed.name};
   const row=db.prepare('select code,name from organization_units where id=?').get(value);
   const team=row&&HANDOVER_TEAMS.find(t=>t.id===row.code);
+  if(!team&&allowUnknown)return null;
   if(!team)throw failure('未知班组：'+(row?.name||value));
   return {id:team.id,name:team.name};
  };
@@ -67,10 +69,12 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
    throw failure(`仅当前有效班组长可以${action||'办理交接'}`,403);
   return row;
  }
+ const snapshotColumns='f.id,f.date,f.aircraft_no,f.flight_no,f.aircraft_type,f.work_kind,f.stand,f.planned_arrival,f.planned_departure,f.departure_flight_no,f.status,f.archived_at,l.name as locationName';
+ const snapshotOf=row=>({id:row.id,date:row.date,aircraftNo:row.aircraft_no,flightNo:row.flight_no,aircraftType:row.aircraft_type,workKind:row.work_kind,stand:row.stand,plannedArrival:row.planned_arrival,plannedDeparture:row.planned_departure,departureFlightNo:row.departure_flight_no,locationName:row.locationName||'青岛',status:row.status,archived:!!row.archived_at});
  const flightSnapshot=flightId=>{
-  const row=db.prepare('select f.id,f.date,f.aircraft_no,f.flight_no,f.aircraft_type,f.work_kind,f.stand,f.planned_arrival,f.planned_departure,f.departure_flight_no,f.status,f.archived_at,l.name as locationName from maintenance_flights f left join maintenance_work_locations l on l.id=f.location_id where f.id=?').get(String(flightId||'').trim());
+  const row=db.prepare(`select ${snapshotColumns} from maintenance_flights f left join maintenance_work_locations l on l.id=f.location_id where f.id=?`).get(String(flightId||'').trim());
   if(!row)throw failure('维修机会不存在：'+flightId);
-  return {id:row.id,date:row.date,aircraftNo:row.aircraft_no,flightNo:row.flight_no,aircraftType:row.aircraft_type,workKind:row.work_kind,stand:row.stand,plannedArrival:row.planned_arrival,plannedDeparture:row.planned_departure,departureFlightNo:row.departure_flight_no,locationName:row.locationName||'青岛',status:row.status,archived:!!row.archived_at};
+  return snapshotOf(row);
  };
  // 派工树只读装配：与维修管控执行页同口径（机会级人员 + 非例行及其人员、报工说明），交接模块不写维修数据。
  const flightTree=flightIds=>{
@@ -194,7 +198,7 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   return {ok:true,rows:db.prepare('select * from handover_shift_baseline').all()};
  }
  // —— 交接单状态机：草稿→待接收→已接收；待接收修改全留痕；确认原子锁定。——
- const loadHandover=id=>{const row=db.prepare('select * from handover where id=?').get(String(id||''));if(!row)throw failure('交接单不存在',404);return row;};
+ const loadHandover=(id,{lock=false}={})=>{const row=db.prepare('select * from handover where id=?'+(lock&&db.kind==='postgres'?' for update':'')).get(String(id||''));if(!row)throw failure('交接单不存在',404);return row;};
  const canEditHandover=(user,handover)=>{
   if(user?.id===handover.created_by)return true;
   return !!hasRbac?.(user,'handover.create')&&personOf(user)?.teamId&&validateTeam(personOf(user).teamId,{allowEmpty:true})?.id===validateTeam(handover.from_team_id,{allowEmpty:true})?.id;
@@ -204,8 +208,8 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   if(hasRbac?.(user,'handover.history.all'))return true;
   if(handover.created_by===user.id)return true;
   if(db.prepare('select 1 from handover_recipient where handover_id=? and user_id=?').get(handover.id,user.id))return true;
-  const person=personOf(user);
-  return !!person?.teamId&&validateTeam(person.teamId,{allowEmpty:true})?.id===validateTeam(handover.from_team_id,{allowEmpty:true})?.id;
+  const team=validateTeam(personOf(user)?.teamId,{allowEmpty:true,allowUnknown:true});
+  return !!team&&team.id===validateTeam(handover.from_team_id,{allowEmpty:true,allowUnknown:true})?.id;
  }
  const resolveRecipients=list=>{
   const ids=[...new Set((Array.isArray(list)?list:[]).map(v=>String(v?.userId||v||'').trim()).filter(Boolean))];
@@ -297,15 +301,15 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   return detail(user,id);
  }
  function update(user,id,payload){
-  const handover=loadHandover(id);
-  // 业务规则（2026-11-15）：提交后即锁定，仅草稿可修改；不再支持待接收阶段变更。
-  if(handover.status!=='draft')throw failure('交接单已提交，不可修改',409);
-  requireTeamLeader(user,'修改交接单');
-  if(!canEditHandover(user,handover))throw failure('只有交班班组可以修改交接单',403);
-  const expectedVersion=Number(payload?.expectedVersion);
-  if(!Number.isInteger(expectedVersion)||expectedVersion!==handover.version)throw failure('交接单已被他人修改，请刷新后重试',409);
   db.exec('begin immediate');
   try{
+   const handover=loadHandover(id,{lock:true});
+   // 提交后即锁定，仅草稿可修改。
+   if(handover.status!=='draft')throw failure('交接单已提交，不可修改',409);
+   requireTeamLeader(user,'修改交接单');
+   if(!canEditHandover(user,handover))throw failure('只有交班班组可以修改交接单',403);
+   const expectedVersion=Number(payload?.expectedVersion);
+   if(!Number.isInteger(expectedVersion)||expectedVersion!==handover.version)throw failure('交接单已被他人修改，请刷新后重试',409);
    const newVersion=handover.version+1;
    // 交班班组锁定本班（V1.1 §5.1）：草稿期间也不可改换交班班组。
    if(payload?.fromTeamId!==undefined&&validateTeam(payload.fromTeamId,{allowEmpty:true})?.id!==handover.from_team_id)
@@ -324,12 +328,12 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   return detail(user,id);
  }
  function deleteDraft(user,id){
-  const handover=loadHandover(id);
-  if(handover.status!=='draft')throw failure('仅草稿可以删除',409);
-  requireTeamLeader(user,'删除交接草稿');
-  if(handover.created_by!==user.id&&!canEditHandover(user,handover))throw failure('只有交班班组可以删除草稿',403);
   db.exec('begin immediate');
   try{
+   const handover=loadHandover(id,{lock:true});
+   if(handover.status!=='draft')throw failure('仅草稿可以删除',409);
+   requireTeamLeader(user,'删除交接草稿');
+   if(handover.created_by!==user.id&&!canEditHandover(user,handover))throw failure('只有交班班组可以删除草稿',403);
    db.prepare('delete from handover_opportunity where handover_id=?').run(id);
    db.prepare('delete from handover_recipient where handover_id=?').run(id);
    db.prepare('delete from handover_change_log where handover_id=?').run(id);
@@ -340,19 +344,30 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   return {ok:true};
  }
  function submit(user,id,payload={}){
-  const handover=loadHandover(id);
-  if(handover.status!=='draft')throw failure('仅草稿可以提交',409);
-  requireTeamLeader(user,'提交交接单');
-  if(!canEditHandover(user,handover))throw failure('只有交班班组可以提交交接单',403);
-  const expectedVersion=Number(payload?.expectedVersion);
-  if(Number.isInteger(expectedVersion)&&expectedVersion!==handover.version)throw failure('交接单已被他人修改，请刷新后重试',409);
-  if(!handover.to_team_id)throw failure('请先选择接班班组');
-  const recipients=db.prepare('select user_id from handover_recipient where handover_id=?').all(id);
-  if(!recipients.length)throw failure('请至少选择一名有效接收人');
-  const opportunities=Number(db.prepare('select count(*) c from handover_opportunity where handover_id=? and removed_at is null').get(id).c);
-  if(!opportunities&&!String(handover.other_items||'').trim())throw failure('请至少勾选一个维修机会或填写其他交接事项');
-  const changed=db.prepare("update handover set status='pending',submitted_at=?,version=version+1,updated_at=? where id=? and status='draft'").run(now(),now(),id);
-  if(!Number(changed.changes))throw failure('交接单状态已变化，请刷新后重试',409);
+  let recipients,opportunities;
+  db.exec('begin immediate');
+  try{
+   const handover=loadHandover(id,{lock:true});
+   if(handover.status!=='draft')throw failure('仅草稿可以提交',409);
+   requireTeamLeader(user,'提交交接单');
+   if(!canEditHandover(user,handover))throw failure('只有交班班组可以提交交接单',403);
+   const expectedVersion=Number(payload?.expectedVersion);
+   if(Number.isInteger(expectedVersion)&&expectedVersion!==handover.version)throw failure('交接单已被他人修改，请刷新后重试',409);
+   if(!handover.to_team_id)throw failure('请先选择接班班组');
+   recipients=db.prepare('select user_id from handover_recipient where handover_id=?').all(id);
+   if(!recipients.length)throw failure('请至少选择一名有效接收人');
+   const rows=db.prepare(`select o.id as opportunityId,o.maintenance_flight_id,${snapshotColumns} from handover_opportunity o left join maintenance_flights f on f.id=o.maintenance_flight_id left join maintenance_work_locations l on l.id=f.location_id where o.handover_id=? and o.removed_at is null`).all(id);
+   opportunities=rows.length;
+   if(!opportunities&&!String(handover.other_items||'').trim())throw failure('请至少勾选一个维修机会或填写其他交接事项');
+   const missing=rows.find(row=>!row.id);
+   if(missing)throw failure(`维修机会不存在：${missing.maintenance_flight_id}，请取消勾选后重试`,409);
+   const insertSnapshot=db.prepare('insert into handover_submission_snapshot(opportunity_id,snapshot_json) values(?,?)');
+   for(const row of rows)insertSnapshot.run(row.opportunityId,JSON.stringify(snapshotOf(row)));
+   const submittedAt=now();
+   const changed=db.prepare("update handover set status='pending',submitted_at=?,version=version+1,updated_at=? where id=? and version=? and status='draft'").run(submittedAt,submittedAt,id,handover.version);
+   if(!Number(changed.changes))throw failure('交接单状态已变化，请刷新后重试',409);
+   db.exec('commit');
+  }catch(error){db.exec('rollback');throw error;}
   upsertRecipientTasks(id,recipients.map(r=>r.user_id));
   audit(user,'handover_submit','handover',id,JSON.stringify({recipients:recipients.length,opportunities}));
   return detail(user,id);
@@ -404,11 +419,20 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   const limit=scope==='all'?200:100;
   return {items:db.prepare(`select h.* from handover h ${where} order by coalesce(h.submitted_at,h.created_at) desc limit ${limit}`).all(...args).map(row=>{const item=listRow(row);const aircraft=matchedAircraftOf(row.id,filters);if(aircraft)item.matchedAircraft=aircraft;return item;})};
  }
- function detail(user,id){
+ function readableHandover(user,id){
   const handover=loadHandover(id);
   if(!canSeeHandover(user,handover))throw failure('没有查看该交接单的权限',403);
+  return handover;
+ }
+ const opportunityRows=handover=>db.prepare("select o.*,s.snapshot_json as submitted_snapshot_json from handover_opportunity o left join handover_submission_snapshot s on s.opportunity_id=o.id and ?<>'draft' where o.handover_id=? order by o.display_order,o.id").all(handover.status,handover.id);
+ const opportunitySnapshots=row=>{
+  const submittedSnapshot=parse(row.submitted_snapshot_json);
+  return {snapshot:submittedSnapshot??parse(row.snapshot_json,{}),submittedSnapshot};
+ };
+ function detail(user,id){
+  const handover=readableHandover(user,id);
   const recipients=db.prepare('select user_id,user_name,added_by,added_at from handover_recipient where handover_id=? order by added_at').all(id);
-  const oppRows=db.prepare('select * from handover_opportunity where handover_id=? order by display_order,id').all(id);
+  const oppRows=opportunityRows(handover);
   const oppTree=flightTree(oppRows.map(r=>r.maintenance_flight_id));
   const liveMark=oppRows.map(()=>'?').join(',')||"''";
   const liveRows=oppRows.length?new Map(db.prepare(`select f.id,f.date,f.aircraft_no,f.flight_no,f.aircraft_type,f.work_kind,f.stand,f.planned_arrival,f.planned_departure,f.departure_flight_no,f.status,f.remark,f.archived_at,l.name as locationName from maintenance_flights f left join maintenance_work_locations l on l.id=f.location_id where f.id in (${liveMark})`).all(...oppRows.map(r=>r.maintenance_flight_id)).map(r=>[r.id,r])):new Map();
@@ -416,23 +440,23 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
    const liveRow=liveRows.get(r.maintenance_flight_id);
    const live=liveRow?flightView(liveRow,oppTree.get(r.maintenance_flight_id)):null;
    const liveStatus=live?(live.archived?'已确认（归档）':live.status):'（机会已不存在）';
-   return {id:r.id,flightId:r.maintenance_flight_id,note:r.handover_note,snapshot:parse(r.snapshot_json,{}),displayOrder:r.display_order,removedAt:r.removed_at,removedBy:r.removed_by,live,liveStatus};
+   return {id:r.id,flightId:r.maintenance_flight_id,note:r.handover_note,...opportunitySnapshots(r),displayOrder:r.display_order,removedAt:r.removed_at,removedBy:r.removed_by,live,liveStatus};
   });
   const changes=db.prepare('select * from handover_change_log where handover_id=? order by version desc,id desc limit 500').all(id).map(r=>({id:r.id,version:r.version,entityType:r.entity_type,entityId:r.entity_id,action:r.action,old:parse(r.old_value_json),new:parse(r.new_value_json),changedBy:r.changed_by,changedByName:r.changed_by_name,changedAt:r.changed_at}));
   return {handover:{...listRow(handover),version:handover.version},recipients,opportunities,changes};
  }
  // 完整交接单装配（权限由调用方把关）：机会附「导出时状态」，历史原文与当前维修状态分列。
- function handoverFull(id,generatedAt){
-  const handover=loadHandover(id);
+ function handoverFull(handover,generatedAt){
+  const id=handover.id;
   const recipients=db.prepare('select user_id,user_name,added_by,added_at from handover_recipient where handover_id=? order by added_at').all(id);
-  const oppRows=db.prepare('select * from handover_opportunity where handover_id=? order by display_order,id').all(id);
+  const oppRows=opportunityRows(handover);
   const oppTree=flightTree(oppRows.map(r=>r.maintenance_flight_id));
   const liveMark=oppRows.map(()=>'?').join(',')||"''";
   const liveRows=oppRows.length?new Map(db.prepare(`select f.id,f.date,f.aircraft_no,f.flight_no,f.aircraft_type,f.work_kind,f.stand,f.planned_arrival,f.planned_departure,f.departure_flight_no,f.status,f.remark,f.archived_at,l.name as locationName from maintenance_flights f left join maintenance_work_locations l on l.id=f.location_id where f.id in (${liveMark})`).all(...oppRows.map(r=>r.maintenance_flight_id)).map(r=>[r.id,r])):new Map();
   const opportunities=oppRows.map(r=>{
    const liveRow=liveRows.get(r.maintenance_flight_id);
    const live=liveRow?flightView(liveRow,oppTree.get(r.maintenance_flight_id)):null;
-   return {id:r.id,flightId:r.maintenance_flight_id,note:r.handover_note,snapshot:parse(r.snapshot_json,{}),removedAt:r.removed_at,removedBy:r.removed_by,liveStatus:live?(live.archived?'已确认（归档）':live.status):'（机会已不存在）'};
+   return {id:r.id,flightId:r.maintenance_flight_id,note:r.handover_note,...opportunitySnapshots(r),removedAt:r.removed_at,removedBy:r.removed_by,liveStatus:live?(live.archived?'已确认（归档）':live.status):'（机会已不存在）'};
   });
   const changes=db.prepare('select * from handover_change_log where handover_id=? order by version,id limit 1000').all(id).map(r=>({id:r.id,version:r.version,entityType:r.entity_type,entityId:r.entity_id,action:r.action,old:parse(r.old_value_json),new:parse(r.new_value_json),changedBy:r.changed_by,changedByName:r.changed_by_name,changedAt:r.changed_at}));
   return {handover:{...listRow(handover),version:handover.version},recipients,opportunities,changes,generatedAt};
@@ -449,9 +473,18 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
  }
  function exportData(user,filters={}){
   requirePermission(user,'handover.export');
-  const ids=String(filters.id||'').trim()?[String(filters.id).trim()]:db.prepare("select id from handover order by coalesce(submitted_at,created_at) desc limit 200").all().map(r=>r.id).filter(id=>historyFilterMatch(db.prepare('select * from handover where id=?').get(id),filters));
+  requirePermission(user,'handover.view');
   const generatedAt=now();
-  return {generatedAt,handovers:ids.map(id=>handoverFull(id,generatedAt))};
+  const id=String(filters.id||'').trim();
+  if(id)return {generatedAt,handovers:[handoverFull(readableHandover(user,id),generatedAt)]};
+  const handovers=[];
+  const candidates=db.prepare('select * from handover order by coalesce(submitted_at,created_at) desc,id').all();
+  for(const row of candidates){
+   if(!canSeeHandover(user,row)||!historyFilterMatch(row,filters))continue;
+   handovers.push(handoverFull(row,generatedAt));
+   if(handovers.length===200)break;
+  }
+  return {generatedAt,handovers};
  }
  // 交接单维修机会候选：北京时间当日和前一日，仅展示三种可交接状态。
  function maintenanceOptions(user,filters={}){

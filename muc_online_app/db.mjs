@@ -95,6 +95,8 @@ class PostgresSyncDatabase {
     this.failure = null;
     this.requestCounter = 0;
     this.workerGeneration = 0;
+    // A replacement worker has a new connection and cannot resume an open transaction.
+    this.transactionActive = false;
     this.worker = this._createWorker();
   }
 
@@ -126,7 +128,19 @@ class PostgresSyncDatabase {
   }
 
   exec(sql) {
-    return this._request("exec", sql, []);
+    const command = String(sql).trim().replace(/;$/, "").toLowerCase();
+    if (command === "rollback") {
+      try {
+        if (!this.transactionActive || !this.failure) return this._request("exec", sql, []);
+      } finally {
+        this.transactionActive = false;
+      }
+      return;
+    }
+    const result = this._request("exec", sql, []);
+    if (command === "begin" || command === "begin immediate") this.transactionActive = true;
+    if (command === "commit") this.transactionActive = false;
+    return result;
   }
 
   close() {
@@ -137,7 +151,7 @@ class PostgresSyncDatabase {
     const __qStart = Date.now();
     if (this.failure) {
       // 自愈：重建 worker 后重试一次，而不是永久 503
-      if (!retried) {
+      if (!retried && !this.transactionActive) {
         this._respawn();
         return this._request(mode, sql, params, true);
       }
@@ -160,7 +174,7 @@ class PostgresSyncDatabase {
     } catch (error) {
       try { port2.close(); } catch {}
       this.failure = error;
-      if (!retried) {
+      if (!retried && !this.transactionActive) {
         this._respawn();
         return this._request(mode, sql, params, true);
       }
@@ -175,7 +189,7 @@ class PostgresSyncDatabase {
       this.failure = new Error('数据库查询超时');
       try { this.worker.terminate(); } catch {}
       const retryable = mode === 'get' || mode === 'all' || /^\s*pragma\s/i.test(String(sql));
-      if (!retried && retryable) {
+      if (!retried && retryable && !this.transactionActive) {
         this._respawn();
         return this._request(mode, sql, params, true);
       }
