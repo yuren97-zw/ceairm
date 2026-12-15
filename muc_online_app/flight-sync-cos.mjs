@@ -352,10 +352,16 @@ export function createFlightSync({ db, store, resolveActor, prepareImport, commi
     };
   }
 
+  // 定时轮询：每一轮开始时先把下一轮排上。某一轮出错、超时都不影响后面的轮次，循环只靠 stop() 停。
+  // （线上曾经只排了头两轮就停住，启动后的前两次检查之后再也没查过，页面提醒条也报不出来。）
   function start({ delayMs = 10000 } = {}) {
     if (!enabled || timer) return;
-    const kick = () => { tick().catch(() => {}); };
-    timer = setTimer(() => { timer = setTimer(kick, intervalMs); kick(); }, delayMs);
+    const kick = () => {
+      if (!timer) return;                                                  // stop() 之后被调到就不再往下排
+      timer = setTimer(kick, intervalMs);
+      tick().catch(() => {});
+    };
+    timer = setTimer(kick, delayMs);
     timer.unref?.();
   }
   function stop() {
