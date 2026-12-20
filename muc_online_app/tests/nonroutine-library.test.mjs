@@ -9,7 +9,7 @@ import {createMaintenanceStandards} from '../maintenance-standards.mjs';
 import {createLibrary} from '../nonroutine-library.mjs';
 for(const choice of ['INCLUDE','EXCLUDE','ZERO','ARCHIVE_EDIT','DISABLED_EDIT','DECLINE'])test('work library '+choice,t=>{
  const {common,db,finalizer:user,members}=publicationFixture(t);
- db.exec(fs.readFileSync(new URL('../migrations/074_nonroutine_library.sql',import.meta.url),'utf8'));
+ db.exec(fs.readFileSync(new URL('../migrations/077_nonroutine_library.sql',import.meta.url),'utf8'));
  const lib=createLibrary({...common,authorize:u=>u===user,reviewEnabled:true});
  const rounds=createNonroutineReview(common),policy={strategy:'ROLE_COMBINATION',category:'单项工作',ratios:{主做:1},valid:true,version:'frozen'},participants=[{personId:'worker',role:'主做'}];
  const def={category:'单项工作',chapter:'36',title:'测试',workScope:'示例'};
@@ -55,7 +55,7 @@ test('unable is distinct from zero and statistics adapt to the number of estimat
 });
 test('12 explicit unable decisions seal work and revision and require independent reasons',t=>{
  const {common,db,finalizer:user,members}=publicationFixture(t);
- db.exec(fs.readFileSync(new URL('../migrations/074_nonroutine_library.sql',import.meta.url),'utf8'));
+ db.exec(fs.readFileSync(new URL('../migrations/077_nonroutine_library.sql',import.meta.url),'utf8'));
  const lib=createLibrary({...common,authorize:u=>u===user,reviewEnabled:true});
  const policy={strategy:'ROLE_COMBINATION',category:'单项工作',ratios:{主做:1},valid:true,version:'frozen'};
  const participants=[{personId:'worker',role:'主做'}];

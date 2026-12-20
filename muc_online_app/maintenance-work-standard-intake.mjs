@@ -57,6 +57,11 @@ export function createWorkStandardIntake({db,transaction,can,clock,randomId,publ
     const basis=boundRule?{hours:boundRule.hours,rule:boundRule}:standardHourBasis(item,decision);
     if((decision.workAccepted!==undefined&&final.admission_decision!=='INCLUDE')||decision.workAccepted===false||!Number.isFinite(basis.hours))
       throw fail('须有通过的收录建议及已确定的计时依据',409);
+    const application=JSON.parse(item.application_json||'{}');
+    if(aircraftEnabled&&application.aircraftGroupId&&
+      (payload.genericAircraft||JSON.stringify(payload.aircraftCodes)!==JSON.stringify(application.aircraftGroupCodes))){
+      throw fail('须沿用原提报冻结的机型组');
+    }
     const values=normalizeMaintenanceStandardDefinition({category:decision.category,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:basis.hours,aircraftCodes:payload.aircraftCodes,genericAircraft:payload.genericAircraft},{allowUnspecifiedAircraft:!aircraftEnabled});
     const aircraft={aircraftCodes:values.aircraftCodes,genericAircraft:values.genericAircraft},digest=hash({caseId,finalId:final.id,aircraft,reason});
     const prior=db.prepare('select * from maintenance_standard_work_sources where created_by=? and client_id=?').get(user.id,clientId);

@@ -67,6 +67,11 @@ export function createNonroutineFinalization({db,transaction,can,qualifiedAccoun
       workScope:String(raw.workScope || '').trim(),recognizedHours:raw.recognizedHours};
     if(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,decision.category) || !decision.chapter || decision.chapter.length>200 || !decision.title || decision.title.length>500 || !decision.workScope || decision.workScope.length>4000)throw fail('终审类别、ATA、名称、范围必须完整且在长度限制内');
     const application=JSON.parse(item.application_json);
+    if(application.aircraftGroupId){
+      for(const key of ['aircraftGroupId','aircraftGroupName','aircraftGroupCodes']){
+        decision[key]=lockedDecision?.[key]??application[key];
+      }
+    }
     if(lockedDecision ? Object.hasOwn(lockedDecision,"workAccepted") : ruleBasedReview(item)){
       if(Object.hasOwn(raw,'recognizedHours'))throw fail('本轮认定工时由规则确定');
       const rule=lockedDecision ? lockedDecision.hourRule : application.hourRule ?? hourRule(application.category);

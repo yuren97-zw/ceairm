@@ -1,3 +1,5 @@
+import {standardPublicationApplicability} from './maintenance-standard-publication-authority.mjs';
+import {describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 import {effectiveMaintenanceStandardRows,NONROUTINE_CATEGORY_STRATEGIES} from './maintenance-standards.mjs';
 import {createWorkStandardIntake} from './maintenance-work-standard-intake.mjs';
 import {createStandardPublication} from './maintenance-standard-publication.mjs';
@@ -9,7 +11,7 @@ const fields=['category','chapter','title','workScope','standardHours'];
 const definition=v=>({category:v.category,chapter:v.chapter,title:v.title,workScope:v.work_scope,standardHours:Number(v.standard_hours)});
 const key=v=>[v.chapter,v.title].map(x=>x.normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase()).join('|');
 // All writes run in the caller's maintenance transaction, including admission and publication.
-export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,reviewEnabled,aircraftEnabled=false}){
+export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,reviewEnabled,aircraftConfig,aircraftEnabled=false}){
  const one=(sql,...args)=>db.prepare(sql).get(...args),all=(sql,...args)=>db.prepare(sql).all(...args);
  const parent=id=>one('select * from maintenance_standards where id=?',id);
  const requireOwner=(user,item)=>{if(!authorize(user,item))fail('当前终审资格或数据范围不允许此操作',403)};
@@ -19,6 +21,10 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
  function log(id,version,caseId,action,user,reason){
    db.prepare('insert into maintenance_nr_library_events(id,standard_id,version_id,work_case_id,action,actor_id,reason,created_at) values(?,?,?,?,?,?,?,?)').run(randomId('lib'),id,version,caseId||null,action,user.id,reason,clock());
  }
+ function scopeLabel(version){
+   if(!aircraftConfig)return '';
+   return describeAircraftScope({aircraftCodes:JSON.parse(version.aircraft_codes_json),genericAircraft:Number(version.generic_aircraft)===1},aircraftConfig());
+ }
  function versions(id){return all('select * from maintenance_standard_versions where standard_id=? order by version desc',id)}
  function checkUnique(d,id){
    const published=all("select v.* from maintenance_standard_versions v join maintenance_standards s on s.id=v.standard_id where s.status='PUBLISHED'");
@@ -27,7 +33,13 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
  function services(user,item){
    const can=actor=>actor.id===user.id&&authorize(actor,item);
    const options={db,clock,randomId,transaction:fn=>fn(),can,referenceSnapshot,direct:true,aircraftEnabled};
-   const publication=createStandardPublication(options);
+   const previewApplicability=scope=>standardPublicationApplicability(scope,aircraftConfig?.());
+   const publication=createStandardPublication({...options,previewApplicability,
+     approveApplicability(scope,actor){
+       const checked=previewApplicability(scope);
+       return checked.ready?{...checked,approved:true,approvedBy:actor.id,approvedAt:clock()}:null;
+     }
+   });
    return {publication,options};
  }
  function publish(id,versionId,user,item,reason){
@@ -36,7 +48,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
    if(!v||Number(v.standard_hours)<=0)fail('仅正工时可发布');
    checkUnique(v,id);
    const payload={revision:Number(parent(id).revision),versionId,reason:reason.slice(0,2000)};
-   const {result}=publication.admit(id,{...payload,decision:'INCLUDE',clientId:randomId('admit')},user);
+   const {result}=publication.admit(id,{...payload,decision:'INCLUDE',...(aircraftEnabled&&Number(v.generic_aircraft)===1?{genericScopeApproved:true}:{}),clientId:randomId('admit')},user);
    publication.publish(id,{...payload,revision:Number(result.standard.revision),admissionId:result.admission.id,effectiveAt:'IMMEDIATE',clientId:randomId('publish')},user);
  }
  function admit(item,final,user,reason){
@@ -44,7 +56,8 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
    if(linked(item.id))fail('已有修订或重新纳入记录');
    const {options,publication}=services(user,item);
    const intake=createWorkStandardIntake({...options,publicationView:publication.view});
-   const {result}=intake.intake(item.id,{finalId:final.id,reason:reason.slice(0,2000),genericAircraft:false,aircraftCodes:[],clientId:randomId('intake')},user);
+   const application=JSON.parse(item.application_json||'{}');
+   const {result}=intake.intake(item.id,{finalId:final.id,reason:reason.slice(0,2000),genericAircraft:false,aircraftCodes:application.aircraftGroupCodes||[],clientId:randomId('intake')},user);
    publish(result.standard.id,result.version.id,user,item,reason);
    log(result.standard.id,result.version.id,item.id,final.admission_decision==='EXCLUDE'?'REOPEN':'PUBLISHED',user,reason);
  }
@@ -79,7 +92,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
    for(const [id,vs] of lookup){
      const v=effectiveMaintenanceStandardRows(vs,stamp)[0],origin=origins.get(id),item=byId.get(origin);
      if(!v||origin&&!item||!authorize(user,item||null))continue;
-     rows.push({id,caseId:origin,revision:Number(v.revision),version:Number(v.version),status:v.parent_status==='DISABLED'?'停用':'启用',...definition(v),date:v.published_at,actor:v.published_by,
+     rows.push({id,caseId:origin,revision:Number(v.revision),version:Number(v.version),status:v.parent_status==='DISABLED'?'停用':'启用',...definition(v),aircraftScopeLabel:scopeLabel(v),date:v.published_at,actor:v.published_by,
        pending:vs.some(x=>x.status==='DRAFT'),history:vs.filter(x=>x.status==='PUBLISHED').map(x=>({...definition(x),version:x.version,date:x.published_at}))});
    }
    // Standalone decisions have no report or participant scope. Only a global finalizer may read them.
@@ -89,7 +102,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
        join maintenance_standards s on s.id=v.standard_id
        join maintenance_standard_review_finals f on f.id=v.review_final_id and f.version_id=v.id
        where e.action='REJECTED' and e.work_case_id is null and f.admission_decision='EXCLUDE' order by f.created_at desc`)){
-       rows.push({id:v.id,standardRound:v.round_id,archive:true,status:'归档',...definition(v),version:Number(v.version),revision:Number(v.revision),
+       rows.push({id:v.id,standardRound:v.round_id,archive:true,status:'归档',...definition(v),aircraftScopeLabel:scopeLabel(v),version:Number(v.version),revision:Number(v.revision),
          actor:v.finalized_by,date:v.finalized_at,reason:v.reason,linked:v.published_at?'已重新纳入':v.parent_status==='DRAFT'&&Number(v.version)===1?'':'修订未通过'});
      }
    }
@@ -98,7 +111,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
      const voided=voids.get(c.id),d=JSON.parse(c.decision_json||c.application_json);
      if(c.state==='CANCELLED'&&!voided||!voided&&c.admission_decision!=='EXCLUDE')continue;
      const link=linked(c.id);
-     rows.push({id:c.id,archive:true,status:voided?'已作废':'归档',category:d.category,chapter:d.chapter,title:d.title,workScope:d.workScope,standardHours:voided?null:d.recognizedHours,
+     rows.push({id:c.id,archive:true,status:voided?'已作废':'归档',category:d.category,chapter:d.chapter,title:d.title,workScope:d.workScope,aircraftScopeLabel:d.aircraftGroupName||JSON.parse(c.application_json).aircraftGroupName||'历史空白 · 待核定',standardHours:voided?null:d.recognizedHours,
        revision:Number(c.revision),actor:voided?.actor_id||c.finalized_by,date:voided?.created_at||c.finalized_at||c.updated_at,reason:voided?JSON.parse(voided.detail_json).reason:c.reason,linked:link?(parent(link.standard_id).status==='DRAFT'?'修订中':'已重新纳入'):one('select 1 from maintenance_standard_work_sources where work_case_id=?',c.id)?'已关联标准':''});
    }
    const term=String(q.search||'').trim().toLowerCase();
@@ -155,7 +168,9 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
    if(!d.standardHours||fields.every(k=>d[k]===base[k]))fail('请修改至少一项内容，标准工时须大于零');
    const {options}=services(user,item);
    const manager=createStandardManagement(options);
-   const input={definition:p.definition,reason,clientId:randomId('edit')};
+   const scope=archive?{aircraftCodes:JSON.parse(item.application_json||'{}').aircraftGroupCodes||[],genericAircraft:false}:
+     {aircraftCodes:JSON.parse(v.aircraft_codes_json),genericAircraft:Number(v.generic_aircraft)===1};
+   const input={definition:{...p.definition,...(aircraftEnabled?scope:{})},reason,clientId:randomId('edit')};
    const result=archive?manager.create(input,user):manager.revise(id,{...input,revision,baseVersion:v.version},user);
    const version=result.versions[0],standardId=result.standard.id;
    log(standardId,version.id,origin,'REVISION',user,reason);

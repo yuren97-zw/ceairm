@@ -15,7 +15,7 @@ async function sheet(...rows){
 function fixture(t){
  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
  db.exec(MAINTENANCE_STANDARDS_SCHEMA);
- db.exec(readFileSync(new URL('../migrations/073_approved_standard_batches.sql',import.meta.url),'utf8'));
+ db.exec(readFileSync(new URL('../migrations/078_approved_standard_batches.sql',import.meta.url),'utf8'));
  db.exec(APPROVED_STANDARD_BATCH_SCHEMA);
  let ids=0,day=1;
  const clock=()=>new Date(Date.UTC(2027,0,day)).toISOString();

@@ -5412,7 +5412,7 @@ function renderMaintenance() {
     const root=panel.querySelector('[data-review-workbench]'),tab=state.maintenanceTab,purpose=tab==='standardReviews'?'STANDARD':'WORK',accountId=state.user.id;
     state.maintenanceReviewControllerUser=accountId;state.maintenanceReviewControllerPurpose=purpose;
     const initialReviewId=purpose==='STANDARD'?state.maintenanceStandardReviewInitialId:null;
-    import('./nonroutine-review-workbench.mjs?v=20261217-hours').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
+    import('./nonroutine-review-workbench.mjs?v=20261220-scope').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
       state.maintenanceReviewController=module.createReviewWorkbench({root,api:apiRequest,escapeHtml,accountId,purpose,initialReviewId,notificationsEnabled:purpose==='STANDARD'&&state.maintenanceStandardNotificationsEnabled});
       if(purpose==='STANDARD')state.maintenanceStandardReviewInitialId=null;
     }}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
@@ -5473,7 +5473,7 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261217-hours').then(m=>{
+      import('./nonroutine-library.mjs?v=20261220-scope').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
@@ -5483,7 +5483,7 @@ function renderMaintenance() {
         const panel=document.createElement('details');panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
-      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261217-hours'):import('./maintenance-approved-standard-workbench.mjs?v=20261213-import-blockers');
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261220-scope'):import('./maintenance-approved-standard-workbench.mjs?v=20261213-import-blockers');
       load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
         root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
         importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
@@ -7929,7 +7929,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           openingPicker=true;
           reviewed.disabled=unlisted.disabled=true;
           try {
-            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261217-multi');
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
             if(!isCurrent())return;
             await openExecutionStandardPicker({
               parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
@@ -8229,6 +8229,8 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     ownerType: "subtask",
     ownerId: "",
     selectionId:raw.selectionId||"",
+    aircraftGroupId:raw.aircraftGroupId||"",
+    aircraftGroupName:raw.aircraftGroupName||"",
     remark:raw.remark||"",
     chapter: String(raw.chapter || raw.cardNo || ""),
     label: String(raw.title || ""),
@@ -8306,6 +8308,7 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     ownerType: "subtask",
     ownerId: item.id,
     selectionId:item.selectionId||"",
+    standardScopeReviewRequired:item.standardScopeReviewRequired===true,
     remark:item.remark||"",
     selectionDefinitionHours:item.selectedRequestedHours,
     chapter: item.chapter || "",
@@ -8379,7 +8382,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261217-multi');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
         flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.map(item=>item.standardSnapshot?.id).filter(Boolean),
@@ -8406,7 +8409,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261217-multi');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
@@ -8570,6 +8573,9 @@ function renderMaintenanceWorkReportDialog() {
       ${contextTabs}
       ${draft.report.nonroutine.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&hasRbac("maintenance.nonroutine.create.own")&&hasRbac("maintenance.standard.view")?`<button class="btn secondary" type="button" data-maint-select-new-nonroutine ${draft.busy?'disabled':''}>从已评议数据库选择</button>`:''}
       ${!draft.report.nonroutine.sourceSelectionRequired&&["nonroutine", "finalize", "nonroutine-create"].includes(draft.reportType) && !(draft.reportType==='finalize'&&draft.report.nonroutine.manualDraftSubmissionReady) && hasRbac("maintenance.nonroutine.create.own") ? `<button class="btn secondary maintenance-add-temp-report" type="button" data-maint-add-temp-nonroutine>${isCreateNonroutine ? "新增" : "增加临时非例行"}</button>` : ""}
+      ${context?.standardScopeReviewRequired?'<p role="status">新版标准的适用范围已变化，请人工核对原报工及新版范围。</p>':''}
+      ${context?.aircraftGroupName&&context.selectionId?`<p>提报机型组 ${escapeHtml(context.aircraftGroupName)}</p>`:''}
+      ${context?.temporary&&!context?.selectionId&&!context?.standardSnapshot&&draft.report.nonroutine.aircraftGroups?`<label>适用机型组<select data-maint-temp-field="aircraftGroupId" required><option value="">请选择机型组</option>${draft.report.nonroutine.aircraftGroups.map(group=>`<option value="${escapeHtml(group.id)}" ${group.id===context.aircraftGroupId?'selected':''}>${escapeHtml(group.name)}</option>`).join('')}</select></label>${draft.report.nonroutine.aircraftGroups.length===0?'<p>没有可用机型组，请联系维护人员。</p>':context.aircraftGroupId&&draft.report.nonroutine.suggestedAircraftGroupId&&context.aircraftGroupId!==draft.report.nonroutine.suggestedAircraftGroupId?'<p>所选组与当前机会识别组不同，请评议时核对。</p>':''}`:''}
       ${context?.sourceFingerprint && !context?.manualManaged ? `<p class="status-line">${!context.standardSnapshot ? "未收录 · Excel预录入 · 草稿" : `已收录 · Excel预录入 · 标准V${escapeHtml(context.standardSnapshot?.version || "")}`}${importedSubmissionPending ? " · 可保存或删除，正式报工功能尚未开放" : ""}</p>` : ""}
       ${context?.hourAssessment?.reviewPending ? '<p class="status-line">待评议</p>' : ""}
       ${context?.sourceFingerprint&&!context.manualManaged?`<button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.importedDraftSubmissionReady?'disabled':''}>选标准 / 继续完善当前草稿</button>`:''}
@@ -8638,6 +8644,7 @@ function maintenanceNonroutinePayload({ preserveIncomplete = false } = {}) {
     clientId: context.clientId || "",
     temporary: !!context.temporary,
     ...(context.selectionId?{selectionId:context.selectionId}:{}),
+    ...(context.aircraftGroupId&&!context.selectionId&&!context.standardSnapshot?{aircraftGroupId:context.aircraftGroupId}:{}),
     ...((!context.selectionId&&(context.manualManaged||context.sourceFingerprint))?{manualManaged:context.manualManaged===true,standardId:context.standardSnapshot?.id||'',standardVersion:context.standardSnapshot?.version??null}:{}),
     chapter: context.chapter || "",
     title: context.label,
@@ -10217,7 +10224,7 @@ document.addEventListener("click", async event => {
     if(draft.review.sourceSelectionRequired){
       const parent=$("#maintenanceReviewDialog");
       try{
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261217-multi');
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
         await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
           entryPoint:'review',existingIds:draft.newSubtasks.map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
       }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}
@@ -10434,7 +10441,14 @@ document.addEventListener("click", async event => {
       }));
       const aircraftHours = readMaintenanceAircraftHours();
       const preview = await apiRequest('/maintenance/rules/aircraft-preview', { method: 'POST', body: { aircraftHours } });
-      if (preview.affectedCount && !(await confirmDialog(`将影响 ${preview.affectedCount} 个未报工航班，已报工工时不变。以下仅列出您有权查看的航班：\n${preview.affected.slice(0, 15).map(flight => `${flight.date} ${flight.flightNo || '-'} ${flight.aircraftType || '未填机型'} ${flight.opportunity}`).join('\n')}\n是否继续？`))) return;
+      const nonroutine=preview.nonroutine;
+      const groupSummary=nonroutine?.groups?.map(group=>`${group.name}  新增 ${group.added.join('、')||'无'}  移除 ${group.removed.join('、')||'无'}`).join('\n');
+      const flightSummary=preview.affected.slice(0,15).map(flight=>`${flight.date} ${flight.flightNo||'-'} ${flight.aircraftType||'未填机型'} ${flight.opportunity}`).join('\n');
+      if(preview.affectedCount || groupSummary){
+        const message=[preview.affectedCount?`影响 ${preview.affectedCount} 个未报工机会。\n${flightSummary}`:'',
+          groupSummary?`请复核非例行范围。涉及 ${nonroutine.standardVersions} 个标准版本、${nonroutine.openSelections} 项开放选择。\n${groupSummary}\n已发布标准增加组成员时须评议修订。已有工时快照不变。`:''].filter(Boolean).join('\n');
+        if(!(await confirmDialog(message+'\n确认保存？')))return;
+      }
       if(state.user.id!==ruleAccountId)return;
       const reason = await inputDialogPrompt('请填写本次工时规则修改原因（首次配置也须说明）：');
       if (!reason?.trim()||state.user.id!==ruleAccountId) return;
@@ -11241,6 +11255,7 @@ document.addEventListener("input", event => {
     if (!context) return;
     const field = event.target.dataset.maintTempField;
     if(field==="remark"){context.remark=event.target.value;return;}
+    if(field==="aircraftGroupId"){if(context.aircraftGroupId!==event.target.value){context.aircraftGroupId=event.target.value;renderMaintenanceWorkReportDialog();}return;}
     if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;
@@ -11674,6 +11689,7 @@ document.addEventListener("change", async event => {
     if (!context) return;
     const field = event.target.dataset.maintTempField;
     if(field==="remark"){context.remark=event.target.value;return;}
+    if(field==="aircraftGroupId"){if(context.aircraftGroupId!==event.target.value){context.aircraftGroupId=event.target.value;renderMaintenanceWorkReportDialog();}return;}
     if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;

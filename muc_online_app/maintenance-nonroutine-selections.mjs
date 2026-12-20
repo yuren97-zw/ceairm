@@ -55,7 +55,7 @@ export function assertNonroutineFields(raw,fields) {
   }
 }
 
-export function createNonroutineSelections({db,match,clock}) {
+export function createNonroutineSelections({db,match,clock,requireGroup}) {
   function register(flight,actor,input,{review=false}={}) {
     const id=String(input.selectionId??'');
     if(!/^sel-[a-f0-9]{36}$/.test(id))throw fail('无效的项目选择标识',400);
@@ -75,6 +75,13 @@ export function createNonroutineSelections({db,match,clock}) {
         workScope:standard.workScope,requestedHours:standard.standardHours};
     }else{
       definition=definitionFrom(input);
+      if(requireGroup){
+        const group=requireGroup(input.aircraftGroupId);
+        const saved=previous?JSON.parse(previous.definition_json):null;
+        Object.assign(definition,saved?.aircraftGroupId===group.aircraftGroupId?{
+          aircraftGroupId:saved.aircraftGroupId,aircraftGroupName:saved.aircraftGroupName,aircraftGroupCodes:saved.aircraftGroupCodes
+        }:group);
+      }
       const result=match({...definition,projectPicker:true},flight.aircraft_type);
       if(result.status==='MATCHED'||hasExactCandidates(result,definition))throw fail('数据库已有适用的工作标准，请返回选择该标准');
       if(result.status==='BLOCKED')throw fail('无法核对标准适用性，请核对当前维修机会机型');
@@ -117,6 +124,7 @@ export function createNonroutineSelections({db,match,clock}) {
 
   function verify(selection,flight,{adoptExact=false}={}){
     const standard=selection.standard;
+    if(!standard&&requireGroup)requireGroup(selection.definition.aircraftGroupId);
     const result=match(standard?{standardId:standard.id,standardVersion:standard.version}:{...selection.definition,projectPicker:true},flight.aircraft_type);
     if((standard&&result.status!=='MATCHED')||result.status==='BLOCKED'||hasExactCandidates(result,selection.definition)||(!standard&&result.status==='MATCHED'&&!adoptExact)){
       throw fail('适用标准已变化，请重新核对项目来源');

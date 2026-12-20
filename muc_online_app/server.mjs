@@ -1,3 +1,4 @@
+import {aircraftScopeMatches, listedAircraftGroup, nonroutineAircraftGroup, sameAircraftScope, storedScopeGroups} from './maintenance-nonroutine-aircraft.mjs';
 import {permissionHelp} from './permission-descriptions.mjs';
 import {loginAuditFilters,readLoginAudit,loginAuditXlsx} from './login-audit.mjs';
 import {createActionTaskRealtime} from './action-task-realtime.mjs';
@@ -1234,7 +1235,7 @@ async function initDb() {
   db.exec(NONROUTINE_SELECTION_SCHEMA);
   db.exec(NONROUTINE_FINALIZATION_SCHEMA);
   db.exec(WORK_STANDARD_INTAKE_SCHEMA);
-  db.exec(fss.readFileSync(path.join(__dirname,'migrations/074_nonroutine_library.sql'),'utf8'));
+  db.exec(fss.readFileSync(path.join(__dirname,'migrations/077_nonroutine_library.sql'),'utf8'));
   db.exec(fss.readFileSync(path.join(__dirname,'migrations/075_nonroutine_roster.sql'),'utf8'));
   db.exec(MAINTENANCE_HOUR_PERIODS_SCHEMA);
   db.exec(fss.readFileSync(path.join(__dirname,'migrations/076_performance.sql'),'utf8'));
@@ -1548,7 +1549,7 @@ function maintenanceTowDefaultHours() {
 
 function maintenanceTowTransitionPolicy(){
   const requested=process.env.MUC_TOW_STANDARD_ONLY_ENABLED==='1',manualReady=maintenanceManualSubmissionEnabled(),finalizationReady=process.env.MUC_NONROUTINE_FINALIZATION_ENABLED==='1';
-  return maintenanceTowTransition({requested,manualReady,finalizationReady,publishedTowCount:requested||manualReady&&finalizationReady?maintenanceOperationalStandards().list({aircraftCode:''}).items.filter(item=>item.category==='拖机').length:0,legacyDefaultHours:maintenanceTowDefaultHours()});
+  return maintenanceTowTransition({requested,manualReady,finalizationReady,publishedTowCount:requested||manualReady&&finalizationReady?maintenanceOperationalStandards().list({filterAircraft:false}).items.filter(item=>item.category==='拖机').length:0,legacyDefaultHours:maintenanceTowDefaultHours()});
 }
 function assertMaintenanceLegacyTowCreation(category,options){
   if(process.env.MUC_TOW_STANDARD_ONLY_ENABLED==='1')assertLegacyTowCreation({mode:'STANDARD_ONLY'},category,options);
@@ -2450,12 +2451,15 @@ function maintenanceAdditionalWorkTarget(identity, manager, rowNumber, { allowLo
   return allowLocked ? { ...flight, importLocked: locked } : flight;
 }
 
+function activeNonroutineGroups(config=maintenanceAircraftConfig()){
+  return config.groups.filter(group=>group.enabled!==false&&group.codes.length).map(({id,name})=>({id,name}));
+}
 function maintenanceNonroutineAircraftEnabled() {
   return process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED === "1";
 }
 
 function maintenanceOperationalStandards() {
-  return createMaintenanceStandards({db, aircraftEnabled:maintenanceNonroutineAircraftEnabled()});
+  return createMaintenanceStandards({db, aircraftConfig:maintenanceAircraftConfig, aircraftEnabled:maintenanceNonroutineAircraftEnabled()});
 }
 
 function maintenanceImportBatches() {
@@ -2542,9 +2546,9 @@ function approvedStandardBatches(){
 function retainedApprovedStandard(standard,flight){
   if(!standard?.versionId||!db.prepare('select 1 from maintenance_approved_standard_batch_items where previous_version_id=?').get(standard.versionId))return null;
   const aircraft=String(flight.aircraft_type||'').trim().toUpperCase();
-  return !maintenanceNonroutineAircraftEnabled()||standard.genericAircraft||standard.aircraftCodes.includes(aircraft)?standard:null;
+  return !maintenanceNonroutineAircraftEnabled()||standard.genericAircraft||aircraftScopeMatches(standard,aircraft,maintenanceAircraftConfig())?standard:null;
 }
-function standardImportService(){return createStandardImport({db,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),referenceSnapshot:()=>readStandardReferences(db),transaction:maintenanceTransaction,can:standardManagementCan,clock:now,randomId,versionUnderReview:versionId=>db.prepare('select id from maintenance_standard_review_cases where version_id=?').get(versionId)});}
+function standardImportService(){return createStandardImport({db,aircraftConfig:maintenanceAircraftConfig,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),referenceSnapshot:()=>readStandardReferences(db),transaction:maintenanceTransaction,can:standardManagementCan,clock:now,randomId,versionUnderReview:versionId=>db.prepare('select id from maintenance_standard_review_cases where version_id=?').get(versionId)});}
 function maintenanceExtensionAuthorized(user){
  if(!user?.id||user.status!=='active'||!user.personId||!personnelAccess.hasAll(user,'maintenance'))return false;
  return Boolean(db.prepare(`select 1 from users u join personnel p on p.id=u.person_id join rbac_user_roles ur on ur.user_id=u.id join rbac_roles r on r.id=ur.role_id join rbac_role_permissions rp on rp.role_id=r.id join rbac_permissions permission on permission.id=rp.permission_id
@@ -2633,9 +2637,10 @@ function standardWorkIntakeService(){return createWorkStandardIntake({db,aircraf
 // V10.1 §5.8 / P0-37: refresh unconfirmed current-effective standard references after publication
 // (and at boot): same work identity, hours-only change, aircraft applicable — recompute personal
 // pending-hour projections with the ORIGINAL frozen ratios; snapshots/confirmed/settled untouched.
-function standardEffectiveRefreshService(){return createStandardEffectiveRefresh({db,clock:now,randomId,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),publishedStandards:()=>{
+function standardEffectiveRefreshService(){return createStandardEffectiveRefresh({db,clock:now,randomId,aircraftConfig:maintenanceAircraftConfig,
+  isFrozen:row=>maintenanceHourPeriods().state(row.date.slice(0,7)).state==='CLOSED',publishedStandards:()=>{
   const protectedIds=new Set(db.prepare('select distinct standard_id from maintenance_approved_standard_batch_items').all().map(row=>row.standard_id));
-  return maintenanceOperationalStandards().list({}).items.filter(item=>!protectedIds.has(item.id));
+  return maintenanceOperationalStandards().list({filterAircraft:false}).items.filter(item=>!protectedIds.has(item.id));
 }});}
 function refreshMaintenanceStandardEffectiveReferences(actor){
   if(maintenanceSelectionEnabled())return [];
@@ -2656,7 +2661,7 @@ function isVoided(id){
   return !!db.prepare("select 1 from maintenance_nonroutine_review_events where case_id=? and event_type='VOID_REPORT'").get(id);
 }
 function nrLibrary(){
-  return createLibrary({db,clock:now,randomId,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),referenceSnapshot:()=>readStandardReferences(db),
+  return createLibrary({db,clock:now,randomId,aircraftConfig:maintenanceAircraftConfig,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),referenceSnapshot:()=>readStandardReferences(db),
     reviewEnabled:process.env.MUC_STANDARDS_REVIEW_ENABLED==='1',
     authorize(user,item){
       const actor=currentMaintenanceReviewActor(user),permission='maintenance.nonroutine.review.finalize';
@@ -3084,6 +3089,7 @@ function maintenanceNonroutineHourAssessment(owner) {
   return { ...(assessment.review_case_id?{reviewState:db.prepare('select state from maintenance_nonroutine_review_cases where id=?').get(assessment.review_case_id)?.state}:{}),voidInfo:voidEvent?{actor:voidEvent.actor_id,date:voidEvent.created_at,reason:json(voidEvent.detail_json,{}).reason}:null,sourceKind:assessment.source_kind,strategy:policy.strategy,pending,cancelled:assessment.effective_hours===null&&!pending,reviewPending:pending && !final,syncPending:pending && Boolean(final),
     ...(final?{recognized:JSON.parse(final.decision_json),...(settlementReason?{settlementReason}:{})}:{}),reviewCaseId:assessment.review_case_id,requestedHours:estimateBase ?? null,
     standard:json(assessment.standard_json,null),
+    ...(application.aircraftGroupName?{aircraftGroupId:application.aircraftGroupId,aircraftGroupName:application.aircraftGroupName}:{}),
     effectiveHours:assessment.effective_hours===null?null:Number(assessment.effective_hours),
     ...(showEstimate ? { estimateOnly:true,personalEstimates:[...byPerson].map(([personId,hours])=>({personId,hours:hours===null?null:Math.round(hours*100)/100})),
       estimateUnavailable:!estimates.size } : {}) };
@@ -3119,7 +3125,7 @@ function maintenanceUnlistedHourRule(category){
 }
 
 function maintenanceSelections(standards){
-  return createNonroutineSelections({db,match:(input,aircraft)=> (standards||maintenanceOperationalStandards()).match(input,aircraft),clock:now});
+  return createNonroutineSelections({db,requireGroup:maintenanceNonroutineAircraftEnabled()?id=>nonroutineAircraftGroup(maintenanceAircraftConfig(),id):null,match:(input,aircraft)=> (standards||maintenanceOperationalStandards()).match(input,aircraft),clock:now});
 }
 
 function readMaintenanceSelection(flightId,raw,user,options={}){
@@ -3229,7 +3235,7 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
     const selection=readMaintenanceSelection(flightId,item,user,{shared:selectedDraftIds.has(item.selectionId)});
     if(!selection)continue;
     const saved=selection.row.subtask_id||selectedDraftIds.has(selection.row.id);
-    const standard=(saved&&retainedApprovedStandard(selection.standard,flight))||maintenanceSelections(standards).verify(selection,flight,{adoptExact:true});
+    const standard=(saved&&retainedApprovedStandard(selection.standard,flight))||maintenanceSelections(standards).verify(selection,flight,{adoptExact:!maintenanceNonroutineAircraftEnabled()});
     if(standard&&!selection.standard&&!hasRbac(user,'maintenance.standard.view'))throw maintenanceReviewError('该工作现已有标准，须由有标准查看权限的人员核对后提交',403);
     const snapshot=standard?{category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours}:
       {...selection.definition,ruleBasedHours:false};
@@ -3254,6 +3260,13 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
         standard && (String(raw.reportExplanation || "").trim() !== standard.workScope.trim() || Number(raw.standardHours)!==standard.standardHours)) throw maintenanceReviewError("已收录标准五项必须采用当前标准值，请刷新核对",409);
     const snapshot = standard ? { category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours }
       : { ...input, requestedHours: Number(raw.standardHours) };
+    if(!standard&&maintenanceNonroutineAircraftEnabled()){
+      const old=existing.find(item=>item.clientId===raw.clientId);
+      const group=nonroutineAircraftGroup(maintenanceAircraftConfig(),raw.aircraftGroupId??old?.aircraftGroupId);
+      Object.assign(snapshot,old?.aircraftGroupId===group.aircraftGroupId?{
+        aircraftGroupId:old.aircraftGroupId,aircraftGroupName:old.aircraftGroupName,aircraftGroupCodes:old.aircraftGroupCodes
+      }:group);
+    }
     if (!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,snapshot.category) || !String(snapshot.chapter || "").trim() || !String(snapshot.title || "").trim() || !String(snapshot.workScope || "").trim()) throw maintenanceDispatchError("正式提报须完整填写类别、ATA、名称和工作范围");
     if (snapshot.chapter.length>200 || snapshot.title.length>500 || snapshot.workScope.length>4000) throw maintenanceDispatchError("申请字段超过长度限制");
     if ((!Number.isFinite(snapshot.requestedHours) || (standard ? snapshot.requestedHours < 0 : !(snapshot.requestedHours > 0)) || snapshot.requestedHours > 10000 || Math.abs(snapshot.requestedHours*10-Math.round(snapshot.requestedHours*10))>1e-8)) throw maintenanceDispatchError("申请工时必须有效且以0.1小时为单位");
@@ -3653,7 +3666,7 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
     if(old?.selectionId&&item.selectionId!==old.selectionId)throw maintenanceReviewError('原草稿来源已锁定',409);
     if(maintenanceSelectionEnabled()&&!item.selectionId)assertMaintenanceSavedDraftDefinition(item,old);
     const selection=readMaintenanceSelection(flightId,item,user,{shared:old?.selectionId===item.selectionId&&!!item.selectionId});
-    if(selection){maintenanceSelections().verify(selection,flight,{adoptExact:true});Object.assign(item,selection.locked);}
+    if(selection){maintenanceSelections().verify(selection,flight,{adoptExact:!maintenanceNonroutineAircraftEnabled()});Object.assign(item,selection.locked);}
     else if(maintenanceSelectionEnabled()&&!old&&!sourceRows.some(row=>row.kind==='IMPORT'&&row.client_id===item.clientId))throw maintenanceReviewError('新增项目须先从非例行数据库选择',409);
   }
   prepareMaintenanceManualSources(flightId,payload.items.filter(item=>!item.selectionId));
@@ -3682,6 +3695,8 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
         .filter(entry => allowedRoles.has(entry.role) && people.has(entry.personId))
         .filter((entry, index, entries) => entries.findIndex(item => item.role === entry.role && item.personId === entry.personId) === index),
       ...locked,
+      ...(maintenanceNonroutineAircraftEnabled()&&!raw.selectionId&&!snapshot?
+        nonroutineAircraftGroup(maintenanceAircraftConfig(),raw.aircraftGroupId):{}),
       ...(raw.remark!==undefined?{remark:String(raw.remark||'').trim().slice(0,1000)}:{}),
       ...(raw.selectionId?{selectionId:raw.selectionId,standardSnapshot:JSON.parse(db.prepare('select standard_snapshot_json from maintenance_nonroutine_selections where id=?').get(raw.selectionId)?.standard_snapshot_json||'null')}:{}),
       ...(source ? {
@@ -4684,6 +4699,33 @@ function maintenanceAircraftImpact(config) {
     const right = resolveAircraftHours(config, flight.aircraft_type, flight.work_kind || flight.work_type || "其他");
     return left.groupId !== right.groupId || left.baseHours !== right.baseHours;
   }).map(flight => ({ id: flight.id, date: flight.date, aircraftType: flight.aircraft_type, flightNo: maintenanceDisplayFlightNo(flight), opportunity: flight.work_kind || flight.work_type }));
+}
+
+function maintenanceNonroutineAircraftImpact(next) {
+  const previous=maintenanceAircraftConfig();
+  const currentById=new Map(previous.groups.map(group=>[group.id,group]));
+  const nextById=new Map(next.groups.map(group=>[group.id,group]));
+  const changedGroups=[...new Set([...currentById.keys(),...nextById.keys()])].flatMap(id=>{
+    const before=currentById.get(id),after=nextById.get(id);
+    const oldCodes=before?.enabled===false?[]:[...(before?.codes||[])].sort();
+    const newCodes=after?.enabled===false?[]:[...(after?.codes||[])].sort();
+    if(JSON.stringify(oldCodes)===JSON.stringify(newCodes))return [];
+    return [{id,name:after?.name||before.name,added:newCodes.filter(code=>!oldCodes.includes(code)),removed:oldCodes.filter(code=>!newCodes.includes(code))}];
+  });
+  if(!changedGroups.length)return {groups:[],standardVersions:0,openSelections:0};
+  const changedIds=new Set(changedGroups.map(group=>group.id));
+  const changedCodes=[...new Set(changedGroups.flatMap(group=>[...group.added,...group.removed]))];
+  const standardVersions=db.prepare("select aircraft_codes_json from maintenance_standard_versions where status in ('DRAFT','PUBLISHED') and generic_aircraft=0").all().filter(row=>{
+    const aircraftCodes=json(row.aircraft_codes_json,[]);
+    return storedScopeGroups(aircraftCodes).some(id=>changedIds.has(id))||changedCodes.some(code=>
+      aircraftScopeMatches({aircraftCodes},code,previous)!==aircraftScopeMatches({aircraftCodes},code,next));
+  }).length;
+  const pending=db.prepare(`select s.definition_json from maintenance_nonroutine_selections s
+    join maintenance_flights f on f.id=s.flight_id
+    where s.discarded_at is null and f.status<>'已确认'
+      and not exists(select 1 from maintenance_nonroutine_assessments a where a.subtask_id=s.subtask_id)`).all();
+  const openSelections=pending.filter(row=>changedIds.has(json(row.definition_json,{}).aircraftGroupId)).length;
+  return {groups:changedGroups,standardVersions,openSelections};
 }
 
 function maintenanceAircraftResolution(flight) {
@@ -7116,6 +7158,12 @@ function maintenanceReportsView(flightId, user) {
         };
       })
       : routineAssignments.map(row => ({ ownerType: "flight", ownerId: flightId, role: row.role, personId: row.personId, userName: row.userName, team: row.team }));
+  const bounds=flight.subtasks.filter(item=>item.status!=='已确认'&&item.hourAssessment?.standard);
+  const latest=flight.status!=='已确认'&&bounds.length?new Map(maintenanceOperationalStandards().list({filterAircraft:false}).items.map(row=>[row.id,row])):new Map();
+  const scopeReviewIds=new Set(bounds.filter(item=>{
+    const bound=item.hourAssessment.standard, target=latest.get(bound.id);
+    return target&&Number(target.version)>Number(bound.version)&&!sameAircraftScope(bound,target);
+  }).map(item=>item.id));
   const submittedRoutineRoles = new Set((progress.batches.routine?.entries || []).map(entry => entry.role));
   const roleStatuses = Object.fromEntries([
     ["放行", progress.batches.release ? "已提报" : "未提报"],
@@ -7143,6 +7191,10 @@ function maintenanceReportsView(flightId, user) {
       locked: ["已提报", "待复核", "已确认"].includes(progress.batches.routine?.status || "")
     },
     nonroutine: {
+      ...(maintenanceNonroutineAircraftEnabled()?{
+        aircraftGroups:activeNonroutineGroups(),
+        suggestedAircraftGroupId:listedAircraftGroup(maintenanceAircraftConfig(),flightRow.aircraft_type)?.id||null
+      }:{}),
       importedDraftSubmissionReady: maintenanceV101SubmissionEnabled(),
       manualDraftSubmissionReady:maintenanceManualSubmissionEnabled(),
       sourceSelectionRequired:maintenanceSelectionEnabled(),
@@ -7158,6 +7210,7 @@ function maintenanceReportsView(flightId, user) {
         category: item.hourAssessment || item.selectionId ? item.category : maintenanceNonroutineCategories.includes(item.category) ? item.category : "其他",
         standardHours: item.standardHours,
         hourAssessment: item.hourAssessment,
+        ...(scopeReviewIds.has(item.id)?{standardScopeReviewRequired:true}:{}),
         reportExplanation: item.content || "",
         entries: (progress.batches.nonroutine?.entries || []).filter(entry => entry.ownerType === "subtask" && entry.ownerId === item.id).length
           ? progress.batches.nonroutine.entries.filter(entry => entry.ownerType === "subtask" && entry.ownerId === item.id)
@@ -10611,8 +10664,9 @@ async function routeRequestMain(req, res) {
       const p = await bodyJson(req);
       const config = normalizeAircraftHours(p.aircraftHours, maintenanceOpportunityOrder);
       const affected = maintenanceAircraftImpact(config);
+      const nonroutine=maintenanceNonroutineAircraftImpact(config);
       const visible = new Set(maintenanceVisibleFlights(manager).rows.map(flight => flight.id));
-      return send(res, 200, { affected: affected.filter(flight => visible.has(flight.id)), affectedCount: affected.length, confirmation: crypto.createHash("sha256").update(JSON.stringify(affected)).digest("hex") });
+      return send(res, 200, { affected: affected.filter(flight => visible.has(flight.id)), affectedCount: affected.length, nonroutine, confirmation: crypto.createHash("sha256").update(JSON.stringify({affected,nonroutine})).digest("hex") });
     }
     if (method === "PUT" && url.pathname === "/api/maintenance/rules") {
       const manager = requireLogin(req, res);
@@ -10636,10 +10690,11 @@ async function routeRequestMain(req, res) {
           const reason = String(p.reason || "").trim();
           if (!reason || reason.length > 1000) throw maintenanceDispatchError("修改机型组须填写原因（最多1000字）");
           const affected = maintenanceAircraftImpact(next);
-          const confirmation = crypto.createHash("sha256").update(JSON.stringify(affected)).digest("hex");
-          if (affected.length && p.confirmation !== confirmation) throw maintenanceReviewError("受影响未报工航班已变化，请重新预览确认", 409);
+          const nonroutine=maintenanceNonroutineAircraftImpact(next);
+          const confirmation = crypto.createHash("sha256").update(JSON.stringify({affected,nonroutine})).digest("hex");
+          if ((affected.length||nonroutine.groups.length) && p.confirmation !== confirmation) throw maintenanceReviewError("机型组影响范围待确认或已变化，请重新预览", 409);
           setSetting("maintenance_aircraft_hours_v1", { ...next, version: previous.version + 1 });
-          audit(manager, "maintenance_aircraft_hours_update", "maintenance", "rules", JSON.stringify({ reason, before: previous, after: next, affected }));
+          audit(manager, "maintenance_aircraft_hours_update", "maintenance", "rules", JSON.stringify({ reason, before: previous, after: next, affected, nonroutine }));
         }
         for (const row of rows) {
           const ruleType = String(row.rule_type || row.ruleType || "").trim();
@@ -12466,9 +12521,9 @@ async function routeRequestMaintenance(req, res) {
       const user=requireLogin(req,res);if(!user)return;
       if(process.env.MUC_STANDARDS_MANAGEMENT_ENABLED!=='1')return send(res,404,{error:'标准库日常管理尚未启用'});
       const can=standardManagementCan;
-      const service=createStandardManagement({db,transaction:maintenanceTransaction,can,clock:now,randomId,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),versionUnderReview:versionId=>db.prepare('select id from maintenance_standard_review_cases where version_id=?').get(versionId),reviewEnabled:()=>process.env.MUC_STANDARDS_REVIEW_ENABLED==='1',referenceSnapshot:()=>readStandardReferences(db)});
+      const service=createStandardManagement({db,transaction:maintenanceTransaction,can,clock:now,randomId,aircraftConfig:maintenanceAircraftConfig,aircraftEnabled:maintenanceNonroutineAircraftEnabled(),versionUnderReview:versionId=>db.prepare('select id from maintenance_standard_review_cases where version_id=?').get(versionId),reviewEnabled:()=>process.env.MUC_STANDARDS_REVIEW_ENABLED==='1',referenceSnapshot:()=>readStandardReferences(db)});
       const id=standardManagementRoute[1]?routeParam(standardManagementRoute[1]):null,action=standardManagementRoute[2];
-      if(method==='GET'&&!action)return send(res,200,id?service.view(id,user):service.list(Object.fromEntries(url.searchParams),user));
+      if(method==='GET'&&!action)return send(res,200,id?service.view(id,user):{...service.list(Object.fromEntries(url.searchParams),user),aircraftGroups:activeNonroutineGroups()});
       if(method==='POST'&&(!id||action)){
         const result=id?service[action](id,await bodyJson(req),user):service.create(await bodyJson(req),user);
         if(!result.operation.replayed){bumpMaintenanceVersion('','maintenance.standard.management.changed');refreshMaintenanceStandardEffectiveReferences(user);}return send(res,200,result);
@@ -12529,12 +12584,15 @@ async function routeRequestMaintenance(req, res) {
       if (!opportunity) return send(res, 404, { error: "未找到可访问的维修机会" });
       const standards = maintenanceOperationalStandards();
       if (method === "GET") {
-        const projectPicker = url.searchParams.get("projectPicker") === "1";
         const aircraftFilterEnabled = maintenanceNonroutineAircraftEnabled();
-        const aircraftCode = projectPicker ? opportunity.aircraft_type : url.searchParams.get("aircraftCode") ?? opportunity.aircraft_type;
+        const projectPicker = aircraftFilterEnabled || url.searchParams.get("projectPicker")==="1";
+        const aircraftCode = opportunity.aircraft_type;
         const result = standards.list({ aircraftCode, search: url.searchParams.get("search") || "",
           chapter: url.searchParams.get("chapter") || "", projectPicker });
-        return send(res, 200, {...result, aircraftFilterEnabled, categories:Object.keys(NONROUTINE_CATEGORY_STRATEGIES)});
+        const config=maintenanceAircraftConfig();
+        return send(res, 200, {...result, aircraftFilterEnabled,
+          ...(maintenanceNonroutineAircraftEnabled()?{aircraftGroups:activeNonroutineGroups(config),suggestedAircraftGroupId:listedAircraftGroup(config,aircraftCode)?.id||null}:{}),
+          categories:Object.keys(NONROUTINE_CATEGORY_STRATEGIES)});
       }
       const payload = await bodyJson(req);
       return send(res, 200, standards.match(payload, opportunity.aircraft_type));
@@ -13301,8 +13359,9 @@ async function routeRequestMaintenance(req, res) {
       const p = await bodyJson(req);
       const config = normalizeAircraftHours(p.aircraftHours, maintenanceOpportunityOrder);
       const affected = maintenanceAircraftImpact(config);
+      const nonroutine=maintenanceNonroutineAircraftImpact(config);
       const visible = new Set(maintenanceVisibleFlights(manager).rows.map(flight => flight.id));
-      return send(res, 200, { affected: affected.filter(flight => visible.has(flight.id)), affectedCount: affected.length, confirmation: crypto.createHash("sha256").update(JSON.stringify(affected)).digest("hex") });
+      return send(res, 200, { affected: affected.filter(flight => visible.has(flight.id)), affectedCount: affected.length, nonroutine, confirmation: crypto.createHash("sha256").update(JSON.stringify({affected,nonroutine})).digest("hex") });
     }
     if (method === "PUT" && url.pathname === "/api/maintenance/rules") {
       const manager = requireLogin(req, res);
@@ -13329,10 +13388,11 @@ async function routeRequestMaintenance(req, res) {
           const reason = String(p.reason || "").trim();
           if (!reason || reason.length > 1000) throw maintenanceDispatchError("修改机型组须填写原因（最多1000字）");
           const affected = maintenanceAircraftImpact(next);
-          const confirmation = crypto.createHash("sha256").update(JSON.stringify(affected)).digest("hex");
-          if (affected.length && p.confirmation !== confirmation) throw maintenanceReviewError("受影响未报工航班已变化，请重新预览确认", 409);
+          const nonroutine=maintenanceNonroutineAircraftImpact(next);
+          const confirmation = crypto.createHash("sha256").update(JSON.stringify({affected,nonroutine})).digest("hex");
+          if ((affected.length||nonroutine.groups.length) && p.confirmation !== confirmation) throw maintenanceReviewError("机型组影响范围待确认或已变化，请重新预览", 409);
           setSetting("maintenance_aircraft_hours_v1", { ...next, version: previous.version + 1 });
-          audit(current, "maintenance_aircraft_hours_update", "maintenance", "rules", JSON.stringify({ reason, before: previous, after: next, affected }));
+          audit(current, "maintenance_aircraft_hours_update", "maintenance", "rules", JSON.stringify({ reason, before: previous, after: next, affected, nonroutine }));
         }
         for (const row of rows) {
           const ruleType = String(row.rule_type || row.ruleType || "").trim();

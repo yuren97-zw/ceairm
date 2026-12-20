@@ -35,3 +35,21 @@ test('batch ownership and current authority are rechecked, migration replay pres
  const f=await fixture(t);assert.throws(()=>f.service.view(f.preview.batchId,f.other),{status:404});assert.throws(()=>f.service.view(f.preview.batchId,f.denied),{status:403});f.user.active=false;assert.throws(()=>f.service.commit(f.preview.batchId,f.payload,f.user),{status:403});f.user.active=true;f.service.commit(f.preview.batchId,f.payload,f.user);
  const sql=fs.readFileSync(new URL('../migrations/058_maintenance_standard_import.sql',import.meta.url),'utf8');f.db.exec(sql);f.db.exec(sql);assert.equal(f.db.prepare('select count(*) n from maintenance_standard_import_sources').get().n,1);assert.throws(()=>f.db.prepare('insert into maintenance_standard_import_sources select * from maintenance_standard_import_sources').run());
 });
+
+test('a legacy template keeps an explicit draft scope and cannot create a new blank scope',async t=>{
+ const f=await fixture(t);
+ const created=f.service.commit(f.preview.batchId,f.payload,f.user).results[0];
+ const oldHeader='类别,ATA,工作名称,工作范围,草稿工时,标准ID,标准版本';
+ const file=await parseStandardImportFile(csv(`${oldHeader}\n单项工作,29,新标准,更新范围,1,${created.standardId},1\n单项工作,30,无范围新项目,工作范围,0,,`));
+ const preview=f.service.preview(file,f.user);
+ assert.equal(preview.items[0].status,'READY');
+ assert.deepEqual(preview.items[0].definition.aircraftCodes,['A320']);
+ assert.equal(preview.items[1].status,'BLOCKED');
+ const saved=f.service.commit(preview.batchId,{revision:preview.revision,requestId:'legacy-template-update',
+   reason:'旧模板保留已确认范围',rows:[{rowNumber:2,digest:preview.items[0].digest}]},f.user);
+ assert.equal(saved.summary.success,1);
+ assert.equal(f.db.prepare('select aircraft_codes_json from maintenance_standard_versions where id=?').get(created.versionId).aircraft_codes_json,'["A320"]');
+ f.db.prepare("update maintenance_standard_versions set aircraft_codes_json='[]' where id=?").run(created.versionId);
+ const pending=await parseStandardImportFile(csv(`${oldHeader}\n单项工作,29,新标准,历史无范围,1,${created.standardId},1`));
+ assert.equal(f.service.preview(pending,f.user).items[0].status,'BLOCKED');
+});

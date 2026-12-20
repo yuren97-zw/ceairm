@@ -12,7 +12,7 @@ function reviewedRows(items,escape,showAircraft){
   return items.map((item,index)=>`<label class="maintenance-standard-candidate reviewed-row">
     <input type="checkbox" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?'disabled':''}>
     <span class="reviewed-content"><strong>${escape(item.title)}</strong>
-      <span class="reviewed-meta"><span>${escape(item.category)} · ATA ${escape(item.chapter)}${showAircraft?' · '+escape(item.aircraftCodes?.join(' / ')||'通用机型'):''}</span><b>${Number.isInteger(item.standardHours)?item.standardHours.toFixed(1):escape(item.standardHours)} h</b></span>
+      <span class="reviewed-meta"><span>${escape(item.category)} · ATA ${escape(item.chapter)}${showAircraft?' · '+escape(item.aircraftScopeLabel||item.aircraftCodes?.join(' / ')||'通用机型'):''}</span><b>${Number.isInteger(item.standardHours)?item.standardHours.toFixed(1):escape(item.standardHours)} h</b></span>
       <span class="maintenance-standard-scope"><b>工作描述</b>${escape(item.workScope||'暂无描述')}</span>
       ${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}
     </span></label>`).join('');
@@ -55,7 +55,7 @@ export function bindReviewedSearch(dialog,picker,items,showScope){
   dialog.addEventListener('close',()=>clearTimeout(timer),{once:true});
 }
 
-const candidateRows=(candidates,escape,showAircraft=true)=>candidates.map((item, index) => `<label class="maintenance-standard-candidate"><input type="radio" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?"disabled":""}><span><strong>${escape(item.category)} · ATA ${escape(item.chapter)} · ${escape(item.title)}</strong><small>${showAircraft?`${escape(item.aircraftCodes?.join(" / ") || "通用机型")} · `:""}${escape(item.standardHours)}小时 · V${escape(item.version)}</small><span class="maintenance-standard-scope">${escape(item.workScope)}</span><small>${escape(item.id)}</small>${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}</span></label>`).join("");
+const candidateRows=(candidates,escape,showAircraft=true)=>candidates.map((item, index) => `<label class="maintenance-standard-candidate"><input type="radio" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?"disabled":""}><span><strong>${escape(item.category)} · ATA ${escape(item.chapter)} · ${escape(item.title)}</strong><small>${showAircraft?`${escape(item.aircraftScopeLabel || item.aircraftCodes?.join(" / ") || "通用机型")} · `:""}${escape(item.standardHours)}小时 · V${escape(item.version)}</small><span class="maintenance-standard-scope">${escape(item.workScope)}</span><small>${escape(item.id)}</small>${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}</span></label>`).join("");
 export function standardCandidatePickerHtml({ title, original, candidates, escapeHtml: escape, showAircraft = true, allowUnlistedRegistration = false }) {
   return `<div class="dialog-body maintenance-standard-picker-body"><div class="dialog-head"><h2>${escape(title)}</h2><button type="button" class="icon-btn" data-standard-picker-close aria-label="关闭">×</button></div>
     ${Object.values(original).some(Boolean) ? `<p>原工作 · ${escape(original.category || "类别待填")} · ATA ${escape(original.chapter || "待填")} · ${escape(original.title || "名称待填")}</p>
@@ -189,7 +189,7 @@ function selectionId(){
   return 'sel-'+Array.from(crypto.getRandomValues(new Uint8Array(18)),value=>value.toString(16).padStart(2,'0')).join('');
 }
 
-function openUnlistedRegistration({parent,categories,escape,onSave,onSaved}){
+function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,escape,onSave,onSaved}){
   const panel=document.createElement('dialog');
   panel.className='maintenance-standard-picker nr-registration-dialog';
   panel.setAttribute('data-maintenance-light-dismiss', '');
@@ -197,12 +197,14 @@ function openUnlistedRegistration({parent,categories,escape,onSave,onSaved}){
   panel.innerHTML=`<form class="dialog-body maintenance-standard-picker-body entry-grid">
     <div class="dialog-head"><h2>新增未收录非例行工作</h2><button type="button" class="icon-btn" data-registration-back aria-label="关闭">×</button></div>
     <label>工作类别<select name="category" required><option value="">请选择工作类别</option>${categories.map(category=>`<option value="${escape(category)}">${escape(category)}</option>`).join('')}</select></label>
+    ${groups? `<label>适用机型组<select name="aircraftGroupId" required><option value="">请选择机型组</option>${groups.map(group=>`<option value="${escape(group.id)}">${escape(group.name)}</option>`).join('')}</select></label>
+    <p data-group-advice role="status">${groups.length?(suggestedGroupId ? '维修机会识别组：'+escape(groups.find(group=>group.id===suggestedGroupId)?.name||'') : '当前维修机会未识别机型组。'):'没有可用机型组，请联系维护人员。'}</p>` : ''}
     <label>ATA章节<input name="chapter" required maxlength="200" placeholder="请输入ATA章节"></label>
     <label>工作标题<input name="title" required maxlength="500" placeholder="请输入工作标题"></label>
     <label>工作描述<textarea name="workScope" required maxlength="4000" placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。"></textarea></label>
     <label>建议工时（小时）<input type="number" name="requestedHours" required min="0.1" max="10000" step="0.1" placeholder="请输入建议工时"></label>
     <p role="status" aria-live="polite" data-registration-message></p>
-    <div class="form-actions"><button type="button" class="btn secondary" data-registration-back>返回已评议数据库</button><button type="submit" class="btn">保存并选用</button></div>
+    <div class="form-actions"><button type="button" class="btn secondary" data-registration-back>返回已评议数据库</button><button type="submit" class="btn" ${groups?.length===0?"disabled":""}>保存并选用</button></div>
   </form>`;
   document.body.append(panel);
   let busy=false, previousInput='', id=selectionId();
@@ -212,6 +214,12 @@ function openUnlistedRegistration({parent,categories,escape,onSave,onSaved}){
   },{once:true});
   panel.addEventListener('cancel',event=>{if(busy)event.preventDefault();});
   panel.querySelectorAll('[data-registration-back]').forEach(button=>{button.onclick=()=>{if(!busy)panel.close();};});
+  panel.querySelector('[name="aircraftGroupId"]')?.addEventListener('change',event=>{
+    const suggested=groups.find(group=>group.id===suggestedGroupId);
+    if(!suggested)return;
+    panel.querySelector('[data-group-advice]').textContent='维修机会识别组：'+suggested.name+
+      (event.target.value && event.target.value!==suggested.id?'。所选组与机会识别组不同，请在评议时核对。':'');
+  });
   panel.querySelector('form').addEventListener('submit',async event=>{
     event.preventDefault();
     if(busy||!panel.open)return;
@@ -287,7 +295,7 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
   };
   showScope(initial);
   if(entryPoint)bindReviewedSearch(dialog,picker,initial.items,showScope);
-  const registerUnlisted=()=>openUnlistedRegistration({parent:dialog,categories:initial.categories||[],escape,
+  const registerUnlisted=()=>openUnlistedRegistration({parent:dialog,categories:initial.categories||[],groups:initial.aircraftGroups,suggestedGroupId:initial.suggestedAircraftGroupId,escape,
     onSave:async input=>onRegistered(await register(input)),onSaved:picker.accept});
   let loading=false;
   dialog.addEventListener('click',async event=>{

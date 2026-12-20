@@ -5,7 +5,7 @@ export function mountLibrary({root,api,escapeHtml:e}){
  const fields={category:'工作类别',chapter:'ATA 章节',title:'工作标题',workScope:'工作描述',standardHours:'标准工时（小时）'};
  const btn=(key,label,cls='')=>`<button type="button" class="btn ${cls}" data-do="${key}">${label}</button>`;
  const labels={enable:'启用',disable:'停用',reopen:'重新纳入',revise:'修订'};
- const facts=(row,hourLabel)=>`<div class="nr-library-facts">${Object.entries(fields).map(([k,label])=>`<div><small>${k==='standardHours'?(hourLabel||(row.archive?'认定工时（小时）':label)):label}</small><b>${e(String(row[k]??'—'))}</b></div>`).join('')}</div>`;
+ const facts=(row,hourLabel)=>`<div class="nr-library-facts">${row.aircraftScopeLabel?`<div><small>适用机型</small><b>${e(row.aircraftScopeLabel)}</b></div>`:''}${Object.entries(fields).map(([k,label])=>`<div><small>${k==='standardHours'?(hourLabel||(row.archive?'认定工时（小时）':label)):label}</small><b>${e(String(row[k]??'—'))}</b></div>`).join('')}</div>`;
  const note=text=>{const n=root.querySelector('[role=status]');if(n)n.textContent=text};
  async function refresh(message=''){
    if(disposed||editing||busy)return;

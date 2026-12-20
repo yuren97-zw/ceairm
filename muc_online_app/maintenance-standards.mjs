@@ -1,3 +1,4 @@
+import {aircraftScopeMatches, describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 export const MAINTENANCE_STANDARDS_SCHEMA = `create table if not exists maintenance_standards(
   id text primary key,
   status text not null default 'DRAFT' check(status in ('DRAFT','PUBLISHED','DISABLED')),
@@ -93,7 +94,7 @@ export function maintenanceStandardVersionLifecycle(standard,versions,at){
   return new Map(versions.map(row=>[row.id,standard.status==='DISABLED'?'DISABLED':row.status==='DRAFT'?'DRAFT':row.status==='WITHDRAWN'?'WITHDRAWN':standard.status!=='PUBLISHED'?'UNAVAILABLE':!publicationReady(row)?'UNAVAILABLE':publicationTimes(row).effective>stamp||publicationTimes(row).published>stamp?'SCHEDULED':row.id===active?'EFFECTIVE':'SUPERSEDED']));
 }
 
-export function createMaintenanceStandards({ db, clock = () => new Date().toISOString(), aircraftEnabled = true }) {
+export function createMaintenanceStandards({ db, clock = () => new Date().toISOString(), aircraftEnabled = true, aircraftConfig }) {
   function published() {
     const at = clock();
     // Admission, publication and effective time are independent gates. Later drafts
@@ -112,7 +113,7 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
   }
 
   function applicable(standard, aircraftCode) {
-    return standard.genericAircraft || Boolean(aircraftCode && standard.aircraftCodes.includes(aircraftCode));
+    return aircraftScopeMatches(standard, aircraftCode, aircraftConfig?.());
   }
 
   function listFrom(all, { aircraftCode, search = "", chapter = "", projectPicker = false, filterAircraft = aircraftEnabled }) {
@@ -122,10 +123,10 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
     const query = normalizedText(search);
     const ata=normalizedText(chapter);
     const rank=item=>normalizedText(item.title).includes(query)?0:normalizedText(item.chapter)===query?1:2;
-    const items = (fallback && !projectPicker ? all : matched).filter(item => (!ata || normalizedText(item.chapter)===ata) && (!query ||
+    const items = (fallback && !projectPicker && !aircraftConfig ? all : matched).filter(item => (!ata || normalizedText(item.chapter)===ata) && (!query ||
       normalizedText([item.category, item.chapter, item.title, item.workScope].join(" ")).includes(query)));
     if(projectPicker&&query)items.sort((left,right)=>rank(left)-rank(right));
-    return { aircraftCode: filterAircraft ? code : "", fallback, items };
+    return { aircraftCode: filterAircraft ? code : "", fallback, items: aircraftConfig ? items.map(item=>({...item,aircraftScopeLabel:describeAircraftScope(item,aircraftConfig())})) : items };
   }
 
   function matchFrom(all, input, aircraftCode) {

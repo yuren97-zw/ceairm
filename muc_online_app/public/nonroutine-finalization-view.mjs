@@ -6,7 +6,7 @@ export function finalizationStatus(finalization){return channelLabels[finalizati
 export function initialFinalDraft(review){return {decision:{category:review.application.category,chapter:review.application.chapter,title:review.application.title,workScope:review.application.workScope,...(review.application.ruleBasedHours?{}:{recognizedHours:''})},reason:'',admissionDecision:'',sourceFactsReviewed:false};}
 export function renderFinalOriginal(review,escape){
   const app=review.application;
-  const fields=[['工作类别',app.category],['ATA 章节',app.chapter],['建议工时',app.requestedHours==null?(app.ruleBasedHours?'按规则计算':'未填写'):app.requestedHours+' 小时'],['工作标题',app.title],['工作描述',app.workScope]];
+  const fields=[['工作类别',app.category],['ATA 章节',app.chapter],['建议工时',app.requestedHours==null?(app.ruleBasedHours?'按规则计算':'未填写'):app.requestedHours+' 小时'],['工作标题',app.title],['工作描述',app.workScope],...(app.aircraftGroupName?[['提报机型组',app.aircraftGroupName]]:[])];
   return `<article class="nr-review-card"><div class="nr-final-head"><h4>原始提报信息</h4><span class="mw-status mw-status--good">已评审 · ${escape(review.submittedCount)}/12</span></div>
     <dl class="nr-final-original">${fields.map(([label,value])=>`<div><dt>${label}</dt><dd class="nr-scope">${escape(value||'—')}</dd></div>`).join('')}</dl></article>`;
 }
@@ -89,6 +89,7 @@ export function renderHourSummary(review,escape){
   return `<section class="nr-review-card"><h4>工时评议汇总</h4>${grouped.length&&review.application.requestedHours!=null?`<p class="mw-note">${hourCounts.get(Number(review.application.requestedHours))||0} 人与原建议工时一致</p>`:''}
     ${review.application.ruleBasedHours?'<p class="mw-note">工时按规则计算，个人建议详见评议明细。</p>':''}
     ${grouped.length||stats?`<dl class="nr-hour-summary">
+      ${review.application.aircraftGroupName?`<div><dt>提报机型组</dt><dd>${escape(review.application.aircraftGroupName)}</dd></div>`:""}
       <div><dt>原建议工时</dt><dd>${escape(showHours(review.application.requestedHours))} 小时</dd></div>
       ${stats?.median!=null?`<div><dt>${stats.mean!=null?'平均值':'去极值均值'}</dt><dd>${escape(showHours(stats.mean??stats.trimmedMean))} 小时</dd></div><div><dt>中位数</dt><dd>${escape(showHours(stats.median))} 小时</dd></div>`:''}
     </dl>`:''}

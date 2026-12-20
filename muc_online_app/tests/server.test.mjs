@@ -6713,7 +6713,8 @@ test('standard effective reference auto-refresh recomputes only unconfirmed proj
     assert.ok(!guardActions.some(a=>a.subtaskId===subtask));
     assert.equal(Number(db.prepare('select effective_hours from maintenance_nonroutine_assessments where subtask_id=?').get(subtask).effective_hours),3);
     const unfilteredActions=refreshMaintenanceStandardEffectiveReferences(login.payload.user);
-    assert.equal(unfilteredActions.find(action=>action.subtaskId===subtask)?.toVersion,4);
+    assert.ok(!unfilteredActions.some(action=>action.subtaskId===subtask), 'pausing the picker filter must not permit cross-aircraft refresh');
+    assert.equal(Number(db.prepare('select effective_hours from maintenance_nonroutine_assessments where subtask_id=?').get(subtask).effective_hours),3);
     // confirmed opportunity bound to V1 of another standard → never refreshed
     const {flight:confirmed}=await setupFlight('EFFECTIVE-REFRESH-CONFIRMED');
     publish('effective-refresh-std2',1,'单项工作','991','已确认引用验收标准','已确认引用验收范围',2,['A320'],'2026-01-01T00:00:00Z');
