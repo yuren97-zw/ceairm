@@ -15,6 +15,13 @@ function currentFacts(db,item,{readParticipants}={}){
   participants:assignments.map(row=>({personId:row.person_id,role:row.role})),assignments:assignments.map(row=>({id:row.id,personId:row.person_id,role:row.role}))};
 }
 export function readNonroutineSourceFacts(db,item,options={}){
+ const removal=db.prepare("select detail_json from maintenance_nonroutine_review_events where case_id=? and event_type='REPORT_SOURCE_WITHDRAWN' order by created_at,id limit 1").get(item.id);
+ if(removal){
+  const stored=JSON.parse(removal.detail_json);
+  if(!stored.facts||stored.token!==hash(stored.facts))return unavailable('撤销报工快照摘要不一致');
+  return {available:true,detached:true,changed:false,token:stored.token,baselineOrigin:'WITHDRAWN_REPORT_SNAPSHOT',
+   baseline:stored.facts,current:stored.facts,differences:[],participantsChanged:false,participantIdentityChanged:false};
+ }
  const current=currentFacts(db,item,options);if(!current)return unavailable('原机会或工作已不存在');
  let baseline,baselineOrigin='SUBMISSION_SNAPSHOT';
  try{

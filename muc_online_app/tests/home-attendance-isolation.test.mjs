@@ -38,11 +38,14 @@ test('home available count highlights only finite nonzero numbers',()=>{
 
 test('homepage and execution share opportunity metadata, status progress and navigation boundaries',()=>{
  const start=source.indexOf('function maintenanceExecuteHeaderHtml('),end=source.indexOf('\nfunction ',start+1);
- const c=vm.createContext({escapeHtml:String,maintenanceTitle:()=> '航班',maintenanceFlightPrimaryHtml:()=> '机号',maintenanceFlightSecondaryHtml:()=> '机位 时间 地点',maintenanceStatusBadge:(status,a,b,d,flight)=>`<span>${status}:${flight.reportProgress.marker}</span>`});
+ const c=vm.createContext({escapeHtml:String,maintenanceTitle:()=> '航班',maintenanceFlightMonthDay:()=> '12.14',maintenanceOpportunityTag:()=> '短停',maintenanceStatusBadge:(status,a,b,d,flight)=>`<span>${status}:${flight.reportProgress.marker}</span>`});
  vm.runInContext(source.slice(start,end)+'globalThis.header=maintenanceExecuteHeaderHtml;',c);
- const flight={id:'f1',status:'已提报',personalReportProgress:{allAssignedWorkComplete:true},reportProgress:{marker:'progress'},subtasks:[{}],nonroutineDraft:{items:[{}]},remark:'备注'};
+ const flight={id:'f1',aircraftNo:'B32R7',aircraftType:'32N',stand:'117',plannedArrival:'0800',plannedDeparture:'0940',flightNo:'MU2701#&',departureFlightNo:'MU2701#&',locationName:'青岛',status:'已提报',personalReportProgress:{allAssignedWorkComplete:true},reportProgress:{marker:'progress'},subtasks:[{}],nonroutineDraft:{items:[{}]},remark:'备注'};
  const home=c.header(flight,{home:true}),execute=c.header(flight,{});
- for(const html of [home,execute]){assert.match(html,/execute-flight-head-meta/);assert.match(html,/execute-personal-complete-check/);assert.match(html,/已提报:progress/);assert.match(html,/非例行 1 项/);assert.match(html,/草稿 1 项/);assert.match(html,/maintenance-remark-indicator/);}
+ for(const html of [home,execute]){
+   assert.match(html,/短停.*B32R7.*32N.*落 0800.*MU2701#&.*117.*起 0940.*MU2701#&.*青岛.*12\.14/s);
+   assert.doesNotMatch(html,/机位|落地|起飞/);
+   assert.match(html,/execute-flight-head-meta/);assert.match(html,/execute-personal-complete-check/);assert.match(html,/已提报:progress/);assert.match(html,/非例行 1 项/);assert.match(html,/草稿 1 项/);assert.match(html,/maintenance-remark-indicator/);}
  assert.match(home,/data-home-maint-goto="f1"/);assert.doesNotMatch(home,/data-maint-execute-toggle|data-maint-remark-view/);
  assert.match(execute,/data-maint-execute-toggle="f1"/);assert.match(execute,/data-maint-remark-view="f1"/);assert.doesNotMatch(execute,/data-home-maint-goto/);
 });

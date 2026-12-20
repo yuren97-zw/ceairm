@@ -24,31 +24,37 @@ create table if not exists maintenance_standard_import_attempts(
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const key=value=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase();
-const columns={category:['类别','非例行类别','工作类别'],chapter:['ATA','章节'],title:['工作名称','名称'],workScope:['工作范围','工作内容及范围','内容范围'],standardHours:['草稿工时','标准工时','参考工时','认定工时'],aircraftCodes:['适用机型','机型代码'],genericAircraft:['通用适用','通用机型'],standardId:['标准ID'],standardVersion:['标准版本']};
-export async function parseStandardImportFile(payload){
+const columns={category:['类别','非例行类别','工作类别'],chapter:['ATA','章节'],title:['标题','工作名称','名称'],workScope:['工作描述','工作范围','工作内容及范围','内容范围'],standardHours:['草稿工时','标准工时','参考工时','认定工时'],aircraftCodes:['适用机型','机型代码'],genericAircraft:['通用适用','通用机型'],standardId:['标准ID'],standardVersion:['标准版本']};
+export async function parseStandardImportFile(payload,{approved=false,aircraftEnabled=true}={}){
+ const fields=approved?{action:['操作','操作类型'],...columns}:columns;
  const {grid,...meta}=await parseMaintenanceImportGrid(payload),headers=grid[0].cells.map(value=>String(value??'').trim().replace(/\s/g,''));
  if(grid[0].formula)throw fail('标准表头不允许公式');const indexes={};
- for(const [field,aliases]of Object.entries(columns)){
+ for(const [field,aliases]of Object.entries(fields)){
   const found=headers.map((header,index)=>header===field||aliases.includes(header)?index:-1).filter(index=>index>=0);
   if(found.length>1)throw fail(`标准文件存在重复列：${aliases[0]}`);indexes[field]=found[0]??-1;
  }
- if(['category','chapter','title','workScope','standardHours','aircraftCodes','genericAircraft'].some(field=>indexes[field]<0))throw fail('标准文件须含类别、ATA、工作名称、工作范围、草稿工时、适用机型及通用适用列');
+ if((approved?['action','chapter','title']:['category','chapter','title','workScope','standardHours',...(aircraftEnabled?['aircraftCodes','genericAircraft']:[])]).some(field=>indexes[field]<0))throw fail(approved?'已审定清单须含操作、ATA和标题列':'标准文件须含类别、ATA、工作名称、工作范围、草稿工时、适用机型及通用适用列');
  if(headers.some((header,index)=>header&&!Object.values(indexes).includes(index)))throw fail('标准文件含未支持列；维修机会、人员、比例、准入和发布不能通过本入口导入');
  return {...meta,rows:grid.slice(1).map(row=>{
   const values=Object.fromEntries(Object.entries(indexes).map(([field,index])=>[field,index<0?'':row.cells[index]??'']));
   return {...values,rowNumber:row.rowNumber,sourceCells:row.cells.map(value=>value??''),sourceError:row.formula||row.cells.some(value=>/^[\s]*[=+@]|^[\s]*-\s*[A-Za-z]/.test(value||''))?'本行含公式，请改为纯文字':null};
  })};
 }
-function input(raw){
+export function importedStandardDefinition(raw,{aircraftEnabled=true}={}){
  if(raw.sourceError)throw fail(raw.sourceError);
- const generic=key(raw.genericAircraft),mapping={是:true,通用:true,TRUE:true,'1':true,否:false,非通用:false,FALSE:false,'0':false};
- if(!Object.hasOwn(mapping,generic))throw fail('通用适用须明确填写是或否');
- const definition=normalizeMaintenanceStandardDefinition({category:raw.category,chapter:raw.chapter,title:raw.title,workScope:raw.workScope,standardHours:raw.standardHours,aircraftCodes:String(raw.aircraftCodes).split(/[,，、;；\s]+/).filter(Boolean),genericAircraft:mapping[generic]});
+ const generic=key(raw.genericAircraft),mapping={是:true,通用:true,不区分机型:true,TRUE:true,'1':true,否:false,非通用:false,FALSE:false,'0':false};
+ if(aircraftEnabled&&!Object.hasOwn(mapping,generic))throw fail('通用适用须明确填写是或否');
+ const definition=normalizeMaintenanceStandardDefinition({category:raw.category,chapter:raw.chapter,title:raw.title,workScope:raw.workScope,standardHours:raw.standardHours,aircraftCodes:aircraftEnabled?String(raw.aircraftCodes).split(/[,，、;；\s]+/).filter(Boolean):[],genericAircraft:aircraftEnabled?mapping[generic]:false},{allowUnspecifiedAircraft:!aircraftEnabled});
+ if(!aircraftEnabled){delete definition.aircraftCodes;delete definition.genericAircraft;}
+ return definition;
+}
+function input(raw,aircraftEnabled){
+ const definition=importedStandardDefinition(raw,{aircraftEnabled});
  const standardId=String(raw.standardId||'').trim(),version=String(raw.standardVersion||'').trim();
  if(standardId.length>128||Boolean(standardId)!==Boolean(version)||version&&!/^[1-9]\d*$/.test(version))throw fail('更新草稿须同时填写准确标准ID及正整数版本；新增两列均留空');
  return {definition,standardId,version:version?Number(version):null};
 }
-export function createStandardImport({db,transaction,can,clock,randomId,versionUnderReview=()=>null,referenceSnapshot=()=>null}){
+export function createStandardImport({db,transaction,can,clock,randomId,versionUnderReview=()=>null,referenceSnapshot=()=>null,aircraftEnabled=true}){
  const authorize=user=>{if(!can(user,'maintenance.standard.manage'))throw fail('当前账户没有全维修范围标准管理权限',403);};
  function batch(id,user){authorize(user);const row=db.prepare('select * from maintenance_standard_import_batches where id=? and created_by=?').get(id,user.id);if(!row)throw fail('未找到本账户的标准导入批次',404);return row;}
  // All projections are evaluated from current catalog facts; clients cannot approve definitions or effective values.
@@ -61,7 +67,7 @@ export function createStandardImport({db,transaction,can,clock,randomId,versionU
   const raw=JSON.parse(row.original_json),prior=facts.sources.get(row.source_key),rowNumber=Number(row.row_number);
   if(prior)return {rowNumber,status:'ALREADY_IMPORTED',title:raw.title,receipt:{standardId:prior.standard_id,versionId:prior.version_id,action:prior.action}};
   try{
-   const {definition,standardId,version}=input(raw);let target=null;
+   const {definition,standardId,version}=input(raw,aircraftEnabled);let target=null;
    if(standardId){const selected=facts.catalog.find(item=>item.standard_id===standardId&&Number(item.version)===version);if(!selected||selected.parent_status==='DISABLED'||selected.status!=='DRAFT'||selected.review_final_id||selected.admission_decision!=='PENDING'||selected.published_at||versionUnderReview(selected.id))throw fail('指定版本不是可编辑的未发布草稿；已发布标准须由终审权限发起新版本评议');const usage=standardUsage(facts.references,'byVersion',selected.id);if(!usage.available||usage.workItems>0)throw fail('指定草稿引用量未核实或已有工作引用，不能批量修改');target={standardId,versionId:selected.id,revision:Number(selected.parent_revision),version};}
    const duplicates=[];
    for(const stored of facts.catalog){
@@ -91,7 +97,7 @@ export function createStandardImport({db,transaction,can,clock,randomId,versionU
   if(Number(current.revision)!==payload.revision)throw fail('标准导入批次已变化，请重新读取',409);
   const rows=db.prepare('select * from maintenance_standard_import_rows where batch_id=? order by row_number').all(id),facts=context(rows),results=[];
   // This original transaction writes only standards and provenance, never work references.
-  const management=createStandardManagement({db,transaction:fn=>fn(),can,clock,randomId,versionUnderReview,referenceSnapshot:()=>facts.references});
+  const management=createStandardManagement({db,transaction:fn=>fn(),can,clock,randomId,versionUnderReview,aircraftEnabled,referenceSnapshot:()=>facts.references});
   for(const [index,confirmation]of selected.entries()){
    const row=rows.find(item=>Number(item.row_number)===confirmation.rowNumber);if(!row){results.push({rowNumber:confirmation.rowNumber,status:'FAILED',reason:'来源行不存在'});continue;}
    const existing=facts.sources.get(row.source_key);if(existing){results.push({rowNumber:confirmation.rowNumber,status:'ALREADY_IMPORTED',standardId:existing.standard_id,versionId:existing.version_id});continue;}

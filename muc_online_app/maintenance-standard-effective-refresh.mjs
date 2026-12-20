@@ -24,7 +24,7 @@ create index if not exists maintenance_standard_effective_refresh_flight on main
 
 const identityFields=['category','chapter','title','workScope'];
 
-export function createStandardEffectiveRefresh({db,clock,randomId,publishedStandards,aircraftCodeOf=code=>String(code||'').trim().toUpperCase()}){
+export function createStandardEffectiveRefresh({db,clock,randomId,publishedStandards,aircraftEnabled=true,aircraftCodeOf=code=>String(code||'').trim().toUpperCase()}){
   const refresh=function refresh(user,reason='新版标准生效且适用，未确认当前有效引用按原比例自动更新'){
     const targets=new Map(publishedStandards().map(standard=>[String(standard.id),standard]));
     const rows=db.prepare(`select a.subtask_id,a.flight_id,a.standard_json,a.effective_hours,s.status as subtask_status,s.standard_hours as subtask_standard_hours,f.status as flight_status,f.aircraft_type
@@ -43,7 +43,7 @@ export function createStandardEffectiveRefresh({db,clock,randomId,publishedStand
       if(Number(bound.standardHours)===Number(target.standardHours))continue;
       // 适用条件核实：机型（通用机型或精确命中）
       const code=aircraftCodeOf(row.aircraft_type);
-      if(!(target.genericAircraft===true||Array.isArray(target.aircraftCodes)&&target.aircraftCodes.map(aircraftCodeOf).includes(code)))continue;
+      if(aircraftEnabled&&!(target.genericAircraft===true||Array.isArray(target.aircraftCodes)&&target.aircraftCodes.map(aircraftCodeOf).includes(code)))continue;
       // 机会/单项未确认（已确认、已结算一律不动，走独立更正）
       if(row.subtask_status==='已确认'||row.flight_status==='已确认')continue;
       // 幂等：同一目标版本只刷新一次（唯一键兜底并发）

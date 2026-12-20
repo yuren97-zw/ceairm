@@ -48,7 +48,19 @@
     .login-audit-filters{display:flex;flex-wrap:wrap;gap:12px;align-items:end;margin:16px 0}.login-audit-filters label{display:grid;gap:6px;min-width:0}.login-audit-table{width:100%;border-collapse:collapse}.login-audit-table th,.login-audit-table td{text-align:left;padding:10px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.login-audit-pager{display:flex;align-items:center;justify-content:flex-end;gap:12px;margin-top:16px}
     @media(max-width:600px){.login-audit-filters label{flex:1 1 130px}.login-audit-filters input{width:100%;min-width:0;box-sizing:border-box}.login-audit-table,.login-audit-table tbody,.login-audit-table tr,.login-audit-table td{display:block}.login-audit-table thead{display:none}.login-audit-table tr{padding:8px;border:1px solid var(--line);border-radius:6px;margin-bottom:10px}.login-audit-table td{display:grid;grid-template-columns:80px minmax(0,1fr);gap:8px;border:0;padding:5px}.login-audit-table td:before{content:attr(data-label);color:var(--muted)}.login-audit-pager{justify-content:center;gap:8px}}
 .permission-help{display:grid;gap:4px;min-width:0;overflow-wrap:anywhere}.permission-help strong{font-size:13px;font-weight:600}.permission-help small{font-size:12px;line-height:1.55;color:var(--muted)}.permission-help code{font-size:11px;color:var(--muted);overflow-wrap:anywhere}.rbac-permission-groups .check-option{align-items:flex-start!important}.rbac-permission-groups .check-option input{flex-shrink:0;margin-top:3px}.permission-directory{border:1px solid var(--line);border-radius:8px;padding:10px}.permission-directory summary{cursor:pointer;font-weight:600}.permission-directory-item{padding:9px 0;border-bottom:1px solid var(--line)}@media(max-width:520px){.rbac-permission-groups .check-grid{grid-template-columns:1fr}}
-</style>
+    .perf-panel{display:grid;gap:12px;grid-template-columns:minmax(0,1fr);padding:12px;color:#34495e;overflow-wrap:anywhere}
+    .perf-panel p{margin:4px 0;font-size:13px}
+    .perf-panel summary{cursor:pointer;padding:8px 0;font-size:14px}
+    .perf-line,.perf-notices{border-bottom:1px solid #e1e8ee}
+    .perf-notices,.perf-panel [role=status]{color:#9a5300}
+    .perf-tools,.perf-total{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+    .perf-total{justify-content:space-between}
+    .perf-total b,.perf-line b{color:#087568}
+    .perf-tools input{width:146px}
+    .perf-panel input,.perf-panel textarea{min-width:0;max-width:100%}
+    .perf-panel [role=status]:empty{display:none}
+    @media(max-width:480px){.perf-panel{padding:5px;gap:8px}.perf-tools strong{width:100%}.perf-tools .chip{padding:5px 8px}}
+  </style>
 	  <style>
 	    body.app-booting,body.app-locked{padding-bottom:0!important}
 	    body.app-booting .top-tabs,body.app-booting .page,body.app-booting #pager,body.app-booting #loginPage{display:none!important}
@@ -749,13 +761,13 @@
     #maintenanceTaskDialogBody #maintDate::-webkit-date-and-time-value{min-width:0;text-align:left}
     #maintenanceTaskDialogBody #maintDate::-webkit-calendar-picker-indicator{flex:0 0 auto;margin:0;padding:0}
     .maintenance-panel{display:grid;gap:14px;min-width:0;max-width:100%;overflow:visible}
-    .maintenance-dispatch-actions{position:relative;z-index:4;display:grid;grid-template-columns:minmax(238px,268px) minmax(112px,138px) minmax(120px,1fr) auto auto auto;align-items:center;gap:6px;min-width:0;padding:2px 0 4px;overflow:visible}
+    .maintenance-dispatch-actions{position:relative;z-index:4;display:grid;grid-template-columns:minmax(238px,268px) minmax(112px,138px) minmax(120px,1fr) auto auto;align-items:center;gap:6px;min-width:0;padding:2px 0 0;overflow:visible}
     .maintenance-dispatch-actions:has(.maintenance-opportunity-menu[open]){z-index:100}
     .maintenance-dispatch-filters,.maintenance-dispatch-actions>.actions{display:contents}
     .maintenance-dispatch-filters>select,.maintenance-dispatch-filters>.search{height:36px;min-width:0;margin:0;border:1px solid var(--line);border-radius:11px;background:#fff;color:var(--ink);font:inherit}
     .maintenance-dispatch-filters>select{padding:0 30px 0 10px;font-size:12px}
     .maintenance-dispatch-filters>.search{padding:0 11px;font-size:12px}
-    .maintenance-dispatch-actions .btn{height:36px;min-width:0;margin:0;padding-inline:11px;white-space:nowrap;font-size:12px}
+    .maintenance-dispatch-actions .btn{height:36px;min-width:68px;margin:0;padding-inline:11px;white-space:nowrap;font-size:12px}
     .maintenance-date-filter{display:flex;align-items:center;gap:5px;min-width:0;color:var(--muted);font-size:12px;white-space:nowrap;cursor:pointer}
     .maintenance-date-inputs{display:grid;grid-template-columns:minmax(0,1fr) auto minmax(0,1fr);align-items:center;gap:3px;min-width:0;flex:1}
     .maintenance-date-inputs>span{color:#8A98A6;text-align:center}
@@ -1397,34 +1409,25 @@
     .maintenance-archive-delete-actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
     .maintenance-archive-delete-actions .btn{width:100%;min-width:0}
     @media(max-width:1000px){
-      .maintenance-dispatch-actions{grid-template-columns:minmax(222px,240px) minmax(108px,125px) minmax(92px,1fr) auto auto auto;gap:5px}
+      .maintenance-dispatch-actions{grid-template-columns:minmax(222px,240px) minmax(108px,125px) minmax(92px,1fr) auto auto;gap:5px}
       .maintenance-dispatch-actions .btn{padding-inline:9px;font-size:11px}
     }
     @media(max-width:680px){
       .maintenance-tabs{gap:6px;padding-bottom:2px}
       .maintenance-panel{gap:10px}
-      .maintenance-dispatch-actions{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:6px;padding-top:0}
-      .maintenance-dispatch-filters{display:contents}
-      .maintenance-dispatch-actions>.actions{display:flex;grid-column:2/5;grid-row:2;gap:6px}
-      .maintenance-date-filter{grid-column:1/4;grid-row:1;justify-content:space-between}
-      .maintenance-date-inputs{flex:1}
-      .maintenance-opportunity-menu{grid-column:4;grid-row:1;min-width:122px}
-      .maintenance-dispatch-filters>select,.maintenance-dispatch-filters>.search,.maintenance-opportunity-menu{width:100%}
-      .maintenance-dispatch-filters>.search{grid-column:1;grid-row:2}
-      .maintenance-dispatch-actions .btn{min-width:0;padding-inline:9px}
-      .maintenance-opportunity-options{left:auto;right:0}
-      .maintenance-opportunity-menu>summary{overflow:visible;text-overflow:clip}
-    }
-    @media(max-width:479px){
-      .maintenance-dispatch-actions{grid-template-columns:repeat(3,minmax(0,1fr))}
-      .maintenance-date-filter{grid-column:1/-1;grid-row:1}
-      .maintenance-opportunity-menu{grid-column:1;grid-row:2;min-width:0}
-      .maintenance-dispatch-filters>.search{grid-column:2/4;grid-row:2}
-      .maintenance-dispatch-actions>.actions{display:grid;grid-column:1/-1;grid-row:3;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
-      .maintenance-dispatch-actions .btn{width:100%;padding-inline:3px;font-size:10px}
-      .maintenance-opportunity-options{left:0;right:auto}
     }
     @media(max-width:760px){
+      .maintenance-dispatch-actions{grid-template-columns:clamp(88px,24vw,115px) minmax(0,1fr) auto;gap:6px;padding:0}
+      .maintenance-date-filter{grid-area:1/1/2/3}
+      .maintenance-date-inputs input{font-size:13px}
+      .maintenance-opportunity-menu{grid-area:2/1/3/2}
+      .maintenance-opportunity-menu>summary{padding:0 22px 0 7px}
+      .maintenance-dispatch-filters>.search{grid-area:2/2/3/3;width:100%;font-size:13px;padding-inline:8px}
+      .maintenance-dispatch-actions .btn{width:clamp(54px,16vw,80px);min-width:0;padding:0;font-size:13px}
+      .maintenance-dispatch-actions [data-maint-import]{grid-area:1/3/2/4}
+      .maintenance-dispatch-actions [data-maint-create-flight]{grid-area:2/3/3/4}
+      .maintenance-dispatch-actions:not(:has([data-maint-import])) .maintenance-date-filter{grid-column-end:4}
+      .maintenance-dispatch-actions:not(:has([data-maint-create-flight])) .search{grid-column-end:4}
       .maintenance-review-roles{grid-template-columns:1fr}
       .maintenance-review-role.active{grid-column:auto}
       .maintenance-review-candidates{grid-template-columns:1fr}
@@ -1433,10 +1436,7 @@
     }
     @media(max-width:520px){
       .maintenance-tabs{margin-bottom:4px}
-      .maintenance-dispatch-actions{width:100%;max-width:100%;padding-top:4px;box-sizing:border-box}
-      .maintenance-date-filter{display:grid;grid-template-columns:max-content minmax(0,1fr);width:100%;max-width:100%;gap:4px;overflow:hidden;box-sizing:border-box}
-      .maintenance-date-inputs{display:grid;grid-template-columns:minmax(0,1fr) 8px minmax(0,1fr);width:100%;max-width:100%;gap:1px;overflow:hidden;box-sizing:border-box}
-      .maintenance-date-filter input{width:100%;max-width:100%;min-width:0;min-inline-size:0;padding-inline:3px;overflow:hidden;-webkit-appearance:none;appearance:none}
+      .maintenance-date-filter input{min-inline-size:0;-webkit-appearance:none;appearance:none}
       .maintenance-date-filter input::-webkit-date-and-time-value{min-width:0;text-align:left}
       .maintenance-date-filter input::-webkit-calendar-picker-indicator{flex:0 0 auto;width:14px;margin:0;padding:0}
       #maintenanceTaskDialogBody .maintenance-flight-date-field{overflow:hidden}
@@ -1896,6 +1896,7 @@
 <!-- Local viewer resources; no third-party preview service. -->
 <link rel="stylesheet" href="/attachment-viewer.css?v=20261012-1">
 <link rel="stylesheet" href="/attendance.css?v=1">
+<link rel="stylesheet" href="/maintenance-workspace.css?v=20261217-hours">
 <style id="v16-home-nav">
   /* ===== V16 首页（A+B融合版：独立模块边界 + 扁平 + 小圆角） ===== */
   .home-wrap{display:flex;flex-direction:column;max-width:720px;margin:0 auto;padding:8px 8px 16px;min-width:0}
@@ -2136,6 +2137,36 @@
     .maintenance-standard-candidate span{display:block;min-width:0}
     .maintenance-standard-candidate small{display:block;margin:6px 0}
     .maintenance-standard-scope{white-space:pre-wrap;display:block}
+    .reviewed-picker>.maintenance-standard-picker-body.dialog-body{display:flex;flex-direction:column;height:min(740px,88dvh);overflow:hidden}
+    .reviewed-picker .dialog-head,.reviewed-picker .form-actions{position:static;flex:none;margin:0}
+    .reviewed-picker .maintenance-standard-browser-tools{display:grid;grid-template-columns:minmax(0,1fr) minmax(126px,26%) minmax(98px,18%);gap:6px 10px}
+    .reviewed-picker .maintenance-standard-browser-tools label{min-width:0}
+    .reviewed-picker .maintenance-standard-browser-tools :is(input,select){font-size:16px;min-width:0;height:40px;padding:6px 10px}
+    .reviewed-picker .maintenance-standard-browser-tools p{grid-column:1/-1}
+    .reviewed-picker p:empty{display:none}
+    .reviewed-picker .maintenance-standard-source-actions{padding:5px 0 10px}
+    .reviewed-picker .maintenance-standard-candidates{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+    .reviewed-picker .maintenance-standard-candidates[inert]{opacity:.55}
+    .reviewed-picker .reviewed-row{padding:11px 9px;margin:0;line-height:1.45;border-radius:8px;font-size:15px}
+    .reviewed-row>input{flex:none;margin:4px 0 0;width:17px;height:17px;accent-color:var(--primary,#086684)}
+    .reviewed-row .reviewed-content{flex:1}
+    .reviewed-row .reviewed-meta{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-top:4px;color:var(--muted,#60728a);font-size:13px}
+    .reviewed-meta b{color:var(--primary,#086684);font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}
+    .reviewed-row .maintenance-standard-scope{display:none;margin-top:8px;padding-top:8px;border-top:1px solid #cfe2ed;font-size:14px;font-weight:400}
+    .reviewed-row .maintenance-standard-scope b{display:block;font-size:12px;margin-bottom:4px}
+    .reviewed-row:has(input:checked){background:#edf7ff;box-shadow:inset 0 0 0 1px #98c9ec;color:#163c56}
+    .reviewed-row.expanded input:checked+.reviewed-content .maintenance-standard-scope{display:block}
+    .reviewed-picker .reviewed-row.expanded{box-shadow:inset 0 0 0 1.5px #418bb3}
+    .reviewed-picker .form-actions{display:flex;flex-wrap:nowrap;gap:6px;align-items:center}
+    .reviewed-picker .form-actions button.btn{width:auto;min-width:0;padding-inline:10px;font-size:14px}
+    .reviewed-picker [data-picked-only]{margin-right:auto}
+    .reviewed-picker [data-picked-only][aria-pressed=true]{background:#edf7ff;color:#086684}
+    @media(max-width:600px){
+      .reviewed-picker .maintenance-standard-browser-tools{grid-template-columns:minmax(0,3fr) minmax(0,2fr)}
+      .reviewed-picker .maintenance-standard-browser-tools label:first-child{grid-column:1/-1}
+      .reviewed-picker .dialog-head h2{font-size:17px}
+    }
+    @media(max-height:480px){.reviewed-picker>.maintenance-standard-picker-body.dialog-body{height:auto;display:block;overflow:auto}.reviewed-picker .form-actions{position:sticky}}
     @media(max-width:680px){
       #maintenanceTaskDialog[data-maintenance-light-dismiss],.maintenance-standard-picker{
         width:96vw;max-width:96vw;max-height:92vh;max-height:92dvh;
@@ -2145,16 +2176,118 @@
       }
       #maintenanceTaskDialog[data-maintenance-light-dismiss] .dialog-head,.maintenance-standard-picker .dialog-head{top:-12px}
       #maintenanceTaskDialog[data-maintenance-light-dismiss] .form-actions,.maintenance-standard-picker .form-actions{bottom:-12px}
-      .maintenance-standard-browser .form-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px}
+      .maintenance-standard-browser:not(.reviewed-picker) .form-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:8px}
       .maintenance-standard-browser [data-standard-unlisted]{grid-column:1/-1}
-      .maintenance-standard-browser .form-actions>button{width:100%;min-width:0;white-space:normal}
+      .maintenance-standard-browser:not(.reviewed-picker) .form-actions>button{width:100%;min-width:0;white-space:normal}
       .maintenance-standard-picker input,.maintenance-standard-picker select,.maintenance-standard-picker textarea{font-size:16px}
     }
 
     /* 分页条每页条数下拉：字号对齐页码按钮（规则需晚置以覆盖早前作用域） */
     .pager .pager-left label.pager-text #pageSizeSelect{font-size:12px;height:24px;line-height:24px}
     @media(max-width:520px){.pager .pager-left label.pager-text #pageSizeSelect{font-size:11px;height:22px;line-height:22px}}
-</style>
+
+    .execute-opportunity-header{display:flex;align-items:center;min-width:0;container-type:inline-size}
+    .execute-opportunity-header .execute-flight-toggle{display:flex;align-items:center;flex-wrap:wrap;gap:4px 8px}
+    .execute-opportunity-header .execute-flight-head-meta{margin-left:auto}
+    .execute-opportunity-header .maintenance-remark-indicator{position:relative;inset:auto;transform:none;flex:none;width:28px}
+    .execute-opportunity-rows{grid-template-columns:max-content minmax(0,1fr);align-items:start;gap:4px 10px;max-width:100%}
+    .execute-opportunity-rows .execute-tag-box{display:flex;align-items:center;align-self:start}
+    .execute-opportunity-rows .execute-tag-box>span{display:inline-flex;justify-content:center;align-items:center;width:100%;height:21px}
+    .execute-opportunity-rows .execute-opportunity-line{display:flex;flex-wrap:wrap;align-items:center;gap:3px 9px;line-height:1.2;min-height:21px}
+    .execute-opportunity-line .maintenance-flight-primary{display:flex;align-items:center;gap:4px}
+    .execute-opportunity-line .maintenance-flight-no{white-space:normal;overflow-wrap:anywhere;max-width:100%}
+    .maintenance-work-report-dialog[data-routine-report]{overscroll-behavior:none}
+    .maintenance-work-report-dialog[data-routine-report]::backdrop{touch-action:none}
+    .maintenance-work-report-dialog[data-routine-report] .maintenance-people-picker{max-height:min(50dvh,460px);overscroll-behavior:contain}
+    @container (max-width:500px){
+      .execute-opportunity-header .execute-flight-toggle{gap:4px}
+      .execute-opportunity-rows{column-gap:5px}
+      .execute-opportunity-rows .execute-opportunity-line{column-gap:6px}
+      .execute-opportunity-line .maintenance-flight-primary{gap:3px}
+      .execute-opportunity-header .execute-flight-head-meta{flex-direction:column;align-items:stretch;gap:4px}
+      .execute-opportunity-header .execute-subtask-count{justify-content:center}
+    }
+    @container (max-width:319px){
+      .execute-opportunity-header .execute-flight-head-meta{flex-direction:row;max-width:100%}
+    }
+
+    .maintenance-personal-metrics .personal-metric-card{align-content:start;gap:6px;container-type:inline-size}
+    .personal-metric-main-action strong{flex-wrap:wrap;row-gap:2px;overflow-wrap:anywhere;white-space:normal}
+    .personal-metric-main-action strong:not([data-digits="1"],[data-digits="2"],[data-digits="3"],[data-digits="4"]){font-size:clamp(15px,17cqi,30px)}
+    .personal-month-progress{flex-wrap:wrap;display:flex;align-items:center;gap:12px;background:#fff;border:1px solid #E1E8EE;border-radius:6px;padding:8px 14px;color:#52657A;font-size:14px}
+    .personal-month-progress>div{flex:1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));min-width:min(230px,100%)}
+    .personal-month-progress [data-progress="POSTED"] b{color:#14815b}
+    .personal-month-progress [data-progress="ACTIVE"] b{color:#2563eb}
+    .personal-month-progress button{display:flex;align-items:center;justify-content:center;gap:6px;flex-wrap:wrap;padding:0;min-height:30px;border:0;background:none;font:inherit;font-size:13px;color:inherit;cursor:pointer}
+    .personal-month-progress button+button{border-left:1px solid #E7EDF2}
+    .personal-month-progress b{color:#0F6B7D;font-size:16px}
+    .personal-month-progress button:disabled{cursor:default;opacity:.65}
+    .personal-month-progress button:enabled:hover{background:#F7FAFB}
+    .maintenance-detail-work-items .personal-progress-item>div{flex-direction:column;align-items:start;overflow-wrap:anywhere}
+    .maintenance-detail-work-items .personal-progress-item>div:last-child{align-items:end;max-width:40vw}
+    .personal-progress-item b{white-space:normal}
+    @media(max-width:660px){
+      .maintenance-personal-metrics .personal-metric-card{padding:9px 7px;min-height:112px}
+      .personal-metric-card .personal-metric-main-action strong{font-size:min(23px,22cqi);gap:3px}
+      .personal-month-progress>div{flex-basis:100%}.personal-month-progress>strong{margin-right:auto}.personal-month-progress{display:flex;gap:6px;padding:9px 5px;font-size:13px}
+      .personal-month-progress>strong{padding-left:4px}
+      .personal-month-progress button{font-size:11px;gap:3px}
+      .personal-month-progress b{font-size:13px}
+    }
+    @media(max-width:365px){
+      .maintenance-personal-metrics .personal-metric-card{padding-inline:4px}
+      .maintenance-personal-metrics .personal-metric-card>span{font-size:11px}
+    }
+
+    .maintenance-panel:has(> .maintenance-dispatch-counts){row-gap:4px}
+    .maintenance-dispatch-counts{display:flex;align-items:center;flex-wrap:wrap;gap:1px 12px;line-height:16px;font-size:13px;color:#52657A;font-variant-numeric:tabular-nums}
+    .maintenance-dispatch-counts b{color:#0F6B7D;font-size:14px;margin-left:4px}
+    .maintenance-dispatch-counts>*{display:inline-flex;align-items:center;flex:none;white-space:nowrap}
+    .maintenance-dispatch-counts strong:not(:only-child){border-right:1px solid #D5E1E9;padding-right:13px;color:#213B4B}
+    @media(max-width:760px){
+      .maintenance-dispatch-counts{font-size:12px}
+      .maintenance-dispatch-counts b{font-size:13px;margin-left:3px}
+      .maintenance-dispatch-counts strong:not(:only-child){padding-right:10px}
+    }
+    @media(max-width:365px){
+      .maintenance-dispatch-actions{gap:5px;grid-template-columns:85px minmax(0,1fr) auto}
+      .maintenance-dispatch-actions .btn{width:51px}
+      .maintenance-date-filter input{padding-inline:3px;font-size:12px}
+      .maintenance-dispatch-filters>.search{font-size:12px;padding-inline:5px}
+      .maintenance-opportunity-menu>summary{font-size:11px}
+      .maintenance-dispatch-counts{column-gap:9px;font-size:11px}
+      .maintenance-dispatch-counts strong:not(:only-child){padding-right:6px}
+    }
+
+    .maintenance-data-dashboard{--metric-ink:#354962}
+    .maintenance-data-dashboard [data-hour-kind="routine"]{--metric-ink:#205FB4}
+    .maintenance-data-dashboard [data-hour-kind="nonroutine"]{--metric-ink:#087366}
+    .maintenance-data-dashboard .personal-metric-card>span,
+    .maintenance-data-dashboard .personal-metric-main-action strong,
+    .maintenance-data-dashboard .maintenance-card-kicker,
+    .maintenance-data-dashboard .maintenance-comparison-main strong,
+    .maintenance-data-dashboard .maintenance-comparison-main strong b,
+    .weight-line b{color:var(--metric-ink)}
+    .maintenance-comparison-grid{container-type:inline-size}
+    .maintenance-comparison-grid .maintenance-comparison-card{align-content:start;background:white;border-radius:6px;box-shadow:none;text-align:left;font-family:inherit;font-variant-numeric:tabular-nums}
+    .maintenance-comparison-card[data-weight-info]{cursor:pointer}
+    .maintenance-comparison-card[data-weight-info]:is(:hover,:focus-visible){border-color:var(--metric-ink)}
+    .weight-line{display:flex;gap:4px;flex-wrap:wrap;align-items:baseline;color:#586C80;font-size:13px;line-height:1.4}
+    .weight-line b{white-space:nowrap}
+    .weight-short-unit{display:none}
+    @container(max-width:640px){
+      .maintenance-comparison-grid .maintenance-comparison-card{padding:9px 7px}
+      .maintenance-card-kicker>span{display:block;font-size:11px;font-weight:500;color:#52657A}
+      .weight-line{font-size:11px;justify-content:space-between;gap:1px}
+      .weight-members{display:none}
+    }
+    @container(max-width:350px){
+      .maintenance-comparison-grid .maintenance-comparison-card{padding:8px 4px}
+      .weight-line{font-size:10px}
+      .weight-short-unit{display:inline}
+      .weight-long-unit{display:none}
+    }
+  </style>
 </head>
 <body class="app-booting">
   <section id="loginPage" class="login-page">
@@ -2219,7 +2352,8 @@
       <div id="homeAttendanceMetrics" class="home-module-metrics"></div>
       <button class="home-module-arrow" type="button" data-home-nav="attendancePage" aria-label="进入考勤管理">›</button>
     </section>
-    <section id="homeMaintenanceModule" class="home-module">
+    <button hidden type="button" class="btn secondary" id="homePerformance">绩效管理 · 工时账期</button>
+    <section id="homeMaintenanceModule"  class="home-module">
       <button class="home-module-title" type="button" data-home-nav="maintenancePage">维修</button>
       <span class="home-module-divider" aria-hidden="true"></span>
       <button id="homeMaintenanceToggle" class="home-maint-toggle" type="button" aria-expanded="false" aria-controls="homeMaintenanceList">
@@ -2322,7 +2456,7 @@
   <script src="config.js"></script>
   <script src="flight-sync-status.js?v=20261214-1"></script>
   <script src="import-workspace.js?v=20260904-2"></script>
-  <script src="app.js?v=20261213-flight-plan-update"></script>
+  <script src="app.js?v=20261220-month-nav"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

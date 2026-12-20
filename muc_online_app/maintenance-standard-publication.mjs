@@ -40,23 +40,24 @@ create table if not exists maintenance_standard_publications(
 );`;
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const definition=row=>normalizeMaintenanceStandardDefinition({category:row.category,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),aircraftCodes:JSON.parse(row.aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1});
+const definition=(row,options)=>normalizeMaintenanceStandardDefinition({category:row.category,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),aircraftCodes:JSON.parse(row.aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1},options);
 const requiredText=(value,label,max)=>{if(typeof value!=='string'||!value.trim()||value.trim().length>max)throw fail(`${label}须明确填写且不超过${max}字`);return value.trim();};
 // Authority and applicability approval come from server-owned policy, never request booleans.
 // The domain does not assign roles or publish automatically; callers must provide current business authority.
-export function createStandardPublication({db,transaction,can,clock,randomId,approveApplicability=()=>null,previewApplicability=()=>({ready:false,reason:'权威机型核验尚未配置。'})}){
+export function createStandardPublication({db,transaction,can,clock,randomId,aircraftEnabled=true,approveApplicability=()=>null,previewApplicability=()=>({ready:false,reason:'权威机型核验尚未配置。'})}){
+  const validation={allowUnspecifiedAircraft:!aircraftEnabled};
   const authorize=user=>{if(!can(user,'maintenance.standard.publish'))throw fail('当前账户没有独立标准准入及发布授权',403);};
   function standard(id){const row=db.prepare('select * from maintenance_standards where id=?').get(id);if(!row)throw fail('未找到标准',404);return row;}
   function source(standardId,versionId){
     const version=db.prepare('select * from maintenance_standard_versions where id=? and standard_id=?').get(versionId,standardId);
     if(!version)throw fail('未找到本标准对应版本',404);
-    const work=workStandardPublicationSource(db,standardId,version);if(work)return work;
+    const work=workStandardPublicationSource(db,standardId,version,validation);if(work)return work;
     const final=version.review_final_id&&db.prepare('select * from maintenance_standard_review_finals where id=? and version_id=?').get(version.review_final_id,versionId);
     const item=final&&db.prepare('select * from maintenance_standard_review_cases where id=? and version_id=? and standard_id=?').get(final.case_id,versionId,standardId);
     if(!final||!item||item.state!=='FINALIZED')throw fail('只有独立12人评议终审锁定的版本可办理准入',409);
     const decision=JSON.parse(final.decision_json),aircraft=JSON.parse(final.aircraft_json);
-    const values=normalizeMaintenanceStandardDefinition({category:decision.category,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:decision.recognizedHours,...aircraft});
-    if(final.input_digest!==hash({decision,admissionDecision:final.admission_decision,reason:final.reason})||JSON.stringify(values)!==JSON.stringify(definition(version))||JSON.stringify(aircraft)!==item.aircraft_json)throw fail('版本定义或终审来源不一致，请核对，不允许发布',409);
+    const values=normalizeMaintenanceStandardDefinition({category:decision.category,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:decision.recognizedHours,...aircraft},validation);
+    if(final.input_digest!==hash({decision,admissionDecision:final.admission_decision,reason:final.reason})||JSON.stringify(values)!==JSON.stringify(definition(version,validation))||JSON.stringify(aircraft)!==item.aircraft_json)throw fail('版本定义或终审来源不一致，请核对，不允许发布',409);
     const snapshot={kind:'STANDARD_FINAL',standardId,versionId,caseId:item.id,finalId:final.id,decision,aircraft,reviewAdmissionIntent:final.admission_decision};
     return {version,final,snapshot,digest:hash(snapshot)};
   }
@@ -72,8 +73,8 @@ export function createStandardPublication({db,transaction,can,clock,randomId,app
   function view(id,versionId,user){
     authorize(user);const parent=standard(id),current=source(id,versionId),admission=latest(versionId);
     const lifecycle=maintenanceStandardVersionLifecycle(parent,db.prepare('select * from maintenance_standard_versions where standard_id=?').all(id),clock()).get(versionId);
-    const applicability=previewApplicability(current.snapshot.aircraft);
-    if(current.snapshot.aircraft.genericAircraft&&!genericScopeApproval(admission,current.digest)){applicability.ready=false;applicability.reason='通用范围须由独立发布负责人在本版本准入时明确批准。';}
+    const applicability=aircraftEnabled?previewApplicability(current.snapshot.aircraft):{ready:true,paused:true};
+    if(aircraftEnabled&&current.snapshot.aircraft.genericAircraft&&!genericScopeApproval(admission,current.digest)){applicability.ready=false;applicability.reason='通用范围须由独立发布负责人在本版本准入时明确批准。';}
     const editable=parent.status!=='DISABLED'&&current.version.status==='DRAFT'&&!current.version.published_at;
     return {standard:parent,version:{id:current.version.id,version:Number(current.version.version),status:current.version.status,lifecycle},capabilities:{admit:editable,publish:editable&&admission?.decision==='INCLUDE'&&applicability.ready===true},applicability,source:current.snapshot,admission:publicAdmission(admission),admissionHistory:db.prepare(`select * from ${tables(versionId).admissions} where version_id=? order by sequence desc`).all(versionId).map(publicAdmission),publication:publicPublication(db.prepare(`select * from ${tables(versionId).publications} where version_id=?`).get(versionId))};
   }
@@ -127,7 +128,7 @@ export function createStandardPublication({db,transaction,can,clock,randomId,app
     const currentAdmission=latest(versionId);
     if(currentAdmission&&(currentAdmission.source_digest!==current.digest||currentAdmission.decision!==current.version.admission_decision))throw fail('现有准入与当前认定来源不一致，请核对',409);
     if(action==='ADMIT'){
-      if(current.snapshot.aircraft.genericAircraft&&decision==='INCLUDE'&&payload.genericScopeApproved!==true)throw fail('纳入通用标准须明确批准本版本的通用适用范围');
+      if(aircraftEnabled&&current.snapshot.aircraft.genericAircraft&&decision==='INCLUDE'&&payload.genericScopeApproved!==true)throw fail('纳入通用标准须明确批准本版本的通用适用范围');
       if(payload.genericScopeApproved===true&&(!current.snapshot.aircraft.genericAircraft||decision!=='INCLUDE'))throw fail('仅纳入通用标准时可以批准通用范围');
       const admissionSnapshot={...current.snapshot,...(payload.genericScopeApproved===true?{genericScopeApproval:{approved:true,actorId:user.id,createdAt:stamp,reason,sourceDigest:current.digest}}:{})};
       db.prepare(`insert into ${tables(versionId).admissions}(id,standard_id,version_id,final_id,sequence,standard_revision,source_digest,decision,actor_id,client_id,request_hash,reason,snapshot_json,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
@@ -137,13 +138,13 @@ export function createStandardPublication({db,transaction,can,clock,randomId,app
       if(!currentAdmission||currentAdmission.id!==admissionId||currentAdmission.decision!=='INCLUDE')throw fail('发布须明确关联本版本最新的纳入准入记录',409);
       const resolvedEffectiveAt=effectiveAt==='IMMEDIATE'?stamp:effectiveAt;
       if(Date.parse(resolvedEffectiveAt)<Date.parse(stamp))throw fail('当前受控发布不允许回溯生效，请明确本次或未来时间',409);
-      if(current.snapshot.aircraft.genericAircraft&&!genericScopeApproval(currentAdmission,current.digest))throw fail('当前通用版本准入缺少明确范围批准，请重新办理准入',409);
-      const approval=approveApplicability(current.snapshot.aircraft,user,current.snapshot);
-      if(!approval||approval.approved!==true||typeof approval.reference!=='string'||!approval.reference.trim()||hash({aircraftCodes:approval.aircraftCodes,genericAircraft:approval.genericAircraft})!==hash(current.snapshot.aircraft))throw fail('适用机型缺少相同范围的权威审批，请先核对',409);
+      if(aircraftEnabled&&current.snapshot.aircraft.genericAircraft&&!genericScopeApproval(currentAdmission,current.digest))throw fail('当前通用版本准入缺少明确范围批准，请重新办理准入',409);
+      const approval=aircraftEnabled?approveApplicability(current.snapshot.aircraft,user,current.snapshot):null;
+      if(aircraftEnabled&&(!approval||approval.approved!==true||typeof approval.reference!=='string'||!approval.reference.trim()||hash({aircraftCodes:approval.aircraftCodes,genericAircraft:approval.genericAircraft})!==hash(current.snapshot.aircraft)))throw fail('适用机型缺少相同范围的权威审批，请先核对',409);
       const newest=db.prepare('select max(version) as version from maintenance_standard_versions where standard_id=?').get(id);
       if(Number(newest.version)!==Number(current.version.version))throw fail('存在更新标准版本，不能发布旧草稿',409);
       db.prepare(`insert into ${tables(versionId).publications}(id,standard_id,version_id,final_id,admission_id,standard_revision,source_digest,effective_at,actor_id,client_id,request_hash,reason,snapshot_json,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(randomId('std-pub'),id,versionId,current.final.id,admissionId,payload.revision,current.digest,resolvedEffectiveAt,user.id,clientId,digest,reason,JSON.stringify({source:current.snapshot,admissionId,applicabilityApproval:approval}),stamp);
+        .run(randomId('std-pub'),id,versionId,current.final.id,admissionId,payload.revision,current.digest,resolvedEffectiveAt,user.id,clientId,digest,reason,JSON.stringify({source:current.snapshot,admissionId,applicabilityApproval:approval,...(!aircraftEnabled?{aircraftPolicy:'PAUSED'}:{})}),stamp);
       db.prepare("update maintenance_standard_versions set status='PUBLISHED',published_by=?,published_at=?,effective_at=? where id=?").run(user.id,stamp,resolvedEffectiveAt,versionId);
       db.prepare("update maintenance_standards set status='PUBLISHED' where id=?").run(id);
     }
