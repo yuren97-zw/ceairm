@@ -1836,7 +1836,35 @@ function migrateTeamLeaderBaseRole() {
   setSetting("teamLeaderBaseRoleMigrated", true);
 }
 
+// Explicit policy is separate from grants. An absent grant on an older database
+// is not a revocation and must never be inferred to be one.
+function rolePermissionExclusionKey(code) {
+  return "rbacRolePermissionExclusions:" + code;
+}
+
+function rolePermissionExclusions(code) {
+  if (code === "system_admin" || !Object.hasOwn(rbacRoleDefinitions, code)) return [];
+  const row = db.prepare("select value from settings where key=?").get(rolePermissionExclusionKey(code));
+  if (!row) return [];
+  const value = JSON.parse(row.value);
+  if (!Array.isArray(value) || !value.every(item => typeof item === "string" && item)) {
+    throw new Error("角色撤权配置无效：" + code);
+  }
+  return value;
+}
+
 function seedRbac() {
+  db.exec("begin immediate");
+  try {
+    seedRbacInTransaction();
+    db.exec("commit");
+  } catch (error) {
+    db.exec("rollback");
+    throw error;
+  }
+}
+
+function seedRbacInTransaction() {
   const stamp = now();
   const permissionIds = new Map();
   const insertPermission = db.prepare("insert into rbac_permissions(id,code,name,module,created_at,updated_at) values(?,?,?,?,?,?) on conflict(code) do update set name=excluded.name,module=excluded.module,updated_at=excluded.updated_at");
@@ -1883,12 +1911,25 @@ function seedRbac() {
   const baselineReconcile = [];
   for (const [code, permissions] of Object.entries(rbacRoleDefinitions)) {
     const roleId = roleIds.get(code);
-    if (preserveControlledEdit(code)) {
-      // 受控编辑角色保留手工授予的额外权限，但代码基线新增的权限必须补入。
+    const excluded = new Set(rolePermissionExclusions(code));
+    if (preserveControlledEdit(code) || excluded.size) {
+      // The legacy permission migration above is also subject to explicit exclusions.
+      const deleteGrant = db.prepare("delete from rbac_role_permissions where role_id=? and permission_id=?");
+      for (const permission of excluded) {
+        if (permissionIds.has(permission)) deleteGrant.run(roleId, permissionIds.get(permission));
+      }
       const currentCodes = db.prepare("select p.code from rbac_role_permissions rp join rbac_permissions p on p.id=rp.permission_id where rp.role_id=?").all(roleId).map(row => row.code);
-      const missing = missingBaselineRolePermissions(code, currentCodes);
-      missing.forEach(permission => assignPermission.run(roleId, permissionIds.get(permission)));
-      if (missing.length) baselineReconcile.push({ role: code, added: missing });
+      const missing = new Set(missingBaselineRolePermissions(code, currentCodes).filter(permission => !excluded.has(permission)));
+      // A future baseline addition must not depend on a removed permission.
+      if (excluded.size) {
+        while (true) {
+          const incomplete = permissionDependencyErrors([...currentCodes, ...missing]).filter(item => missing.has(item.code));
+          if (!incomplete.length) break;
+          for (const { code: blocked } of incomplete) missing.delete(blocked);
+        }
+      }
+      for (const permission of missing) assignPermission.run(roleId, permissionIds.get(permission));
+      if (missing.size) baselineReconcile.push({ role: code, added: [...missing] });
       continue;
     }
     db.prepare("delete from rbac_role_permissions where role_id=?").run(roleId);
@@ -9250,6 +9291,78 @@ function updatePersonnel(person, payload, manager) {
   return { changed: true, personId: person.id };
 }
 
+function editableBuiltInRole(row) {
+  return !!row.system_role && row.code !== "system_admin" && Object.hasOwn(rbacRoleDefinitions, row.code);
+}
+
+function otherRoleGrantCounts(roleId) {
+  // Counts are role grants only. Actual access also depends on scope and business state.
+  return Object.fromEntries(db.prepare(`select p.code, count(distinct owned.user_id) as count
+    from rbac_user_roles owned
+    join users u on u.id=owned.user_id and u.status='active'
+    join rbac_user_roles other on other.user_id=owned.user_id and other.role_id<>owned.role_id
+    join rbac_roles r on r.id=other.role_id and r.status='active'
+    join rbac_role_permissions rp on rp.role_id=r.id
+    join rbac_permissions p on p.id=rp.permission_id
+    where owned.role_id=? group by p.code`).all(roleId).map(row => [row.code, Number(row.count)]));
+}
+
+async function updateRbacRole(req, res, roleId, manager) {
+  const raw = await bodyJson(req);
+  db.exec("begin immediate");
+  let affectedUserIds = [];
+  let status = 200;
+  let result;
+  try {
+    const existing = db.prepare("select * from rbac_roles where id=? and status='active'" + (db.kind === "postgres" ? " for update" : "")).get(roleId);
+    if (!existing) throw Object.assign(new Error("未找到角色"), { status: 404 });
+    if (existing.code === "system_admin") throw Object.assign(new Error("系统管理员角色必须保持全部权限，不允许修改"), { status: 403 });
+    if (existing.system_role && manager.id !== SUPER_ACCOUNT_ID) throw Object.assign(new Error("仅超级管理员可以调整系统预置角色"), { status: 403 });
+    const before = publicRbacRole(existing);
+    const payload = validatedRolePayload(raw, roleId);
+    const permissions = payload.permissionRows.map(item => item.code);
+    const selected = new Set(permissions);
+    const controlled = editableBuiltInRole(existing);
+    const reason = typeof raw.permissionChangeReason === "string" ? raw.permissionChangeReason.trim() : "";
+    let newExclusions = [];
+    let restored = [];
+    let previousExclusions = [];
+    let nextExclusions = [];
+    if (controlled) {
+      if (!Array.isArray(raw.expectedPermissions) ||
+          JSON.stringify([...raw.expectedPermissions].sort()) !== JSON.stringify([...before.permissions].sort())) {
+        throw Object.assign(new Error("角色权限已变化，请刷新后重新核对"), { status: 409 });
+      }
+      previousExclusions = before.excludedPermissions;
+      newExclusions = before.permissions.filter(code => !selected.has(code));
+      restored = previousExclusions.filter(code => selected.has(code));
+      if ((newExclusions.length || restored.length) && (!reason || reason.length > 500)) {
+        throw Object.assign(new Error("撤权或恢复权限时须填写变更原因（1–500 字）"), { status: 400 });
+      }
+      nextExclusions = [...new Set([...previousExclusions, ...newExclusions])].filter(code => !selected.has(code)).sort();
+    }
+    db.prepare("update rbac_roles set name=?,description=?,updated_at=? where id=?").run(payload.name, payload.description, now(), roleId);
+    replaceRolePermissions(roleId, payload.permissionRows);
+    if (existing.system_role) setSetting("rbacRoleControlledEdit:" + existing.code, true);
+    if (controlled && (newExclusions.length || restored.length)) setSetting(rolePermissionExclusionKey(existing.code), nextExclusions);
+    affectedUserIds = revokeRoleUserSessions(roleId);
+    audit(manager, existing.system_role ? "controlled_update_system_role" : "update_role", "role", roleId, JSON.stringify({
+      before: { name: before.name, description: before.description, permissions: before.permissions },
+      after: { name: payload.name, description: payload.description, permissions },
+      ...(controlled ? { previousExclusions, nextExclusions, revoked: newExclusions, restored, reason } : {}),
+      affectedUserIds
+    }));
+    result = { role: publicRbacRole(db.prepare("select * from rbac_roles where id=?").get(roleId)), sessionRevoked: affectedUserIds.includes(manager.id) && manager.id !== SUPER_ACCOUNT_ID };
+    db.exec("commit");
+  } catch (error) {
+    db.exec("rollback");
+    if (!error.status || typeof error.status !== "number") throw error;
+    status = error.status;
+    result = { error: error.message, ...(error.code ? { code: error.code, details: error.details } : {}) };
+  }
+  return send(res, status, result);
+}
+
 function publicRbacRole(row) {
   const permissions = db.prepare(`select p.code,p.name,p.module from rbac_permissions p
     join rbac_role_permissions rp on rp.permission_id=p.id where rp.role_id=? order by p.module,p.code`).all(row.id);
@@ -9263,7 +9376,11 @@ function publicRbacRole(row) {
     status: row.status,
     assignedUserCount,
     permissions: permissions.map(item => item.code),
-    permissionDetails: permissions
+    permissionDetails: permissions,
+    ...(editableBuiltInRole(row) ? {
+      excludedPermissions: rolePermissionExclusions(row.code),
+      otherRoleGrantCounts: otherRoleGrantCounts(row.id)
+    } : {})
   };
 }
 
@@ -10049,26 +10166,7 @@ async function routeRequestMain(req, res) {
     if (roleManageRoute && method === "PUT") {
       const manager = requireRbacPermission(req, res, "roles.manage");
       if (!manager) return;
-      const roleId = routeParam(roleManageRoute[1]);
-      const existing = db.prepare("select * from rbac_roles where id=? and status='active'").get(roleId);
-      if (!existing) return send(res, 404, { error: "未找到角色" });
-      if (existing.code === "system_admin") return send(res, 403, { error: "系统管理员角色必须保持全部权限，不允许修改" });
-      if (existing.system_role && manager.id !== SUPER_ACCOUNT_ID) return send(res, 403, { error: "只有超级管理员54002010可以调整系统预置角色" });
-      const payload = validatedRolePayload(await bodyJson(req), roleId);
-      const before = publicRbacRole(existing);
-      db.exec("begin immediate");
-      try {
-        db.prepare("update rbac_roles set name=?,description=?,updated_at=? where id=?").run(payload.name, payload.description, now(), roleId);
-        replaceRolePermissions(roleId, payload.permissionRows);
-        if (existing.system_role) setSetting(`rbacRoleControlledEdit:${existing.code}`, true);
-        db.exec("commit");
-      } catch (error) {
-        db.exec("rollback");
-        throw error;
-      }
-      const affectedUserIds = revokeRoleUserSessions(roleId);
-      audit(manager, existing.system_role ? "controlled_update_system_role" : "update_role", "role", roleId, JSON.stringify({ before: { name: before.name, description: before.description, permissions: before.permissions }, after: { name: payload.name, description: payload.description, permissions: payload.permissionRows.map(item => item.code) }, affectedUserIds }));
-      return send(res, 200, { role: publicRbacRole(db.prepare("select * from rbac_roles where id=?").get(roleId)), sessionRevoked: affectedUserIds.includes(manager.id) && manager.id !== SUPER_ACCOUNT_ID });
+      return await updateRbacRole(req, res, routeParam(roleManageRoute[1]), manager);
     }
     if (roleManageRoute && method === "DELETE") {
       const manager = requireRbacPermission(req, res, "roles.manage");
@@ -12163,26 +12261,7 @@ async function routeRequestMaintenance(req, res) {
     if (roleManageRoute && method === "PUT") {
       const manager = requireRbacPermission(req, res, "roles.manage");
       if (!manager) return;
-      const roleId = routeParam(roleManageRoute[1]);
-      const existing = db.prepare("select * from rbac_roles where id=? and status='active'").get(roleId);
-      if (!existing) return send(res, 404, { error: "未找到角色" });
-      if (existing.code === "system_admin") return send(res, 403, { error: "系统管理员角色必须保持全部权限，不允许修改" });
-      if (existing.system_role && manager.id !== SUPER_ACCOUNT_ID) return send(res, 403, { error: "只有超级管理员54002010可以调整系统预置角色" });
-      const payload = validatedRolePayload(await bodyJson(req), roleId);
-      const before = publicRbacRole(existing);
-      db.exec("begin immediate");
-      try {
-        db.prepare("update rbac_roles set name=?,description=?,updated_at=? where id=?").run(payload.name, payload.description, now(), roleId);
-        replaceRolePermissions(roleId, payload.permissionRows);
-        if (existing.system_role) setSetting(`rbacRoleControlledEdit:${existing.code}`, true);
-        db.exec("commit");
-      } catch (error) {
-        db.exec("rollback");
-        throw error;
-      }
-      const affectedUserIds = revokeRoleUserSessions(roleId);
-      audit(manager, existing.system_role ? "controlled_update_system_role" : "update_role", "role", roleId, JSON.stringify({ before: { name: before.name, description: before.description, permissions: before.permissions }, after: { name: payload.name, description: payload.description, permissions: payload.permissionRows.map(item => item.code) }, affectedUserIds }));
-      return send(res, 200, { role: publicRbacRole(db.prepare("select * from rbac_roles where id=?").get(roleId)), sessionRevoked: affectedUserIds.includes(manager.id) && manager.id !== SUPER_ACCOUNT_ID });
+      return await updateRbacRole(req, res, routeParam(roleManageRoute[1]), manager);
     }
     if (roleManageRoute && method === "DELETE") {
       const manager = requireRbacPermission(req, res, "roles.manage");

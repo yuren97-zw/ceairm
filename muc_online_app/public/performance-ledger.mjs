@@ -27,7 +27,7 @@ export function createPerformanceWorkbench({root,api,escapeHtml:e,onRead}){
     const issues=[...d.issues.waiting,...d.issues.changes];
     const alerts=d.notices.map(n=>`<details><summary>${e(n.kind)}　${e(n.month)}　${hours(n.delta)} · ${time(n.stamp)}</summary>${e(n.reason)}${n.kind==='跨期调整'?rows(d.cross.filter(r=>r.event_no===n.seq)):''}</details>`).join('');
     root.innerHTML=`<div class="perf-panel">
-      <div class="perf-tools"><strong>绩效管理</strong><div style="display:flex;gap:4px;align-items:center;max-width:100%"><button type="button" class="chip" data-month="${adjacent(-1)}" ${month==='1900-01'?'disabled':''}>上月</button><input type="month" min="1900-01" style="min-width:0;flex:1" value="${month}" max="${months()}" aria-label="结算月份"><button type="button" class="chip" data-month="${adjacent(1)}" ${month>=months()?'disabled':''}>下月</button></div><button class="chip" data-op="reload">刷新</button><button class="chip" data-op="export">导出 Excel</button></div>
+      <div class="perf-tools"><strong>绩效管理</strong><div style="display:flex;gap:4px;align-items:center;max-width:100%"><button type="button" class="chip" data-month="${adjacent(-1)}" ${month==='1900-01'?'disabled':''}>上月</button><input type="month" data-settlement-month placeholder="YYYY-MM" min="1900-01" style="min-width:0;flex:1" value="${month}" max="${months()}" aria-label="结算月份"><button type="button" class="chip" data-month="${adjacent(1)}" ${month>=months()?'disabled':''}>下月</button></div><button class="chip" data-op="reload">刷新</button><button class="chip" data-op="export">导出 Excel</button></div>
       ${alerts?`<details class="perf-notices"><summary>绩效通知 · ${d.notices.length} 条未读</summary>${alerts}<button class="chip" data-op="read">以上标记已读</button></details>`:''}
       <nav class="maintenance-tabs">${['月度账期','跨期补记','操作记录'].map(name=>`<button class="chip ${name===tab?'active':''}" data-tab="${name}">${name}</button>`).join('')}</nav>
       <div role="status"></div>
@@ -120,9 +120,15 @@ export function createPerformanceWorkbench({root,api,escapeHtml:e,onRead}){
     }
   }
   function change(event){
-    if(event.target.type!=='month')return;
-    if(!event.target.value||!event.target.validity.valid||!discard()){event.target.value=month;return;}
-    month=event.target.value;data=null;dirty=false;void load();
+    const input=event.target;
+    if(!input.matches('input[data-settlement-month]'))return;
+    // Browsers without a native month picker report input.type as text.
+    const value=input.value;
+    if(!/^[0-9]{4}-(0[1-9]|1[0-2])$/.test(value)||value<'1900-01'||value>months()||!discard()){
+      input.value=month;
+      return;
+    }
+    month=value;data=null;dirty=false;void load();
   }
   root.addEventListener('click',click);root.addEventListener('input',input);root.addEventListener('change',change);
   void load();

@@ -3694,12 +3694,13 @@ const rbacModuleLabels = {
 
 function openRoleDialog(role = null) {
   const selected = new Set(role?.permissions || []);
+  const excluded = new Set(role?.excludedPermissions || []);
   const grouped = new Map();
   (state.rbacCatalog.permissions || []).forEach(permission => {
     if (!grouped.has(permission.module)) grouped.set(permission.module, []);
     grouped.get(permission.module).push(permission);
   });
-  $("#roleDialogBody").innerHTML = `<div class="dialog-head"><div><h2>${role ? "编辑角色" : "新增角色"}</h2>${role?.systemRole ? `<div class="status-line">仅超级管理员54002010可受控调整；系统编码与角色类型保持不变，且角色不能删除。当前影响 ${role.assignedUserCount || 0} 个账户。</div>` : ""}</div><button class="icon-btn" data-close="roleDialog" type="button">×</button></div><form id="roleForm" class="entry-grid role-form"><input id="roleId" type="hidden" value="${escapeHtml(role?.id || "")}"><label>角色名称<input id="roleName" value="${escapeHtml(role?.name || "")}" maxlength="60" required></label><label>角色说明<textarea id="roleDescription" rows="3" maxlength="300" placeholder="说明该角色的适用对象和职责">${escapeHtml(role?.description || "")}</textarea></label><div><strong>选择权限</strong><div class="status-line">至少选择一项且必须满足权限依赖；保存后受影响账户需重新登录。下方说明仅解释操作用途，数据范围、业务状态和人员资格仍独立校验。</div><div class="rbac-permission-groups">${[...grouped.entries()].map(([module, permissions]) => `<fieldset><legend>${escapeHtml(rbacModuleLabels[module] || "其他权限")}</legend><div class="check-grid">${permissions.map(permission => `<label class="check-option"><input type="checkbox" name="rolePermissions" value="${escapeHtml(permission.code)}" ${selected.has(permission.code) ? "checked" : ""}>${permissionHelpHtml(permission)}</label>`).join("")}</div></fieldset>`).join("")}</div></div><div class="form-actions"><button class="btn secondary" type="button" data-close="roleDialog">取消</button><button class="btn" type="submit">保存角色</button></div></form>`;
+  $("#roleDialogBody").innerHTML = `<div class="dialog-head"><div><h2>${role ? "编辑角色" : "新增角色"}</h2>${role?.systemRole ? `<div class="status-line">仅超级管理员54002010可受控调整；系统编码与角色类型保持不变，且角色不能删除。当前关联 ${role.assignedUserCount || 0} 个账户。明确撤销不会在重启或升级时补回；重新勾选并保存才会恢复。其他角色的独立授权不受影响。</div>` : ""}</div><button class="icon-btn" data-close="roleDialog" type="button">×</button></div><form id="roleForm" class="entry-grid role-form"><input id="roleId" type="hidden" value="${escapeHtml(role?.id || "")}"><label>角色名称<input id="roleName" value="${escapeHtml(role?.name || "")}" maxlength="60" required></label><label>角色说明<textarea id="roleDescription" rows="3" maxlength="300" placeholder="说明该角色的适用对象和职责">${escapeHtml(role?.description || "")}</textarea></label><div><strong>选择权限</strong><div class="status-line">至少选择一项且必须满足权限依赖；保存后受影响账户需重新登录。下方说明仅解释操作用途，数据范围、业务状态和人员资格仍独立校验。</div><div class="rbac-permission-groups">${[...grouped.entries()].map(([module, permissions]) => `<fieldset><legend>${escapeHtml(rbacModuleLabels[module] || "其他权限")}</legend><div class="check-grid">${permissions.map(permission => `<label class="check-option"><input type="checkbox" name="rolePermissions" value="${escapeHtml(permission.code)}" ${selected.has(permission.code) ? "checked" : ""}>${permissionHelpHtml(permission)}${excluded.has(permission.code) ? " <small>已撤销，不自动补回</small>" : ""}</label>`).join("")}</div></fieldset>`).join("")}</div></div>${role?.systemRole && role.code !== "system_admin" ? '<label>权限变更原因<textarea id="rolePermissionChangeReason" maxlength="500" rows="2" placeholder="撤销或恢复权限时必填"></textarea></label>' : ""}<div class="form-actions"><button class="btn secondary" type="button" data-close="roleDialog">取消</button><button class="btn" type="submit">保存角色</button></div></form>`;
   $("#roleDialog").showModal();
 }
 
@@ -11551,11 +11552,25 @@ document.addEventListener("submit", event => {
         const newPerms = new Set(payload.permissions);
         const added = [...newPerms].filter(code => !oldPerms.has(code));
         const removed = [...oldPerms].filter(code => !newPerms.has(code));
+        const explicitlyRemoved = new Set(existingRole?.excludedPermissions || []);
+        const restored = added.filter(code => explicitlyRemoved.has(code));
+        if (existingRole?.systemRole && existingRole.code !== "system_admin") {
+          payload.expectedPermissions = [...oldPerms];
+          payload.permissionChangeReason = $("#rolePermissionChangeReason")?.value.trim() || "";
+          if ((removed.length || restored.length) && !payload.permissionChangeReason) throw new Error("请填写撤权或恢复原因");
+        }
         if (added.length || removed.length) {
           const permName = code => (state.rbacCatalog?.permissions || []).find(p => p.code === code)?.name || code;
           const diffParts = [];
           if (added.length) diffParts.push(`新增 ${added.length} 项：\n${added.map(c => `  + ${permName(c)}`).join("\n")}`);
           if (removed.length) diffParts.push(`移除 ${removed.length} 项：\n${removed.map(c => `  - ${permName(c)}`).join("\n")}`);
+          if (existingRole?.systemRole && removed.length) {
+            const alternate = removed.filter(code => existingRole.otherRoleGrantCounts?.[code]);
+            diffParts.push("本角色移除的权限不会自动补回。");
+            if (alternate.length) diffParts.push("其他角色仍有授权（实际可见范围另行校验）：\n" +
+              alternate.map(code => "  " + permName(code) + "：" + existingRole.otherRoleGrantCounts[code] + " 个账号").join("\n"));
+          }
+          if (restored.length) diffParts.push("将恢复 " + restored.length + " 项此前明确撤销的权限。");
           const impactCount = existingRole?.assignedUserCount || 0;
           if (!confirm(`权限变更预览：\n\n${diffParts.join("\n\n")}\n\n影响 ${impactCount} 个已分配账户（保存后需重新登录）。\n\n确认保存？`)) return;
         }

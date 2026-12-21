@@ -388,7 +388,7 @@ export const RESOURCE_LABELS = {
 export const RBAC_BASE_ROLE_CODES = ["worker", "dispatcher", "team_leader", "manager"];
 
 // 受控编辑角色（rbacRoleControlledEdit）保留手工授予，但代码基线新增的权限
-// 必须在每次播种时补入，否则新功能会对基础角色静默缺失（2026-11-24 生产实证）。
+// 应补入；持久化撤权和依赖限制由 seedRbac 在写入前处理。
 export function missingBaselineRolePermissions(roleCode, currentCodes = []) {
   const baseline = RBAC_ROLE_DEFINITIONS[roleCode];
   if (!baseline) return [];
