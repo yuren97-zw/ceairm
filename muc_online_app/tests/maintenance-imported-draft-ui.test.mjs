@@ -18,7 +18,7 @@ function renderer(raw, { standardView = true } = {}) {
     personnelSelectionOptionsHtml: () => "", maintenanceDisplayFlightNo: () => "TEST",
     maintenanceWorkReportRoleGroups: () => "", renderMaintenanceWorkReportPicker: () => ""
   });
-  for (const name of ["maintenanceTowStandardOnly", "maintenanceLegacyCategories", "maintenanceWorkUsesPicker", "maintenancePickerIndeterminate", "maintenanceTemporaryReportContext", "maintenanceWorkActiveContext", "maintenanceWorkReportEntries", "maintenanceNonroutinePayload", "renderMaintenanceWorkReportDialog"]) {
+  for (const name of ["maintenanceTowStandardOnly", "maintenanceLegacyCategories", "maintenanceWorkUsesPicker", "maintenancePickerIndeterminate", "maintenanceTemporaryReportContext", "maintenanceWorkActiveContext", "maintenanceWorkReportEntries", "maintenanceNonroutinePayload", "nonroutineRosterDiff", "nonroutineRosterRequest", "confirmNonroutineRoster", "renderMaintenanceWorkReportDialog"]) {
     const start = app.indexOf(`function ${name}(`);
     const end = app.indexOf("\n}", start) + 2;
     vm.runInContext(app.slice(start, end), context);
@@ -40,7 +40,7 @@ test("imported incomplete text keeps missing category and hours through the orig
   assert.equal(payload[0].standardHours, "");
   assert.match(html, /未收录 · Excel预录入 · 草稿/);
   assert.match(html, /&lt;检查>/);
-  assert.match(html, /保存草稿/);
+  assert.match(html, /暂存/);
   assert.match(html, /data-maint-work-submit disabled/);
   assert.match(html, /请选择类别/);
 });
@@ -129,4 +129,19 @@ test("revoked catalog permission disables new reference selection while preservi
   h.context.state.maintenanceWorkReportDraft.report.nonroutine.importedDraftSubmissionReady=true;h.context.renderMaintenanceWorkReportDialog();
   assert.match(h.html,/data-maint-work-standard disabled/);assert.match(h.html,/已收录 · Excel预录入 · 标准V1/);
   assert.equal(h.context.maintenanceNonroutinePayload()[0].standardId,'existing-standard');
+});
+
+test('selected legacy request retains its locked amount while no-rule selection sends null in both modes', () => {
+  const {context} = renderer({selectionId:'rule-selection',standardHours:''});
+  const draft = context.state.maintenanceWorkReportDraft;
+  draft.report.nonroutine.sourceSelectionRequired = true;
+  const item = draft.contexts[0];
+  Object.assign(item,{temporary:false,ownerId:'existing',selectionDefinitionHours:2,standardHours:''});
+  for (const preserveIncomplete of [true,false]) {
+    assert.equal(context.maintenanceNonroutinePayload({preserveIncomplete})[0].standardHours,2);
+  }
+  Object.assign(item,{selectionDefinitionHours:null,standardHours:''});
+  for (const preserveIncomplete of [true,false]) {
+    assert.equal(context.maintenanceNonroutinePayload({preserveIncomplete})[0].standardHours,null);
+  }
 });

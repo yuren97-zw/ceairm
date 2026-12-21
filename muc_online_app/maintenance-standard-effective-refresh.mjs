@@ -1,3 +1,4 @@
+import {aircraftScopeMatches, sameAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 // V10.1 §5.8 / P0-37: when a newer published-and-effective version of the SAME standard
 // changes ONLY standard hours (category/chapter/title/workScope identical) and the aircraft
 // is applicable, the unconfirmed current-effective reference and the personal pending-hour
@@ -24,10 +25,10 @@ create index if not exists maintenance_standard_effective_refresh_flight on main
 
 const identityFields=['category','chapter','title','workScope'];
 
-export function createStandardEffectiveRefresh({db,clock,randomId,publishedStandards,aircraftCodeOf=code=>String(code||'').trim().toUpperCase()}){
+export function createStandardEffectiveRefresh({db,clock,randomId,publishedStandards,aircraftConfig,isFrozen=()=>false,aircraftEnabled=true,aircraftCodeOf=code=>String(code||'').trim().toUpperCase()}){
   const refresh=function refresh(user,reason='新版标准生效且适用，未确认当前有效引用按原比例自动更新'){
     const targets=new Map(publishedStandards().map(standard=>[String(standard.id),standard]));
-    const rows=db.prepare(`select a.subtask_id,a.flight_id,a.standard_json,a.effective_hours,s.status as subtask_status,s.standard_hours as subtask_standard_hours,f.status as flight_status,f.aircraft_type
+    const rows=db.prepare(`select a.subtask_id,a.flight_id,a.standard_json,a.effective_hours,s.status as subtask_status,s.standard_hours as subtask_standard_hours,f.status as flight_status,f.aircraft_type,f.date
       from maintenance_nonroutine_assessments a
       join maintenance_subtasks s on s.id=a.subtask_id
       join maintenance_flights f on f.id=a.flight_id
@@ -40,12 +41,13 @@ export function createStandardEffectiveRefresh({db,clock,randomId,publishedStand
       if(!target||Number(target.version)<=Number(bound.version))continue;
       // 仅工时变化：同一工作、同范围（定义/类别/ATA/内容/适用条件实质变化不自动重分类）
       if(!identityFields.every(field=>String(bound[field]??'')===String(target[field]??'')))continue;
+      if(!sameAircraftScope(bound,target))continue;
       if(Number(bound.standardHours)===Number(target.standardHours))continue;
       // 适用条件核实：机型（通用机型或精确命中）
       const code=aircraftCodeOf(row.aircraft_type);
-      if(!(target.genericAircraft===true||Array.isArray(target.aircraftCodes)&&target.aircraftCodes.map(aircraftCodeOf).includes(code)))continue;
+      if(!aircraftScopeMatches(target,code,aircraftConfig?.()))continue;
       // 机会/单项未确认（已确认、已结算一律不动，走独立更正）
-      if(row.subtask_status==='已确认'||row.flight_status==='已确认')continue;
+      if(row.subtask_status==='已确认'||row.flight_status==='已确认'||isFrozen(row))continue;
       // 幂等：同一目标版本只刷新一次（唯一键兜底并发）
       if(db.prepare('select 1 from maintenance_standard_effective_refreshes where subtask_id=? and to_version=?').get(row.subtask_id,Number(target.version)))continue;
       const nextSnapshot={...bound,versionId:target.versionId,version:Number(target.version),standardHours:Number(target.standardHours),effectiveAt:target.effectiveAt??null,aircraftCodes:target.aircraftCodes,boundAircraftCodes:bound.aircraftCodes};

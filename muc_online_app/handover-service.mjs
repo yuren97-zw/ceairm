@@ -24,7 +24,7 @@ const bjHour=ts=>Math.floor(((ts+BJ)%86400000)/3600000);
 const addDays=(date,n)=>new Date(Date.parse(date+'T00:00:00Z')+n*86400000).toISOString().slice(0,10);
 const dayDiff=(a,b)=>Math.round((Date.parse(a+'T00:00:00Z')-Date.parse(b+'T00:00:00Z'))/86400000);
 const uid=prefix=>`${prefix}-${Date.now().toString(36)}-${crypto.randomBytes(6).toString('hex')}`;
-export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=null,actionTask=null,loadNonroutineDrafts=()=>new Map(),loadRoutineReports=()=>new Map()}={}){
+export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=null,actionTask=null,handoverHours=()=>({}),loadNonroutineDrafts=()=>new Map(),loadRoutineReports=()=>new Map()}={}){
  if(!db)throw failure('缺少数据库连接');
  db.exec(fs.readFileSync(new URL('./migrations/035_team_handover.sql',import.meta.url),'utf8'));
  const now=()=>new Date(clock()).toISOString();
@@ -83,7 +83,7 @@ export function createHandoverService({db,clock=Date.now,audit=()=>{},hasRbac=nu
   const subtaskIds=[],byId=new Map();
   for(const row of db.prepare(`select s.id,s.flight_id,s.title,s.category,s.content,s.standard_hours,s.status from maintenance_subtasks s where s.flight_id in (${marks}) order by s.created_at,s.id`).all(...flightIds)){
    const entry=tree.get(row.flight_id);if(!entry)continue;
-   const sub={id:row.id,title:row.title,category:row.category,content:row.content,standardHours:row.standard_hours,status:row.status,assignments:[]};
+   const sub={...handoverHours(row),id:row.id,title:row.title,category:row.category,content:row.content,standardHours:row.standard_hours,status:row.status,assignments:[]};
    entry.subtasks.push(sub);byId.set(row.id,sub);subtaskIds.push(row.id);
   }
   if(subtaskIds.length){

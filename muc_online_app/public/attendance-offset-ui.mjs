@@ -12,15 +12,28 @@ const time=v=>v?new Date(typeof v==='number'||/^\d+$/.test(String(v))?Number(v):
 const statusText=value=>({pending:'待审批',quota_released:'兑换额度减少，已释放',settlement_add:'月结补发',settlement_deduct:'月结扣减',scheduled:'待补核',syncing:'补核中',retry:'等待补核重试',accounting_retry:'等待入账重试',settled:'已结算',approved:'已批准',partial:'部分批准',rejected:'已拒绝',withdrawn:'已撤回',source_invalid:'源异常已消除',issued:'已发放',not_issued:'尚未发放',difference_review:'待差异复核',not_configured:'未配置',freeze:'冻结',approve:'使用',release:'释放',refund:'退回',grant:'发放',submit:'提交申请',decide:'审批结案',withdraw:'撤回申请',transfer:'授权转办',source_evidence_changed:'源依据更新',source_invalidated:'源异常消除并释放／退回',ready:'可结算',queued:'待分批结算',pending_review:'待核算',not_closed:'来源月未结束',identity_unbound:'未关联人员'}[value]||value);
 let depth=0,previousOverflow='';
 const sheets=new Map();
+let sheetReturnUrl=null;
 if(typeof window!=='undefined')window.addEventListener('popstate',event=>{
  const target=event.state?.offsetSheet;
- if(target&&(!sheets.has(target)||sheets.get(target).closed)){history.back();return;}
+ const url=window.location.href;
+ const returningFromSheet=sheetReturnUrl===url;
+ sheetReturnUrl=null;
+ const closingOpenSheet=[...sheets].some(([id,entry])=>!entry.closed&&entry.url===url&&id!==target);
+ // Sheet history lives on the same URL as the page beneath it. Handle it
+ // before the app tries to restore an older page from that history entry.
+ if(returningFromSheet||closingOpenSheet||target)event.stopImmediatePropagation();
+ if(target&&(!sheets.has(target)||sheets.get(target).closed)){
+  sheetReturnUrl=url;
+  history.back();
+  return;
+ }
  for(const [id,entry] of [...sheets].reverse()){
   if(entry.closed)continue;if(id===target)break;
   entry.fromHistory=true;entry.dialog.close();entry.release();
  }
-});
+},true);
 export function closeOffsetSheets(){
+ sheetReturnUrl=null;
  for(const entry of [...sheets.values()].reverse())if(!entry.closed){entry.fromHistory=true;entry.dialog.close();entry.release();}
  if(typeof history!=='undefined'&&history.state?.offsetSheet){const next={...history.state};delete next.offsetSheet;history.replaceState(next,'');}
 }
@@ -35,10 +48,38 @@ export function openOffsetSheet(title,html){
  if(!document.querySelector('#offset-sheet-style')){const style=document.createElement('style');style.id='offset-sheet-style';style.textContent=`.offset-sheet{border:0;border-radius:20px;box-shadow:0 26px 80px rgba(16,24,40,.24);max-width:calc(100vw - 24px);font:inherit;width:min(680px,calc(100vw - 24px));max-height:85dvh;padding:0;color:inherit;background:var(--card,#fff)}.offset-sheet[open]{display:flex;flex-direction:column}.offset-sheet::backdrop{background:rgba(17,24,39,.30);backdrop-filter:blur(6px)}.offset-sheet>.offset-sheet-head{display:flex;flex-shrink:0;justify-content:space-between;align-items:center;gap:12px;position:relative;top:0;margin:0;padding:12px 18px;border-bottom:1px solid rgba(229,231,235,.75);background:rgba(255,255,255,.96)}.offset-sheet-head h2{flex:1;min-width:0;margin:0;font-size:19px;line-height:1.3;font-weight:750;color:#111827;overflow-wrap:anywhere}.offset-sheet .offset-sheet-close{display:inline-flex;align-items:center;justify-content:center;flex:none;box-sizing:border-box;width:44px;height:44px;min-height:44px;padding:0;border:1px solid #D7DDE5;border-radius:999px;background:#fff;color:#4B5563;box-shadow:0 1px 2px rgba(16,24,40,.04);font:inherit;font-size:20px;line-height:1;cursor:pointer}.offset-sheet .offset-sheet-close:hover{background:#F8FAFC;box-shadow:0 8px 18px rgba(16,24,40,.08)}.offset-sheet .offset-sheet-close:focus:not(:focus-visible){outline:none}.offset-sheet .offset-sheet-close:focus-visible{outline:2px solid var(--brand,#0f5f7a);outline-offset:2px}.offset-sheet>section{padding:18px;min-height:0;flex:1 1 auto;overflow:auto;overscroll-behavior:contain}.offset-sheet button,.offset-sheet input,.offset-sheet select{min-height:44px}.offset-sheet textarea{width:100%;min-height:80px;box-sizing:border-box}.offset-sheet article{padding:10px 0;border-bottom:1px solid #e4e9ed}.offset-sheet small{display:block}.offset-sheet .offset-points{white-space:pre-wrap;overflow-wrap:anywhere}.offset-sheet footer{position:sticky;bottom:0;background:inherit;padding:8px 0 calc(8px + env(safe-area-inset-bottom))}.offset-credit-values{display:flex;justify-content:center;align-items:center;gap:2px}.offset-credit-values button{border:0;background:none;color:inherit;min-height:44px;padding:2px;font:inherit}.offset-table-sheet{width:min(1040px,calc(100vw - 24px))}.home-att-table{width:100%;overflow-x:auto;overscroll-behavior-x:contain;border:1px solid #e4ebf2;border-radius:8px;color:#1c3046}.home-att-table table{border-collapse:separate;border-spacing:0;font-size:13px;line-height:1.55;min-width:864px;width:100%}.home-att-table th,.home-att-table td{padding:6px 8px;border-bottom:1px solid #e8eef4;border-right:1px solid #eef3f7;vertical-align:top;text-align:left;white-space:normal;overflow-wrap:anywhere}.home-att-table th{white-space:nowrap;background:#eef3f8;color:#3c556e;font-weight:600}.home-att-table tbody tr:hover td{background:#f8fbfd}.home-att-table small{font-size:12px;color:#65758a;line-height:1.55}.home-att-table td:first-child{min-width:80px;white-space:nowrap}.home-att-table td:nth-child(2){min-width:96px}.home-schedule-table td:nth-child(3){min-width:72px}.home-schedule-table td:nth-child(4){min-width:104px}.home-schedule-table td:nth-child(5),.home-schedule-table td:nth-child(6){min-width:160px;white-space:nowrap}.home-schedule-table td:nth-child(7){min-width:80px}.home-issues-table td:nth-child(3),.home-issues-table td:nth-child(4){min-width:160px}.home-issues-table td:nth-child(5),.home-issues-table td:nth-child(6){min-width:120px}.home-att-table table.home-leave-quota-table{min-width:420px}.home-att-table .home-leave-quota-table td:first-child{white-space:normal;min-width:118px}.home-leave-quota-table td:nth-child(2),.home-leave-quota-table td:nth-child(3){min-width:128px}.home-att-table table.home-leave-record-table{min-width:520px}.home-att-table .home-leave-record-table td:first-child{white-space:normal;min-width:104px}.home-leave-record-table td:nth-child(2),.home-leave-record-table td:nth-child(3){min-width:128px}.home-leave-record-table td:nth-child(5){min-width:110px}.offset-sheet nav.offset-sheet-tabs{display:flex;gap:8px;margin:2px 0 10px}.offset-sheet-tabs button{flex:1;min-height:44px;padding:6px 12px;border:1px solid #D7DDE5;border-radius:999px;background:#fff;color:#4B5563;font:inherit;font-size:13px;font-weight:600;cursor:pointer;text-align:center}.offset-sheet-tabs button[aria-current="true"]{background:var(--brand,#0f5f7a);border-color:var(--brand,#0f5f7a);color:#fff}.home-att-table button{border:0;background:none;color:inherit;font:inherit;text-decoration:none;cursor:pointer;text-align:left}.offset-sheet [role=alert]{color:#8c3f22}@media(max-width:600px){.offset-sheet{margin:auto 0 0;width:100%;max-width:100%;border-radius:20px 20px 0 0;box-sizing:border-box}.offset-sheet>.offset-sheet-head{padding:10px 14px}.offset-sheet>section{padding:14px;padding-bottom:calc(14px + env(safe-area-inset-bottom))}}`;document.head.append(style);}
  document.body.append(dialog);if(depth++===0){previousOverflow=document.body.style.overflow;document.body.style.overflow='hidden';}
  const restoreFocus=document.activeElement;let released=false;
- const entry={dialog,closed:false,fromHistory:false,release:null};sheets.set(historyId,entry);
+ const entry={dialog,closed:false,fromHistory:false,release:null,url:window.location.href};sheets.set(historyId,entry);
  try{history.pushState({...history.state,offsetSheet:historyId},'');}catch{entry.fromHistory=true;}
- const release=()=>{if(released)return;released=true;dialog.remove();if(--depth===0)document.body.style.overflow=previousOverflow;restoreFocus?.focus?.({preventScroll:true});const fromHistory=entry.fromHistory;sheets.set(historyId,{closed:true});if(!fromHistory&&history.state?.offsetSheet===historyId)history.back();if(sheets.size>256)for(const [key,value] of sheets){if(sheets.size<=256)break;if(value.closed)sheets.delete(key);}};entry.release=release;
+ const release=()=>{
+  if(released)return;
+  released=true;
+  dialog.remove();
+  if(--depth===0)document.body.style.overflow=previousOverflow;
+  restoreFocus?.focus?.({preventScroll:true});
+  sheets.set(historyId,{closed:true});
+  if(!entry.fromHistory&&history.state?.offsetSheet===historyId){
+   sheetReturnUrl=entry.url;
+   history.back();
+  }
+  if(sheets.size>256)for(const [key,value] of sheets){if(sheets.size<=256)break;if(value.closed)sheets.delete(key);}
+ };entry.release=release;
  dialog.querySelector('[data-close]').onclick=()=>{dialog.close();release();};
+ const isBackdrop=event=>{
+  if(event.target!==dialog)return false;
+  const {left,right,top,bottom}=dialog.getBoundingClientRect();
+  return event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom;
+ };
+ let pressedBackdrop=false;
+ dialog.addEventListener('pointerdown',event=>{pressedBackdrop=isBackdrop(event);});
+ dialog.addEventListener('pointercancel',()=>{pressedBackdrop=false;});
+ dialog.addEventListener('click',event=>{
+  const dismiss=pressedBackdrop&&isBackdrop(event);
+  pressedBackdrop=false;
+  if(!dismiss)return;
+  event.stopPropagation();
+  dialog.close();
+  release();
+ });
  dialog.addEventListener('close',release,{once:true});
  dialog.showModal();return dialog;
 }

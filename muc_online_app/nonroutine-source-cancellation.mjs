@@ -2,7 +2,7 @@ const fail=(message,status=409)=>{throw Object.assign(Error(message),{status});}
 const actions=new Set(['REPORT_ITEM_REMOVAL','OPPORTUNITY_REMOVAL','SUBTASK_REMOVAL']);
 const cancelPermission='maintenance.nonroutine.review.cancel';
 // The original transaction coordinator serializes this operation with finalization/posting.
-export function createNonroutineReviewCancellation({db,transaction,can,qualifiedAccount,sourceFacts,clock,randomId}){
+export function createNonroutineReviewCancellation({db,voidReport=false,transaction,can,qualifiedAccount,sourceFacts,clock,randomId}){
  return {cancel(caseId,payload,user){return transaction(()=>{
   const item=db.prepare('select * from maintenance_nonroutine_review_cases where id=?').get(caseId);
   if(!item||!can(user,cancelPermission,item))fail('未找到可取消的非例行评议',404);
@@ -13,19 +13,20 @@ export function createNonroutineReviewCancellation({db,transaction,can,qualified
   const revision=payload?.revision;
   if(!reason||reason.length>4000||!clientId||clientId.length>200||!Number.isInteger(revision)||revision<1)fail('请提供取消原因、请求标识和当前事项版本',400);
   const request={clientId,revision,reason};
-  const events=db.prepare("select * from maintenance_nonroutine_review_events where case_id=? and event_type='CANCELLED_BY_AUTHORIZED_OWNER' order by id").all(caseId);
+  const eventType=voidReport?'VOID_REPORT':'CANCELLED_BY_AUTHORIZED_OWNER';
+  if(voidReport&&db.prepare("select 1 from maintenance_standard_work_sources where work_case_id=? union all select 1 from maintenance_nr_library_events where work_case_id=? and action in ('REVISION','PUBLISHED')").get(caseId,caseId))fail('已关联标准或修订，不可直接作废');
+  const events=db.prepare("select * from maintenance_nonroutine_review_events where case_id=? and event_type=? order by id").all(caseId,eventType);
   const prior=events.find(row=>{try{return JSON.parse(row.detail_json).request?.clientId===clientId;}catch{return false;}});
   if(prior){
    const detail=JSON.parse(prior.detail_json),channel=db.prepare('select * from maintenance_nonroutine_review_channels where case_id=?').get(caseId);
    if(prior.actor_id!==user.id||JSON.stringify(detail.request)!==JSON.stringify(request)||item.state!=='CANCELLED'||channel?.state!=='CANCELLED_CLOSED'||Number(item.revision)!==Number(detail.after.caseRevision))fail('取消请求或关闭状态不一致，请核对原记录');
-   closeReview({db,caseId,flightId:item.flight_id,subtaskId:item.subtask_id,user,reason,qualify:()=>qualification,clock,randomId});
    return {caseId,channelId:channel.id,eventId:prior.id,replayed:true};
   }
   if(Number(item.revision)!==revision||item.state==='CANCELLED')fail('事项版本已变化，请刷新后重新核对');
   // Cancellation must cover both frozen and current participants without disclosing a diff.
   const facts=sourceFacts(item,user);
   if(!facts?.available)fail('当前原工作来源或人员范围无法核对，不能取消');
-  return closeReview({db,caseId,flightId:item.flight_id,subtaskId:item.subtask_id,user,reason,qualify:()=>qualification,clock,randomId,eventType:'CANCELLED_BY_AUTHORIZED_OWNER',cause:'AUTHORIZED_REVIEW_CANCELLATION',request});
+  return closeReview({db,caseId,flightId:item.flight_id,subtaskId:item.subtask_id,user,reason,qualify:()=>qualification,clock,randomId,eventType,cause:'AUTHORIZED_REVIEW_CANCELLATION',request});
  });}};
 }
 // Called only inside an already-authorized original source-removal transaction.

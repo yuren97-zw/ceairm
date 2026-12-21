@@ -12,7 +12,7 @@ test('management view shows immutable versions and pending admission without exp
 });
 function harness(t,api,options={}){
   const previous=[globalThis.addEventListener,globalThis.removeEventListener,globalThis.confirm];globalThis.addEventListener=()=>{};globalThis.removeEventListener=()=>{};globalThis.confirm=()=>false;
-  const handlers=new Map(),status={textContent:''},root={innerHTML:'',querySelector:()=>status,addEventListener:(name,handler)=>handlers.set(name,handler),removeEventListener(){}};
+  const handlers=new Map(),status={textContent:''},root={innerHTML:'',querySelector:selector=>selector==='[data-sm-status]'?status:null,addEventListener:(name,handler)=>handlers.set(name,handler),removeEventListener(){}};
   const controller=createStandardManagementWorkbench({root,api,escapeHtml:escape,...options});t.after(()=>{controller.destroy();[globalThis.addEventListener,globalThis.removeEventListener,globalThis.confirm]=previous;});
   return {root,status,controller,input:(name,value)=>handlers.get('input')({target:{name,value}}),click:(attr,dataset={})=>handlers.get('click')({target:{closest:()=>({hasAttribute:name=>name===attr,dataset})}}),submit:()=>handlers.get('submit')({preventDefault(){},target:{matches:selector=>selector==='[data-sm-save]'}})};
 }
@@ -83,4 +83,55 @@ test('management access loss clears previously visible details and blocks stale 
 test('denied management save removes draft reason and pending request instead of offering replay',async t=>{
  let denied=false,posts=0;const h=harness(t,async(path,options)=>{if(options){posts++;throw Object.assign(Error('无管理权限'),{status:403});}return path.endsWith('/s1')?structuredClone(result):{items:[],nextCursor:null};});
  await new Promise(resolve=>setImmediate(resolve));await h.click('data-sm-open',{smOpen:'s1'});await h.click('data-sm-action',{smAction:'update',smVersion:'v1'});h.input('standardReason','不得遗留的操作依据');await h.submit();assert.equal(posts,1);assert.equal(h.controller.hasUnsaved(),false);assert.ok(!h.root.innerHTML.includes('不得遗留的操作依据'));await h.submit();assert.equal(posts,1);
+});
+
+test('clicking an expanded standard again collapses it, protects unsaved input and preserves list filters',async t=>{
+  const requests=[];
+  const h=harness(t,async path=>{
+    requests.push(path);
+    return path.endsWith('/s1')?result:{items:[{id:'s1',title:'检查',status:'DRAFT'}],nextCursor:null};
+  });
+  await new Promise(resolve=>setImmediate(resolve));
+  h.input('standardSearch','检查');
+  const select=()=>h.click('data-sm-open',{smOpen:'s1'});
+  const expectExpanded=expanded=>assert.match(h.root.innerHTML,new RegExp(`data-sm-open="s1" aria-current="${expanded}" aria-expanded="${expanded}"`));
+  await select();
+  expectExpanded(true);
+  assert.match(h.root.innerHTML,/管理历史/);
+  await h.click('data-sm-action',{smAction:'update',smVersion:'v1'});
+  h.input('standardReason','尚未保存');
+  await select();
+  await h.click('data-mw-back');
+  expectExpanded(true);
+  assert.match(h.root.innerHTML,/data-sm-save/);
+  assert.equal(h.controller.hasUnsaved(),true);
+
+  globalThis.confirm=()=>true;
+  const beforeClose=requests.length;
+  await select();
+  expectExpanded(false);
+  assert.doesNotMatch(h.root.innerHTML,/管理历史|尚未保存/);
+  assert.match(h.root.innerHTML,/name="standardSearch" value="检查"/);
+  assert.equal(h.controller.hasUnsaved(),false);
+  assert.equal(requests.length,beforeClose);
+  await h.controller.refresh();
+  expectExpanded(false);
+  assert.equal(requests.filter(path=>path.endsWith('/s1')).length,1);
+
+  await select();
+  expectExpanded(true);
+  await h.click('data-mw-back');
+  expectExpanded(false);
+  assert.doesNotMatch(h.root.innerHTML,/管理历史/);
+});
+
+test('paused applicability removes both aircraft inputs from the standard draft form',()=>{
+  for(const mode of ['create','update','revise']){
+    const paused=renderStandardManagement({mode,aircraftEnabled:false},escape);
+    assert.doesNotMatch(paused,/name="(?:standard_applicability|standard_codes|standardFilterAircraft)"/);
+    assert.match(paused,/name="standard_workScope"/);
+    const enabled=renderStandardManagement({mode,aircraftEnabled:true},escape);
+    assert.match(enabled,/name="standard_applicability"/);
+    assert.match(enabled,/name="standard_codes"/);
+  }
 });

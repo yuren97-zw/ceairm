@@ -22,8 +22,12 @@ create table if not exists maintenance_hour_period_history(
 );`;
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const monthKey=value=>{if(typeof value!=='string' || !/^\d{4}-(0[1-9]|1[0-2])$/.test(value) || Number(value.slice(0,4))<1900)throw fail('账期须为有效年月');return value;};
-export function createMaintenanceHourPeriods({db,transaction,can,qualifiedAccount,listAccounts=()=>[],clock,randomId}) {
-  function state(month){monthKey(month);return db.prepare('select * from maintenance_hour_periods where month=?').get(month) || {month,state:'UNKNOWN',revision:0};}
+export function createMaintenanceHourPeriods({db,independent=false,transaction,can,qualifiedAccount,listAccounts=()=>[],clock,randomId}) {
+  function state(month){
+    monthKey(month);
+    const row=db.prepare('select * from maintenance_hour_periods where month=?').get(month) || {month,state:'UNKNOWN',revision:0};
+    return independent&&row.state==='UNKNOWN'?{...row,state:'OPEN'}:row;
+  }
   function authorize(user,action){if(!can(user,`maintenance.hours.period.${action}`))throw fail('当前账户没有全维修范围的账期操作权限',403);}
   function capabilities(user){return {view:can(user,'maintenance.hours.period.view'),assign:can(user,'maintenance.hours.period.assign'),confirm:can(user,'maintenance.hours.period.confirm')};}
   function candidates(query,user){

@@ -78,12 +78,18 @@ test('ordinary reviewers see only their own hours and basis, including before an
   assert.throws(() => service.submitOpinion(id, { revision: 1, hours: 9, basis: 'changed' }, reviewers[0]), { status: 409 });
 });
 
-test('opinion revisions and eligibility are rechecked, and unqualified cannot submit', t => {
+test('work opinion is immutable before sealing and eligibility is rechecked', t => {
   const { db, service, id, boss, reviewers } = fixture(t);
   service.submitOpinion(id, { revision: 0, hours: 2, basis: 'first' }, reviewers[0]);
   assert.throws(() => service.submitOpinion(id, { revision: 0, hours: 3, basis: 'stale' }, reviewers[0]), { status: 409 });
-  service.submitOpinion(id, { revision: 1, hours: 3, basis: 'revised' }, reviewers[0]);
-  assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_opinion_history').get().n), 2);
+  assert.throws(()=>service.submitOpinion(id, { revision: 1, hours: 3, basis: 'revised' }, reviewers[0]),{status:409,message:/已评审/});
+  const locked=service.view(id,reviewers[0]);
+  assert.equal(locked.capabilities.submitOpinion,false);
+  assert.equal(locked.opinions[0].hours,2);
+  assert.equal(locked.state,'IN_REVIEW');
+  assert.equal(service.list({},reviewers[0]).items[0].canReview,false);
+  assert.equal(service.view(id,reviewers[1]).capabilities.submitOpinion,true);
+  assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_opinion_history').get().n), 1);
   reviewers[1].active = false;
   assert.throws(() => service.submitOpinion(id, { revision: 0, hours: 2, basis: 'inactive' }, reviewers[1]), { status: 404 });
   reviewers[1].active = true;
@@ -100,23 +106,25 @@ test('tied extremes remove exactly one high and one low, and zero is distinct fr
 
 test('shared suggestions are append-only annotations from qualified participants', t => {
   const { db, service, id, reviewers } = fixture(t);
-  service.submitOpinion(id, { revision: 0, hours: 1.5, basis: 'open' }, reviewers[0]);
   const beforeCase = db.prepare('select * from maintenance_nonroutine_review_cases where id=?').get(id);
   const beforeOpinions = db.prepare('select * from maintenance_nonroutine_review_opinions where case_id=?').all(id);
   const make = (field, proposedValue) => ({ clientId: `suggest-${field}`, field, proposedValue, reason: '根据现场范围核对', privacyAcknowledged: true });
   service.suggest(id, make('title', '更新后名称'), reviewers[0]);
   assert.deepEqual(db.prepare('select * from maintenance_nonroutine_review_cases where id=?').get(id), beforeCase);
   assert.deepEqual(db.prepare('select * from maintenance_nonroutine_review_opinions where case_id=?').all(id), beforeOpinions);
+  service.submitOpinion(id, { revision: 0, hours: 1.5, basis: 'open' }, reviewers[0]);
+  assert.throws(()=>service.suggest(id, make('chapter','33'),reviewers[0]),{status:409});
   assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_suggestions').get().n), 1);
 });
 
-test('public suggestion contract rejects hours, private fields and missing privacy acknowledgement', t => {
+test('work suggestions allow durations without acknowledgement and retain field restrictions', t => {
   const { service, id, reviewers, user } = fixture(t);
-  service.submitOpinion(id, { revision: 0, hours: 1.5, basis: 'open' }, reviewers[0]);
   const outsider = user('outsider', ['view']);
   assert.throws(() => service.suggest(id, { clientId:'x'.repeat(8), field:'title', proposedValue:'test', reason:'r', privacyAcknowledged:true }, outsider), { status: 404 });
-  assert.throws(() => service.suggest(id, { clientId:'x'.repeat(8), field:'title', proposedValue:'test', reason:'r' }, reviewers[0]), { status: 400 });
-  assert.throws(() => service.suggest(id, { clientId:'x'.repeat(8), field:'title', proposedValue:'含 5 小时', reason:'r', privacyAcknowledged:true }, reviewers[0]), { status: 400 });
+  const payload={clientId:'scope_duration',field:'workScope',proposedValue:'观察 5 小时',reason:'补充范围'};
+  assert.throws(()=>service.suggest(id,{...payload,hours:5},reviewers[0]),{status:400});
+  service.suggest(id,payload,reviewers[0]);
+  assert.equal(service.view(id,reviewers[0]).suggestions[0].proposedValue,payload.proposedValue);
 });
 
 test('private opinion history is restricted to self or authorized full readers', t => {
@@ -158,4 +166,51 @@ test('seats remaining field is accurate throughout the lifecycle', t => {
   assert.equal(sealed.seatsRemaining, 0);
   assert.equal(sealed.seatsFilled, 12);
   assert.equal(sealed.state, 'SEALED');
+});
+
+test('work duty filters apply before pagination and honor the actor’s current scope', t => {
+  const {service,id,input,reviewers,user}=fixture(t);
+  const applicant=user(input.applicantId,['view']);
+  const reviewer=reviewers[0];
+  for(let index=2;index<=55;index++){
+    service.create({...input,applicationRevision:index,applicantId:'another-applicant'});
+  }
+  assert.equal(service.list({},applicant).items.length,50);
+  const mine=service.list({duty:'mine'},applicant);
+  assert.deepEqual(mine.items.map(item=>item.id),[id]);
+  assert.equal(mine.nextCursor,null);
+  const first=service.list({duty:'pending'},reviewer);
+  const second=service.list({duty:'pending',cursor:first.nextCursor},reviewer);
+  assert.equal(new Set([...first.items,...second.items].map(item=>item.id)).size,55);
+  service.submitOpinion(id,{revision:0,hours:2,basis:'仅本人可查看的意见依据'},reviewer);
+  const reviewed=service.list({duty:'reviewed'},reviewer);
+  assert.deepEqual(reviewed.items.map(item=>item.id),[id]);
+  assert.doesNotMatch(JSON.stringify(reviewed),/仅本人可查看/);
+  reviewer.scope=false;
+  assert.deepEqual(service.list({duty:'reviewed'},reviewer).items,[]);
+  assert.throws(()=>service.list({duty:'invalid'},applicant),{status:400});
+});
+
+test('five-field review saves suggestions and a private hours proposal atomically with optional basis', t => {
+  const { service, id, db, reviewers } = fixture(t);
+  const snapshot = db.prepare('select application_json from maintenance_nonroutine_review_cases where id=?').get(id);
+  db.prepare('update maintenance_nonroutine_review_cases set application_json=? where id=?')
+    .run(JSON.stringify({...JSON.parse(snapshot.application_json),ruleBasedHours:true}),id);
+  const fieldChoices={
+    category:{choice:'change',value:'其他',clientId:'batch_category'},
+    chapter:{choice:'accept'},title:{choice:'accept'},workScope:{choice:'change',value:'持续观察 3 小时',clientId:'batch_scope'},
+    hours:{choice:'change',value:'2.5'}
+  };
+  assert.throws(()=>service.submitOpinion(id,{revision:0,fieldChoices:{...fieldChoices,hours:{choice:'change',value:'2.55'}}},reviewers[0]),/0.1/);
+  assert.equal(service.view(id,reviewers[0]).suggestions.length,0);
+  const review=service.submitOpinion(id,{revision:0,fieldChoices},reviewers[0]);
+  assert.equal(review.opinions[0].submittedAt,db.prepare('select submitted_at from maintenance_nonroutine_review_opinions where case_id=?').get(id).submitted_at);
+  assert.equal(review.suggestions.find(s=>s.field==='workScope').clientId,'batch_scope');
+  assert.equal(review.opinions[0].basis,'');
+  assert.equal(review.opinions[0].hours,null);
+  assert.equal(review.opinions[0].fieldChoices.hours.value,2.5);
+  assert.equal(review.suggestions.find(s=>s.field==='category').proposedValue,'其他');
+  assert.equal(review.suggestions.find(s=>s.field==='workScope').proposedValue,'持续观察 3 小时');
+  assert.equal(service.view(id,reviewers[1]).opinions.length,0);
+  assert.equal(service.view(id,reviewers[1]).suggestions.length,0);
 });

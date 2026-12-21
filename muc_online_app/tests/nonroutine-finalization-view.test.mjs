@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {initialFinalDraft,renderFinalizationSection,renderAllocationPreview} from '../public/nonroutine-finalization-view.mjs';
 const escape=value=>String(value??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
-const review={application:{category:'单项工作',chapter:'29',title:'检查',workScope:'左侧',requestedHours:2},capabilities:{readAllOpinions:true,finalize:true},
+const review={id:'sample',application:{category:'单项工作',chapter:'29',title:'检查',workScope:'左侧',requestedHours:2},capabilities:{readAllOpinions:true,finalize:true},
   opinions:[{personId:'r1',hours:6,basis:'PRIVATE-REVIEW'}],statistics:{trimmedMean:6.5,median:6.5},sourceParticipants:[{personId:'worker',personName:'原参与人',role:'主做'}]};
-test('finalization form requires explicit recognition and role verification, never prefilling reference statistics',()=>{
-  const draft=initialFinalDraft(review);assert.equal(draft.decision.recognizedHours,'');assert.equal(draft.participantsVerified,false);assert.equal(draft.admissionDecision,'');
+test('finalization form requires explicit recognition and read-only original roles, never prefilling reference statistics',()=>{
+  const draft=initialFinalDraft(review);assert.equal(draft.decision.recognizedHours,'');assert.equal(draft.participantsVerified,undefined);assert.equal(draft.admissionDecision,'');
   const html=renderFinalizationSection(review,draft,null,escape);
   assert.match(html,/name="final_recognizedHours"[^>]*value=""/);assert.match(html,/去最高、最低各1项，分母10/);assert.match(html,/PRIVATE-REVIEW/);
-  assert.ok(!html.includes('type="checkbox" checked'));
+  assert.doesNotMatch(html,/finalRole|participantsVerified|roleVerificationReason/);
+  assert.match(html,/参与人员及核算角色[\s\S]*原参与人 · 主做/);
+  assert.match(html,/<details data-mw-disclosure="preview-[^"]+" ><summary>工时分配及差异预览/);
   const hidden=renderFinalizationSection({...review,capabilities:{readAllOpinions:false}},draft,null,escape);assert.equal(hidden,'');
 });
 test('locked zero recognition shows actual channel status and separate statistical and handling months',()=>{
@@ -36,4 +38,19 @@ test('changed construction facts show original and current values and require ex
  assert.match(html,/原评议依据已变化/);assert.match(html,/原&lt;范围>/);assert.match(html,/不能直接入账/);assert.match(html,/name="final_sourceFactsReviewed" type="checkbox"  required/);assert.match(html,/不开启第二轮/);
  const readonly=renderFinalizationSection({...review,capabilities:{readAllOpinions:true}},null,{decision:{},channel:{state:'NEEDS_ATTENTION'},sourceFacts:facts,attempts:[{detail:{code:'SOURCE_FACTS_CHANGED_AFTER_FINALIZATION'}}]},escape);
  assert.match(readonly,/入账已挂起/);assert.ok(!readonly.includes('final_sourceFactsReviewed'));
+});
+
+test('applicant result distinguishes admission intent from publication without showing private review data',()=>{
+  const applicantReview={...review,capabilities:{readAllOpinions:false}};
+  const final={decision:{...review.application,recognizedHours:0},admissionDecision:'INCLUDE',
+    channel:{state:'APPROVED_PENDING_SYNC'},reason:'PRIVATE-REASON',participants:[{personId:'PRIVATE-PERSON'}]};
+  const awaiting=renderFinalizationSection(applicantReview,null,{...final,standardProgress:{state:'AWAITING_PUBLICATION'}},escape);
+  assert.match(awaiting,/拟纳入/);
+  assert.match(awaiting,/已准入，待正式发布/);
+  assert.match(awaiting,/已认定待同步/);
+  assert.doesNotMatch(awaiting,/PRIVATE-|data-nr-sync/);
+  const published=renderFinalizationSection(applicantReview,null,{...final,standardProgress:{state:'PUBLISHED'}},escape);
+  assert.match(published,/已正式发布/);
+  const bounded=renderFinalizationSection(applicantReview,null,final,escape);
+  assert.doesNotMatch(bounded,/标准库办理进度/);
 });

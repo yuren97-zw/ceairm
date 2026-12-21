@@ -4,8 +4,9 @@ const start=source.indexOf('async function openMaintenanceSubtaskDialog('),end=s
 function setup(apiRequest){
  let html='',message='',retry;const requests=[];
  const dialog={open:false,dataset:{},setAttribute(){},showModal(){this.open=true;}};
- const body={get innerHTML(){return html;},set innerHTML(v){html=v;},querySelector(selector){return selector==='p'?{set textContent(v){message=v;}}:html.includes('data-maint-subtask-retry')?{addEventListener(_type,fn){retry=fn;}}:null;}};
- const ctx=vm.createContext({document:{activeElement:null},hasRbac:c=>c==='maintenance.content.manage',alert:()=>{},ensureMaintenanceDialogs:()=>{},$:s=>s==='#maintenanceTaskDialog'?dialog:body,
+ const sourceButtons={'[data-maint-choose-reviewed]':{},'[data-maint-register-unlisted]':{}};
+ const body={insertAdjacentHTML(_position,markup){html+=markup;},get innerHTML(){return html;},set innerHTML(v){html=v;},querySelector(selector){if(html.includes('data-maint-choose-reviewed')&&sourceButtons[selector])return sourceButtons[selector];return selector==='p'?{set textContent(v){message=v;}}:html.includes('data-maint-subtask-retry')?{addEventListener(_type,fn){retry=fn;}}:null;}};
+ const ctx=vm.createContext({hasRbac:c=>c==='maintenance.content.manage',alert:()=>{},ensureMaintenanceDialogs:()=>{},maintenanceTowStandardOnly:()=>false,syncMaintenanceWorkReportViewport:()=>{},$:s=>s==='#maintenanceTaskDialog'?dialog:body,
  maintenanceSubtaskFormHtml:(_f,_s,hours)=>'FORM HOURS '+hours,apiRequest:async url=>{requests.push(url);return apiRequest(url);}});
  vm.runInContext(source.slice(start,end),ctx);
  return {dialog,body,ctx,requests,message:()=>message,retry:()=>retry()};
@@ -26,4 +27,12 @@ test('closing and reopening cannot let an old load replace the current flight fo
  const current=vm.runInContext('openMaintenanceSubtaskDialog({id:"new"})',f.ctx);
  responses[1]({towDefaultHours:6});await current;responses[0]({towDefaultHours:1});await old;
  assert.equal(f.body.innerHTML,'FORM HOURS 6');
+});
+
+test('maintenance opportunity shows both source choices before opening either dialog',async()=>{
+ const f=setup(async()=>({towDefaultHours:3,sourceSelectionRequired:true}));
+ await vm.runInContext('openMaintenanceSubtaskDialog({id:"f"})',f.ctx);
+ assert.match(f.body.innerHTML,/data-maint-choose-reviewed>从已评议数据库选择/);
+ assert.match(f.body.innerHTML,/data-maint-register-unlisted>新增未收录非例行工作/);
+ assert.deepEqual(f.requests,['/maintenance/nonroutine-options']);
 });

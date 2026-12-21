@@ -4,7 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 
 const source = await fs.readFile(new URL("../server.mjs", import.meta.url), "utf8");
-const start = source.indexOf("function maintenancePersonalReviewEstimates(");
+const start = source.indexOf("function maintenancePersonalReviewSummary(");
 const end = source.indexOf("\nfunction maintenancePersonalStats(", start);
 test("personal pending estimates preserve zero, exclude other participants and remove finalized applications", () => {
   let finalized = false;
@@ -18,13 +18,13 @@ test("personal pending estimates preserve zero, exclude other participants and r
     }) },
     maintenanceNonroutineAssessment: row => ({ participants_json: JSON.stringify([{ personId: row.id === "other" ? "someone-else" : "me" }]) }),
     maintenanceNonroutineHourAssessment: row => ({
-      reviewPending: !finalized, reviewCaseId: row.id, requestedHours: 2,
+      pending: !finalized, reviewPending: !finalized, reviewCaseId: row.id, requestedHours: 2,
       personalEstimates: [{ personId: "me", hours: row.id === "zero" ? 0 : null }]
     }),
-    maintenanceDisplayFlightNo: () => "FLIGHT"
+    maintenanceLocationName: () => "TEST", maintenanceDisplayFlightNo: () => "FLIGHT"
   });
   vm.runInContext(source.slice(start, end), sandbox);
-  const result = sandbox.maintenancePersonalReviewEstimates("2026-11", { personId: "me" });
+  const result = sandbox.maintenancePersonalReviewSummary("2026-11", { personId: "me" }).underReview;
   assert.equal(result.count, 2);
   assert.equal(result.unallocatedCount, 1);
   assert.equal(result.estimatedHours, null);
@@ -32,5 +32,5 @@ test("personal pending estimates preserve zero, exclude other participants and r
   assert.equal(result.items[0].submittedOpinions, 3);
   assert.ok(result.items.every(item => item.reviewCaseId !== "other"));
   finalized = true;
-  assert.equal(sandbox.maintenancePersonalReviewEstimates("2026-11", { personId: "me" }).count, 0);
+  assert.equal(sandbox.maintenancePersonalReviewSummary("2026-11", { personId: "me" }).underReview.count, 0);
 });

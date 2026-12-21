@@ -1,3 +1,4 @@
+import {aircraftScopeMatches} from './maintenance-nonroutine-aircraft.mjs';
 // Publishing is a separately granted business authority, including for a system administrator.
 export function standardPublicationAuthorized({db,hasAll},user){
   if(!user?.id||user.status!=='active'||!user.personId)return false;
@@ -22,6 +23,12 @@ export function standardPublicationApplicability(aircraft,config){
   const groups=[];
   for(const code of aircraft.aircraftCodes){
     if(typeof code!=='string'||code!==code.trim().toUpperCase())return denied('机型代码须与规范精确代码一致。');
+    if(code.startsWith('GROUP:')){
+      const group=config.groups.find(group=>group.codes.some(member=>aircraftScopeMatches({aircraftCodes:[code]},member,config)));
+      if(!group)return denied('标准机型组的冻结成员已变更，请建立修订后重新确认。');
+      groups.push({code,groupId:group.id});
+      continue;
+    }
     const matches=config.groups.filter(group=>group.enabled!==false&&Array.isArray(group.codes)&&group.codes.includes(code));
     if(matches.length!==1||typeof matches[0].id!=='string'||!matches[0].id.trim())return denied(`机型 ${code} 未在当前有效配置中唯一登记，请先核对。`);
     groups.push({code,groupId:matches[0].id});
