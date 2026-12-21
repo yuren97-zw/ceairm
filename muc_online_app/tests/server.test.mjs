@@ -5822,7 +5822,7 @@ test("release and routine reports can submit from two previously opened views in
   assert.equal(saved.res.statusCode, 200, JSON.stringify(saved.payload));
   assert.equal((await changed.submitRoutine()).res.statusCode, 409);
   assert.equal((await changed.submitRelease()).res.statusCode, 200);
-  assert.equal(db.prepare("select count(*) n from maintenance_report_batches where flight_id=? and report_type='routine'").get(changed.flight.id).n, 0);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=? and report_type='routine'").get(changed.flight.id).n), 0);
   assert.equal(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='routine'").get(changed.flight.id).payload_json.includes("其他人已更新"), true);
 
   const ruleChanged = await create("rule");
@@ -5830,7 +5830,7 @@ test("release and routine reports can submit from two previously opened views in
   const staleRule = await ruleChanged.submitRoutine();
   assert.equal(staleRule.res.statusCode, 409);
   assert.equal(staleRule.payload.code, "MAINTENANCE_REPORT_CONFLICT");
-  assert.equal(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(ruleChanged.flight.id).n, 0);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(ruleChanged.flight.id).n), 0);
 
   const rosterChanged = await create("roster");
   const redispatch = await request(rosterChanged.base + "/dispatch", { method: "POST", cookie: rootCookie, body: {
@@ -5839,7 +5839,7 @@ test("release and routine reports can submit from two previously opened views in
   } });
   assert.equal(redispatch.res.statusCode, 200, JSON.stringify(redispatch.payload));
   assert.equal((await rosterChanged.submitRoutine()).payload.code, "MAINTENANCE_REPORT_CONFLICT");
-  assert.equal(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(rosterChanged.flight.id).n, 0);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(rosterChanged.flight.id).n), 0);
 });
 
 test('release reporting and confirmation reject actors without release authority on the server side',async()=>{
@@ -7120,7 +7120,7 @@ test('selected nonroutine projects keep a single locked origin and only-subtask 
     const endpoint=flightUrl(batchFlight)+'/nonroutine-selections';
     const makeBatch=()=>[standardId,otherAircraftId].map(standardId=>({standardId,standardVersion:1,selectionId:'sel-'+randomBytes(18).toString('hex')}));
     const batch={entryPoint:'dispatch',items:makeBatch()};
-    const count=table=>db.prepare('select count(*) n from maintenance_'+table+' where flight_id=?').get(batchFlight.id).n;
+    const count=table=>Number(db.prepare('select count(*) n from maintenance_'+table+' where flight_id=?').get(batchFlight.id).n);
     await call(endpoint,'POST',{...batch,items:[batch.items[0],batch.items[0]]},root,400);
     await call(endpoint,'POST',{...batch,items:[batch.items[0],{...batch.items[1],standardVersion:99}]},root,409);
     assert.equal(count('nonroutine_selections'),0);
@@ -7492,7 +7492,7 @@ test("routine reporting updates the formal roster atomically for a scoped partic
   const report = (await call(base+"/reports",newCookie)).payload.report;
   assert.equal(report.progress.batches.routine.entries[0].personId,replacement.personId);
   assert.equal(audit().length,2);
-  assert.equal(JSON.parse(audit()[1].detail).source,"submit");
+  assert.deepEqual(audit().map(row=>JSON.parse(row.detail).source).sort(),["save","submit"]);
   const releaseUrl = base+"/reports/release";
   assert.notEqual((await call(releaseUrl,oldCookie,"PUT",{expectedUpdatedAt:await version()})).res.statusCode,200);
   assert.equal((await call(releaseUrl,newCookie,"PUT",{expectedUpdatedAt:await version()})).res.statusCode,200);
