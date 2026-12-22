@@ -4335,7 +4335,6 @@ function settleMaintenanceTestRunSorties(flightId, actor){
     const decision=final?JSON.parse(final.decision_json):null;
     if((decision?.category??source.category)!=='试车'){service.settle(source.subtask_id,actor,{stillTestRun:false});continue;}
     if(source.effective_hours===null&&source.review_case_id)continue;
-    if(source.review_case_id&&decision?.recognizedHours===0){service.settle(source.subtask_id,actor,{stillTestRun:false});continue;}
     const batch=db.prepare("select 1 from maintenance_report_entries e join maintenance_report_batches b on b.id=e.batch_id where e.owner_type='subtask' and e.owner_id=? and b.report_type='nonroutine' limit 1").get(source.subtask_id);
     const hours=db.prepare("select count(*) as total,sum(case when status='已确认' then 1 else 0 end) as final_count from maintenance_effective_hour_results where owner_type='subtask' and owner_id=?").get(source.subtask_id);
     if(batch&&Number(hours.total)>0&&Number(hours.total)===Number(hours.final_count))service.settle(source.subtask_id,actor,{eligible:true});
@@ -5270,6 +5269,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
     const normalized = normalizeMaintenanceAssignments("subtask", owner, Array.isArray(raw?.assignments) ? raw.assignments : []);
     if (!normalized.length) throw maintenanceReviewError(`新增非例行 ${index + 1}：请至少选择一名人员`);
     const testRun=normalizeTestRunInput(raw,payload.category,new Map(allPeople('maintenance').filter(person=>personnelAccess.allows(user,'maintenance',person.id)).map(person=>[person.id,person])),{workDate:db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date,required:testRunSortiesEnabled()&&payload.category==='试车'});
+    if(testRun&&normalized.some(entry=>entry.role!=='辅助'))throw maintenanceReviewError('试车补录工时只允许填写实际辅助人员');
     const source=sources.prepare({flightId,clientId:raw?.clientId,snapshot:{...(testRun?{testRun}:{}),definition:{category:payload.category,chapter:payload.cardNo,title:payload.title,workScope:payload.content,standardHours:payload.standardHours,priority:payload.priority,remark:payload.remark},participants:normalized.map(item=>({personId:item.person.id,role:item.role}))}});
     if(seen.has(source.clientId))throw maintenanceReviewError('同一补录来源标识在本次请求中重复，请核对原项',409);seen.add(source.clientId);
     if(source.replayed)return {owner,payload,normalized,source,replayed:true};
@@ -5638,6 +5638,7 @@ function deleteMaintenanceFlight(flightId, manager, reason = "") {
     const current=db.prepare('select * from maintenance_flights where id=?').get(flightId);
     if(!current||current.status!==flight.status||current.updated_at!==flight.updated_at||current.report_finalized_at!==flight.report_finalized_at||current.archived_at!==flight.archived_at)throw maintenanceReviewError('维修机会已变化，请刷新后重新核对删除',409);
     manager = currentMaintenanceDeletionActor(manager, current);
+    for(const item of db.prepare("select subtask_id from maintenance_test_run_sorties where flight_id=?").all(flightId))preserveTestRunBeforeSourceRemoval(item.subtask_id,manager.id,reason);
     retainMaintenanceReportSourcesForFlight(flightId,manager);
     const snapshot = maintenanceFlightDeletionSnapshot(flightId);
     if(db.prepare("select 1 from maintenance_nonroutine_corrections where flight_id=?").get(flightId))throw maintenanceReviewError('该机会包含独立工时更正，请保留原来源及差额轨迹',409);
@@ -5698,6 +5699,7 @@ function deleteMaintenanceSubtask(subtaskId, manager, reason = "") {
     const currentFlight=db.prepare('select * from maintenance_flights where id=?').get(flight.id),currentSubtask=db.prepare('select * from maintenance_subtasks where id=?').get(subtaskId);
     if(!currentFlight||!currentSubtask||currentFlight.status!==flight.status||currentFlight.updated_at!==flight.updated_at||currentFlight.report_finalized_at!==flight.report_finalized_at||currentFlight.archived_at!==flight.archived_at||currentSubtask.updated_at!==subtask.updated_at||currentSubtask.status!==subtask.status)throw maintenanceReviewError('机会或工作已变化，请刷新后重新核对删除',409);
     manager = currentMaintenanceDeletionActor(manager, currentFlight, subtaskId);
+    preserveTestRunBeforeSourceRemoval(subtaskId,manager.id,deletionReason);
     retainMaintenanceReportSourcesForFlight(flight.id,manager);
     if(db.prepare('select 1 from maintenance_nonroutine_corrections where subtask_id=?').get(subtaskId))throw maintenanceReviewError('该工作包含独立工时更正，请保留原来源及差额轨迹',409);
     const before = maintenanceFlightDeletionSnapshot(flight.id);
@@ -7664,6 +7666,7 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
     const draftRun=previousDrafts.find(entry=>entry.clientId===raw.clientId)||json(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId)?.payload_json,{}).participantDrafts?.find(entry=>entry.subtaskId===item.id);
     const runPayload=Object.hasOwn(raw,'testRunPersonIds')?raw:draftRun?.testRunPersonIds?{...raw,testRunPersonIds:draftRun.testRunPersonIds,...(draftRun.testRunWorkDate?{testRunWorkDate:draftRun.testRunWorkDate}:{})}:raw;
     const run=normalizeTestRunInput(runPayload,category,peopleById||new Map(maintenanceReportPeople(flightId).map(person=>[person.id,person])),{previous:oldRun,workDate,required:testRunSortiesEnabled()&&requireTestRun&&category==='试车'});
+    if(run&&entries.some(entry=>entry.role!=='辅助'))throw maintenanceReviewError('试车工时只允许填写实际辅助人员，试车人请在独立架次栏选择');
     items.push({ testRun:run, row: item, chapter, title, category, standardHours, reportExplanation, entries, submission, remark:raw.remark===undefined?item.remark:String(raw.remark).trim().slice(0,1000) });
   }
   const omitted = [...existing.values()].filter(item => !seen.has(item.id));
@@ -7854,8 +7857,15 @@ function withdrawNonroutineReportSource(caseId,flightId,subtaskId,user,sourceAct
   if(channel.state!=='WAITING_REVIEW')db.prepare("update maintenance_nonroutine_review_channels set state='CANCELLED_CLOSED',updated_at=? where case_id=?").run(stamp,caseId);
 }
 
+function preserveTestRunBeforeSourceRemoval(id,actor,reason){
+  const service=testRunSorties(),record=service.get(id);
+  if(!record)return;
+  if(record.status==='CONFIRMED'||service.history(id).some(entry=>JSON.parse(entry.after_json).status==='CONFIRMED'))
+    throw maintenanceReviewError('该工作已有正式试车架次及履历，不允许删除原来源；请保留并使用独立架次更正或冲销',409);
+  if(record.status==='PENDING')service.settle(id,actor,{stillTestRun:false,reason:'原报工来源撤销'+(reason?'：'+String(reason).trim():'')});
+}
 function deleteMaintenanceSubtaskForReport(subtask, user) {
-  if(testRunSorties().get(subtask.id)?.status==='PENDING')testRunSorties().stage(subtask.id,subtask.flight_id,null,user.id);
+  preserveTestRunBeforeSourceRemoval(subtask.id,user.id);
   retainMaintenanceReportSourcesForFlight(subtask.flight_id,user);
   const assessment = maintenanceNonroutineAssessment(subtask);
   if (assessment?.review_case_id) {
@@ -13854,7 +13864,7 @@ async function routeRequestMaintenance(req, res) {
       if(!hasRbac(login,'maintenance.view')||!hasRbac(login,'maintenance.archive.modify'))return send(res,403,{error:'没有管理已确认试车架次的权限'});
       const id=routeParam(testRunCorrection[1]),service=testRunSorties(),previous=service.get(id);
       if(!previous||!maintenanceReviewPersonnelScope(login,previous.flightId).canEditEntireTree||previous.people.some(row=>!personnelAccess.allows(login,'maintenance',row.personId)))return send(res,404,{error:'试车记录不存在或超出范围'});
-      const getHistory=()=>service.history(id).map(row=>({revision:Number(row.revision),actorId:row.actor_id,reason:row.reason,before:row.before_json?JSON.parse(row.before_json):null,after:JSON.parse(row.after_json),at:row.created_at}));
+      const getHistory=()=>service.history(id).map(row=>({revision:Number(row.revision),actorId:row.actor_id,reason:row.reason,before:row.before_json?JSON.parse(row.before_json):null,after:(({request,...snapshot})=>snapshot)(JSON.parse(row.after_json)),at:row.created_at}));
       const canSeeHistory=(user,history)=>history.every(row=>[...(row.before?.people||[]),...row.after.people].every(person=>personnelAccess.allows(user,'maintenance',person.personId)));
       if(method==='GET'){
         const history=getHistory();

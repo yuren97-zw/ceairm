@@ -24,7 +24,7 @@ export function createTestRunSorties({db,clock}){
   const r=db.prepare('select * from maintenance_test_run_sorties where subtask_id=?').get(id);if(!r)return null;
   return {subtaskId:r.subtask_id,flightId:r.flight_id,workDate:r.work_date,status:r.status,revision:Number(r.revision),people:db.prepare('select * from maintenance_test_run_sortie_people where subtask_id=? order by person_id').all(id).map(p=>({personId:p.person_id,name:p.user_name,team:p.team,halfUnits:Number(p.half_units)}))};
  };
- const write=(id,flightId,data,status,actor,reason,{expectedRevision,requestId}={})=>{
+ const write=(id,flightId,data,status,actor,reason,{expectedRevision,requestId,request}={})=>{
   const before=get(id);
   if(requestId){
    const replay=db.prepare('select after_json,reason from maintenance_test_run_sortie_revisions where subtask_id=? and request_id=?').get(id,requestId);
@@ -46,7 +46,7 @@ export function createTestRunSorties({db,clock}){
   const put=db.prepare('insert into maintenance_test_run_sortie_people(subtask_id,person_id,user_name,team,half_units) values(?,?,?,?,?)');
   for(const row of data.people)put.run(id,row.personId,row.name,row.team,row.halfUnits);
   const after={subtaskId:id,flightId,workDate:data.workDate,status,revision,people:data.people};
-  db.prepare('insert into maintenance_test_run_sortie_revisions(subtask_id,revision,actor_id,reason,request_id,before_json,after_json,created_at) values(?,?,?,?,?,?,?,?)').run(id,revision,String(actor||''),reason,requestId||null,before?JSON.stringify(before):null,JSON.stringify(after),stamp);
+  db.prepare('insert into maintenance_test_run_sortie_revisions(subtask_id,revision,actor_id,reason,request_id,before_json,after_json,created_at) values(?,?,?,?,?,?,?,?)').run(id,revision,String(actor||''),reason,requestId||null,before?JSON.stringify(before):null,JSON.stringify(request?{...after,request}:after),stamp);
   return after;
  };
  const stage=(id,flightId,data,actor)=>{
@@ -58,10 +58,10 @@ export function createTestRunSorties({db,clock}){
   if(!data)return previous?.status==='PENDING'?write(id,flightId,previous,'VOID',actor,'未确认试车撤销'):previous;
   return write(id,flightId,data,'PENDING',actor,'保存试车来源');
  };
- const settle=(id,actor,{eligible,stillTestRun=true}={})=>{
+ const settle=(id,actor,{eligible,stillTestRun=true,reason}={})=>{
   const previous=get(id);
   if(previous?.status!=='PENDING')return previous;
-  if(!stillTestRun)return write(id,previous.flightId,previous,'VOID',actor,'非例行终审调整为非试车类别');
+  if(!stillTestRun)return write(id,previous.flightId,previous,'VOID',actor,reason||'非例行终审调整为非试车类别');
   if(!eligible)return previous;
   return write(id,previous.flightId,previous,'CONFIRMED',actor,'原非例行工作正式确认');
  };
@@ -70,9 +70,20 @@ export function createTestRunSorties({db,clock}){
   const reason=typeof raw.reason==='string'?raw.reason.trim():'';
   const requestId=typeof raw.requestId==='string'?raw.requestId:'';
   if(!reason||reason.length>1000||!/^[A-Za-z0-9_-]{8,100}$/.test(requestId)||!Number.isSafeInteger(raw.revision)||!['VOID','REPLACE'].includes(raw.action))throw fail('试车更正须提供版本、原因及有效请求标识');
-  if(!db.prepare('select 1 from maintenance_test_run_sortie_revisions where subtask_id=? and request_id=?').get(id,requestId)&&old.status!=='CONFIRMED')throw fail('该试车记录已冲销',409);
+  if(raw.action==='REPLACE'&&(!Array.isArray(raw.testRunPersonIds)||!raw.testRunWorkDate))throw fail('更正试车架次须明确选择实际日期和试车人员');
+  const request={actorId:String(actor),action:raw.action,revision:raw.revision,reason,
+   ...(raw.action==='REPLACE'?{personIds:[...raw.testRunPersonIds].sort(),workDate:raw.testRunWorkDate}:{})};
+  const replay=db.prepare('select after_json,reason,actor_id from maintenance_test_run_sortie_revisions where subtask_id=? and request_id=?').get(id,requestId);
+  if(replay){
+   const {request:original,...result}=JSON.parse(replay.after_json);
+   const oldRequestMatches=replay.actor_id===String(actor)&&replay.reason===reason&&result.revision===raw.revision+1&&
+     (raw.action==='VOID'?result.status==='VOID':result.status==='CONFIRMED'&&result.workDate===raw.testRunWorkDate&&JSON.stringify(result.people.map(p=>p.personId))===JSON.stringify(request.personIds));
+   if(original?JSON.stringify(original)!==JSON.stringify(request):!oldRequestMatches)throw fail('相同试车更正请求标识不可用于不同内容',409);
+   return result;
+  }
+  if(old.status!=='CONFIRMED')throw fail('该试车记录已冲销',409);
   const data=raw.action==='VOID'?old:normalizeTestRunInput(raw,'试车',people,{previous:old,required:true});
-  return write(id,old.flightId,data,raw.action==='VOID'?'VOID':'CONFIRMED',actor,reason,{expectedRevision:raw.revision,requestId});
+  return write(id,old.flightId,data,raw.action==='VOID'?'VOID':'CONFIRMED',actor,reason,{expectedRevision:raw.revision,requestId,request});
  };
  const rows=(from,to)=>db.prepare(`select e.subtask_id as subtask_id,e.flight_id,e.work_date,e.status,e.revision,p.person_id,p.user_name,p.team,p.half_units,s.title,f.aircraft_no
    from maintenance_test_run_sorties e join maintenance_test_run_sortie_people p on p.subtask_id=e.subtask_id

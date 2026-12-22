@@ -7946,6 +7946,8 @@ test('试车双轨：同维修机会两条工作、独立架次、按实际日�
     const draft=(await call(base+'/reports/nonroutine/draft','PUT',{version:0,items})).draft;
     assert.deepEqual(draft.items.map(x=>x.testRunPersonIds.length),[2,1]);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_test_run_sorties where flight_id=?').get(flight.id).n),0);
+    const roles=await request(base+'/reports/nonroutine',{method:'PUT',cookie:rootCookie,body:{mode:'submit',draftVersion:draft.version,items:[{...items[0],entries:[{personId:aa.personId,role:'主做'}]},items[1]]}});
+    assert.equal(roles.res.statusCode,400);
     await call(base+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draft.version,items});
     const count=()=>db.prepare('select subtask_id,status,revision from maintenance_test_run_sorties where flight_id=? order by subtask_id').all(flight.id);
     assert.deepEqual(count().map(x=>x.status),['PENDING','PENDING']);
@@ -7979,6 +7981,7 @@ test('试车双轨：同维修机会两条工作、独立架次、按实际日�
     assert.equal((await request(corr,{method:'POST',cookie:rootCookie,body:{...body,requestId:'tr-sortie-stale-request'}})).res.statusCode,409);
     await call(corr,'POST',{action:'VOID',revision:updated.revision,requestId:'tr-sortie-void-one',reason:'错误登记，冲销架次'});
     assert.equal((await call(route+'?scope=manage&'+range)).confirmedSorties,1);
+    assert.deepEqual((await call(corr,'POST',body)).record,updated,'更正被后续冲销后仍能原样重放历史回执，不重复写入');
     assert.deepEqual(hours(),original);
     assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
     // Existing archived review can supplement a separate authorized test-run work.
