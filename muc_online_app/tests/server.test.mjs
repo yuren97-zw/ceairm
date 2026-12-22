@@ -7428,7 +7428,7 @@ test('selected nonroutine projects keep a single locked origin and only-subtask 
     assert.equal(report.report.nonroutine.items[0].standardHours,2.5);
     assert.equal(report.report.nonroutine.sourceSelectionRequired,true);
     const catalog=await call(base+'/standards','GET',undefined,own);
-    assert.equal(catalog.categories.length,8);
+    assert.deepEqual(catalog.categories,['工卡指令','单项工作','拖机','试车']);
     assert.equal(catalog.aircraftFilterEnabled,false);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(first.id).n),0);
 
