@@ -9043,6 +9043,7 @@ function setMaintenanceReviewSubtaskCategory(task, category) {
 async function openMaintenanceReviewDialog(flightId, focusKey = "") {
   ensureMaintenanceDialogs();
   const { review } = await maintenanceService.getReview(flightId);
+  state.maintenanceTestRunAuxOnly=review.testRunAuxOnly===true;
   state.maintenanceReviewDraft = {
     review,
     tasks: review.tasks.map(maintenanceReviewTaskDraft),
@@ -9148,7 +9149,8 @@ function maintenanceArchivedNewSubtaskHtml(task, peopleById, index) {
     <div class="maintenance-review-new-fields">
       <label>章节<input ${locked?"readonly":""} value="${escapeHtml(task.chapter || "")}" data-maint-review-new-field="chapter" data-maint-review-new-id="${escapeHtml(task.ownerId)}"></label>
       <label>标题<input ${locked?"readonly":""} value="${escapeHtml(task.title || "")}" data-maint-review-new-field="title" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>
-      <label>类别<select ${locked?"disabled":""} data-maint-review-new-field="category" data-maint-review-new-id="${escapeHtml(task.ownerId)}">${optionList(locked?[task.category]:maintenanceLegacyCategories(), task.category || "工卡指令")}</select></label>
+      <label>类别<select ${locked?"disabled":""} data-maint-review-new-field="category" data-maint-review-new-id="${escapeHtml(task.ownerId)}">${(locked?[task.category]:maintenanceLegacyCategories()).map(category=>`<option value="${escapeHtml(category)}" ${category===task.category?"selected":""}>${escapeHtml(nonroutineCategoryLabel(category))}</option>`).join("")}</select></label>
+      ${task.category==="拖机"?`<label>冻结分配工种<input readonly value="${escapeHtml(task.allocationRole||"主做")}"></label>`:""}
       ${locked?`<label>标准工时<input readonly value="${escapeHtml(task.standardHours??"")}"></label>`:`<label>标准工时<input type="number" min="0.1" step="0.1" value="${escapeHtml(task.standardHours || "")}" data-maint-review-new-field="standardHours" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>`}
       <label class="maintenance-review-new-explanation">${locked?"工作描述":"报工说明"}<textarea ${locked?"readonly":""} rows="2" data-maint-review-new-field="reportExplanation" data-maint-review-new-id="${escapeHtml(task.ownerId)}" placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。">${escapeHtml(task.reportExplanation || "")}</textarea></label>
     </div>
@@ -9189,7 +9191,6 @@ function maintenanceReviewPayload() {
   return draft.tasks.map(task => ({
     ownerType: task.ownerType,
     ownerId: task.ownerId,
-    ...(task.category==='试车'?{testRunPersonIds:(task.testRunPersonIds||[]).filter(Boolean),testRunWorkDate:task.testRunWorkDate||draft.review.flight.date}:{}),
     assignments: [...task.selections.entries()].flatMap(([role, ids]) => [...ids].map(personId => ({ personId, role })))
   }));
 }
@@ -9198,10 +9199,12 @@ function maintenanceReviewNewSubtaskPayload() {
   const draft = state.maintenanceReviewDraft;
   return draft.newSubtasks.map(task => ({
     clientId: task.ownerId,
+    ...(task.category==='试车'&&(draft.review.testRunSortiesEnabled||task.testRunPersonIds?.length)?{testRunPersonIds:(task.testRunPersonIds||[]).filter(Boolean),testRunWorkDate:task.testRunWorkDate||draft.review.flight.date}:{}),
     ...(task.selectionId?{selectionId:task.selectionId}:{
       chapter: String(task.chapter || "").trim(),
       title: String(task.title || "").trim(),
       category: task.category || "工卡指令",
+      ...(task.category==="拖机"?{allocationRole:task.allocationRole||"主做"}:{}),
       standardHours: Number(task.standardHours || 0),
       reportExplanation: String(task.reportExplanation || "").trim()
     }),
@@ -10337,12 +10340,13 @@ document.addEventListener("click", async event => {
           Object.assign(task,{selectionId:project.selectionId,chapter:project.chapter,title:project.title,category:project.category,
             standardHours:project.requestedHours,reportExplanation:project.workScope});
           task.allocationRole=project?.allocationRole??project?.standard?.allocationRole??task.allocationRole;
-          task.roles=maintenanceSubtaskRoles(task.category,task.allocationRole);
-          task.selections=new Map(task.roles.map(role=>[role,new Set()]));
+          const roleNames=maintenanceSubtaskRoles(task.category,task.allocationRole);
+          task.roles=roleNames.map(role=>maintenanceArchiveRoleTemplates(draft.tasks).find(item=>item.role===role)||{role,metricType:"hours"});
+          task.selections=new Map(task.roles.map(item=>[item.role,new Set()]));
         }
         draft.newSubtasks.push(task);
         draft.activeTaskKey=maintenanceReviewTaskKey(task);
-        draft.activeRole=task.roles[0];
+        draft.activeRole=task.roles[0]?.role||"";
       }
       draft.team="";draft.search="";
       renderMaintenanceReviewDialog();
