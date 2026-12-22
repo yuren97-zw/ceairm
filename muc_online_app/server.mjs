@@ -716,7 +716,7 @@ function normalizeCategoryList(categories) {
 function syncRecordCategories(categories) {
   const valid = normalizeCategoryList(categories);
   db.prepare("update records set category='规定要求' where category='机坪运行'").run();
-  db.prepare(`update records set category='其他' where status<>'已确认' and (category is null or trim(category)='' or category not in (${valid.map(() => "?").join(",")})`).run(...valid);
+  db.prepare(`update records set category='其他' where category is null or trim(category)='' or category not in (${valid.map(() => "?").join(",")})`).run(...valid);
   return valid;
 }
 
