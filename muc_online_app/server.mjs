@@ -22,6 +22,7 @@ import {resolveManualUnlistedSubmissionMatch} from './maintenance-manual-sources
 import {maintenanceTowTransition,assertLegacyTowCreation,assertLegacyTowRuleWrites} from './maintenance-tow-transition.mjs';
 import {readNonroutineSourceFacts,saveNonroutineSourceBaseline,snapshotNonroutineSourceFacts,recordNonroutineSourceFactsChanges,approvedNonroutineSourceFacts} from './nonroutine-source-facts.mjs';
 import {frozenNonroutineFinalPolicy} from './nonroutine-frozen-policy.mjs';
+import {createTestRunSorties, normalizeTestRunInput} from './maintenance-test-run-sorties.mjs';
 import {createNonroutineCorrections} from './nonroutine-correction-service.mjs';
 import {NONROUTINE_CORRECTIONS_SCHEMA} from './nonroutine-corrections.mjs';
 import { evaluateMaintenanceTransition,coordinateMaintenanceTransition,MAINTENANCE_REPORT_DEFINITIONS } from './maintenance-opportunity-modules.mjs';
@@ -1234,6 +1235,7 @@ async function initDb() {
   db.exec(MANUAL_NONROUTINE_SOURCES_SCHEMA);
   db.exec(NONROUTINE_SELECTION_SCHEMA);
   db.exec(NONROUTINE_FINALIZATION_SCHEMA);
+  db.exec(fss.readFileSync(path.join(__dirname,'migrations/081_maintenance_test_run_sorties.sql'),'utf8'));
   db.exec(WORK_STANDARD_INTAKE_SCHEMA);
   db.exec(fss.readFileSync(path.join(__dirname,'migrations/077_nonroutine_library.sql'),'utf8'));
   db.exec(fss.readFileSync(path.join(__dirname,'migrations/075_nonroutine_roster.sql'),'utf8'));
@@ -2762,7 +2764,12 @@ function pumpNonroutineNotifications(){
 
 function nonroutineFinalizationService() {
   return createNonroutineFinalization({onFinal:maintenanceSelectionEnabled()?nrLibrary().onFinal:null,sourceFacts:maintenanceReviewSourceFacts,hourRule:maintenanceUnlistedHourRule,ruleBasedReview:maintenanceRuleBasedReview,db,transaction:maintenanceTransaction,can:nonroutineReviewCan,qualifiedAccount:nonroutineReviewQualifiedAccount,
-    capturePolicy:(category,participants,item)=>frozenNonroutineFinalPolicy(item,category,participants),clock:now,randomId,
+    capturePolicy:(category,participants,item)=>{
+      const original=JSON.parse(item.application_json||'{}');
+      if(testRunSortiesEnabled()&&item.subtask_id&&category==='试车'&&original.category!=='试车'&&testRunSorties().get(item.subtask_id)?.status!=='PENDING')
+        throw maintenanceReviewError('终审不得凭空生成试车架次；须由原有复核或授权补录入口记录实际试车人员',409);
+      return frozenNonroutineFinalPolicy(item,category,participants);
+    },clock:now,randomId,
     currentRuleVersion:()=>crypto.createHash('sha256').update(JSON.stringify(db.prepare("select name,value from maintenance_hour_rules where rule_type='nonroutineCombinationRatio' order by name").all())).digest('hex'),
     previewAllocation(item,decision,participants,policy){
       if(decision.recognizedHours===null)return {available:false,reason:'尚未配置适用工时规则'};
@@ -2834,6 +2841,7 @@ function nonroutineFinalizationService() {
           .run(channel.id,item.id,final.approved_revision,receipt.taskId,receipt.taskRevision,month,handlingPeriod.month,month,receipt.policy,JSON.stringify({sourcePeriod:period,handlingPeriod,...(rule?{hourRule:rule}:{})}),now());
         if(task)crossPeriod.complete(task,final.finalized_by,receipt);else if(!independent)crossPeriod.resolveReopened(item.id,final.finalized_by,period);
         result.detail.postingReceipt=receipt;
+        settleMaintenanceTestRunSorties(item.flight_id,final.finalized_by);
       }
       return result;
     }});
@@ -2918,6 +2926,7 @@ function settleCancelledNonroutineRule(caseId){
     readParticipants:()=>maintenanceNonroutineParticipantRows(item.subtask_id),
     allocate:(owner,assignments)=>maintenanceCalculatedHours('subtask',owner,assignments)});
   if(result.state==='NEEDS_ATTENTION')return false;
+  settleMaintenanceTestRunSorties(flight.id,'系统');
   db.prepare(`insert into maintenance_nonroutine_posting_receipts(channel_id,case_id,approved_revision,work_month,handling_month,statistical_month,policy,period_snapshot_json,created_at)
     values(?,?,0,?,?,?,'ORIGINAL_WORK_MONTH',?,?)`).run(channel.id,item.id,month,month,month,JSON.stringify({sourcePeriod:period,handlingPeriod:period,hourRule:rule}),now());
   return true;
@@ -3723,8 +3732,10 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
     for (const [key, value] of Object.entries(locked)) {
       if (raw[key] !== undefined && String(raw[key]) !== String(value)) throw maintenanceReviewError("已收录标准字段已锁定，请重新选择标准", 409);
     }
+    const testRun=normalizeTestRunInput(raw,locked.category||category,new Map(maintenanceReportPeople(flightId).map(person=>[person.id,person])),{workDate:flight?.date});
     const allowedRoles = new Set(category === "拖机" ? ["主做"] : maintenanceSubtaskRoles);
     return {
+      ...testRunFields(testRun?{...testRun,status:'PENDING'}:null,user,true),
       clientId: String(raw?.clientId || randomId("mtnrditem")).slice(0, 120),
       chapter: String(raw?.chapter || raw?.cardNo || "").slice(0, 200),
       title: String(raw?.title || "").slice(0, 500),
@@ -4299,10 +4310,32 @@ function publicMaintenanceNonroutineDraft(flightId) {
   };
 }
 
+function testRunSortiesEnabled(){return process.env.MUC_TEST_RUN_SORTIES_ENABLED==='1';}
+function testRunSorties(){return createTestRunSorties({db,clock:now});}
+function testRunFields(record, user=requestUser(), participating=false){
+  if(!record||record.status==='VOID')return {};
+  const people=record.people.filter(row=>!user||participating||personnelAccess.allows(user,'maintenance',row.personId));
+  return {testRunPersonIds:people.map(row=>row.personId),testRunWorkDate:record.workDate,testRunSortieStatus:record.status};
+}
+function settleMaintenanceTestRunSorties(flightId, actor){
+  const service=testRunSorties();
+  for(const source of db.prepare("select e.subtask_id,s.category,a.review_case_id,a.effective_hours from maintenance_test_run_sorties e left join maintenance_subtasks s on s.id=e.subtask_id left join maintenance_nonroutine_assessments a on a.subtask_id=s.id where e.flight_id=? and e.status='PENDING'").all(flightId)){
+    if(source.review_case_id&&db.prepare("select 1 from maintenance_nonroutine_review_events where case_id=? and event_type='VOID_REPORT'").get(source.review_case_id)){service.settle(source.subtask_id,actor,{stillTestRun:false});continue;}
+    const final=source.review_case_id?db.prepare('select decision_json from maintenance_nonroutine_review_finals where case_id=?').get(source.review_case_id):null;
+    const decision=final?JSON.parse(final.decision_json):null;
+    if((decision?.category??source.category)!=='试车'){service.settle(source.subtask_id,actor,{stillTestRun:false});continue;}
+    if(source.effective_hours===null&&source.review_case_id)continue;
+    if(source.review_case_id&&decision?.recognizedHours===0){service.settle(source.subtask_id,actor,{stillTestRun:false});continue;}
+    const batch=db.prepare("select 1 from maintenance_report_entries e join maintenance_report_batches b on b.id=e.batch_id where e.owner_type='subtask' and e.owner_id=? and b.report_type='nonroutine' limit 1").get(source.subtask_id);
+    const hours=db.prepare("select count(*) as total,sum(case when status='已确认' then 1 else 0 end) as final_count from maintenance_effective_hour_results where owner_type='subtask' and owner_id=?").get(source.subtask_id);
+    if(batch&&Number(hours.total)>0&&Number(hours.total)===Number(hours.final_count))service.settle(source.subtask_id,actor,{eligible:true});
+  }
+}
 function publicMaintenanceSubtask(row) {
   const hourAssessment = maintenanceNonroutineHourAssessment(row);
   const selection=db.prepare('select id,definition_json,standard_snapshot_json from maintenance_nonroutine_selections where subtask_id=?').get(row.id);
   return {
+    ...testRunFields(testRunSorties().get(row.id),requestUser(),!!requestUser()&&maintenanceCanSubmitReport(requestUser(),row.flight_id)),
     ...(selection?{selectionId:selection.id,selectedRequestedHours:JSON.parse(selection.definition_json).requestedHours,selectionStandard:JSON.parse(selection.standard_snapshot_json||'null')}:{}),
     id: row.id,
     flightId: row.flight_id,
@@ -5218,7 +5251,8 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
     };
     const normalized = normalizeMaintenanceAssignments("subtask", owner, Array.isArray(raw?.assignments) ? raw.assignments : []);
     if (!normalized.length) throw maintenanceReviewError(`新增非例行 ${index + 1}：请至少选择一名人员`);
-    const source=sources.prepare({flightId,clientId:raw?.clientId,snapshot:{definition:{category:payload.category,chapter:payload.cardNo,title:payload.title,workScope:payload.content,standardHours:payload.standardHours,priority:payload.priority,remark:payload.remark},participants:normalized.map(item=>({personId:item.person.id,role:item.role}))}});
+    const testRun=normalizeTestRunInput(raw,payload.category,new Map(allPeople('maintenance').filter(person=>personnelAccess.allows(user,'maintenance',person.id)).map(person=>[person.id,person])),{workDate:db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date,required:testRunSortiesEnabled()&&payload.category==='试车'});
+    const source=sources.prepare({flightId,clientId:raw?.clientId,snapshot:{...(testRun?{testRun}:{}),definition:{category:payload.category,chapter:payload.cardNo,title:payload.title,workScope:payload.content,standardHours:payload.standardHours,priority:payload.priority,remark:payload.remark},participants:normalized.map(item=>({personId:item.person.id,role:item.role}))}});
     if(seen.has(source.clientId))throw maintenanceReviewError('同一补录来源标识在本次请求中重复，请核对原项',409);seen.add(source.clientId);
     if(source.replayed)return {owner,payload,normalized,source,replayed:true};
     if(selected?.row.subtask_id)throw maintenanceReviewError('所选来源已用于其他补录',409);
@@ -5226,7 +5260,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
     for (const item of selected ? [] : normalized) {
       if (maintenanceRatioRuleForOwner("subtask", owner, item.role, normalized) === null) throw maintenanceReviewError(`新增非例行 ${index + 1}：${item.role}缺少有效工时比例`);
     }
-    return { owner, payload, normalized, source, submission, replayed:false };
+    return { owner, payload, normalized, source, submission, testRun, replayed:false };
   });
 }
 
@@ -5390,6 +5424,7 @@ function maintenanceReviewPersonnelScope(user, flightId) {
   const owners=[['flight',flightId],...db.prepare('select id from maintenance_subtasks where flight_id=?').all(flightId).map(row=>['subtask',row.id])];
   for(const [type,id] of owners)for(const row of maintenanceReviewParticipantRows(type,id))people.add(row.person_id);
   for(const table of ['maintenance_effective_hour_results','maintenance_sortie_results'])for(const row of db.prepare(`select person_id from ${table} where flight_id=?`).all(flightId))people.add(row.person_id);
+  for(const row of db.prepare("select p.person_id from maintenance_test_run_sortie_people p join maintenance_test_run_sorties e on e.subtask_id=p.subtask_id where e.flight_id=? and e.status<>'VOID'").all(flightId))people.add(row.person_id);
   if(!people.size){const allowed=flight.created_by===user.id || dataScopeAllowsUser(user,flight.created_by,'maintenance');return {canRead:allowed,canEditEntireTree:allowed};}
   const allowed=[...people].map(personId=>personnelAccess.allows(user,'maintenance',personId));
   return {canRead:allowed.some(Boolean),canEditEntireTree:allowed.every(Boolean)};
@@ -5455,6 +5490,7 @@ function saveMaintenanceReview(flightId, payload, manager) {
       db.prepare(`insert into maintenance_subtasks(id,flight_id,card_no,title,content,category,standard_hours,priority,status,remark,created_by,updated_by,created_at,updated_at)
         values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .run(id, flightId, item.payload.cardNo, item.payload.title, item.payload.content, item.payload.category, item.payload.standardHours, item.payload.priority, item.owner.status, item.payload.remark, manager.id, manager.id, stamp, stamp);
+      if(item.testRun)testRunSorties().stage(id,flightId,item.testRun,manager.id);
       createReviewAdditionSources({db,clock:now,randomId}).record(item.source,id,editingConfirmed?'ARCHIVE_ADDITION':'REVIEW_ADDITION',manager);
       rows.push({
         ownerType: "subtask",
@@ -5495,6 +5531,7 @@ function saveMaintenanceReview(flightId, payload, manager) {
     db.prepare("update maintenance_flights set routine_electronic_signed=?,nonroutine_electronic_signed=? where id=?")
       .run(routineSigned === null ? null : Number(routineSigned), nonroutineSigned === null ? null : Number(nonroutineSigned), flightId);
     recordNonroutineSourceFactsChanges({db,before:sourceFactsBefore,actorId:manager.id,reason,clock:now,randomId,readParticipants:source=>maintenanceNonroutineParticipantRows(source.subtask_id)});
+    settleMaintenanceTestRunSorties(flightId,manager.id);
     const after = maintenanceReviewSnapshot(flightId);
     maintenanceLog(manager, editingConfirmed ? "confirmed_data_correct" : mode === "confirm" ? "review_confirm" : "review_save", "flight", flightId, flightId, JSON.stringify({ reason, before, after, additionSources:additionSources.map(item=>({clientId:item.source.clientId,subtaskId:item.source.previous?.subtask_id||item.owner.id,anonymous:Boolean(item.source.anonymous),replayed:item.replayed})) }));
     db.exec("commit");
@@ -5701,7 +5738,9 @@ function deleteMaintenanceSubtask(subtaskId, manager, reason = "") {
 function syncMaintenanceOwnerConfirmation(ownerType, ownerId, personId = "") {
   const owner = maintenanceOwner(ownerType, ownerId);
   if (!owner) return;
-  reconcileMaintenanceTreeStatus(ownerType === "flight" ? owner.id : owner.flight_id, personId);
+  const flightId=ownerType === 'flight' ? owner.id : owner.flight_id;
+  reconcileMaintenanceTreeStatus(flightId, personId);
+  settleMaintenanceTestRunSorties(flightId,personId);
 }
 
 // B7-2 统计防推断（V1.1 §5.3/D07）：样本量小于阈值时隐藏个人明细行，
@@ -7427,6 +7466,7 @@ function maintenanceReportsView(flightId, user) {
       importedDraftSubmissionReady: maintenanceV101SubmissionEnabled(),
       manualDraftSubmissionReady:maintenanceManualSubmissionEnabled(),
       sourceSelectionRequired:maintenanceSelectionEnabled(),
+      testRunSortiesEnabled:testRunSortiesEnabled(),
       items: flight.subtasks.map(item => ({
         id: item.id,
         dispatchedEntries: item.assignments.map(({personId,role,userName})=>({personId,role,userName})),
@@ -7438,6 +7478,7 @@ function maintenanceReportsView(flightId, user) {
         title: item.title,
         category: item.hourAssessment || item.selectionId ? item.category : maintenanceNonroutineCategories.includes(item.category) ? item.category : "其他",
         standardHours: item.standardHours,
+        testRunPersonIds:item.testRunPersonIds??nonroutineDraft?.participantDrafts?.find(row=>row.subtaskId===item.id)?.testRunPersonIds,testRunWorkDate:item.testRunWorkDate??nonroutineDraft?.participantDrafts?.find(row=>row.subtaskId===item.id)?.testRunWorkDate,testRunSortieStatus:item.testRunSortieStatus,
         hourAssessment: item.hourAssessment,
         ...(scopeReviewIds.has(item.id)?{standardScopeReviewRequired:true}:{}),
         reportExplanation: item.content || "",
@@ -7530,12 +7571,15 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
   allowEmptyEntries = false,
   allowOmitted = false,
   validateComplete = true,
+  requireTestRun = false,
   imported = new Map(),
   peopleById
 } = {}) {
   const existing = new Map(db.prepare("select * from maintenance_subtasks where flight_id=? order by created_at").all(flightId).map(row => [row.id, row]));
   const seen = new Set();
   const items = [];
+  const workDate=db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date;
+  const previousDrafts=maintenanceReportDraft(flightId,'nonroutine')?.items||[];
   for (const [index, raw] of (Array.isArray(rawItems) ? rawItems : []).entries()) {
     const itemLabel = `单项${index + 1}`;
     let item = existing.get(String(raw.id || ""));
@@ -7592,7 +7636,11 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
         if (maintenanceRatioRuleForOwner("subtask", { category }, role, entries) === null) throw maintenanceDispatchError(`${itemLabel}的${role}缺少有效工时比例`);
       }
     }
-    items.push({ row: item, chapter, title, category, standardHours, reportExplanation, entries, submission, remark:raw.remark===undefined?item.remark:String(raw.remark).trim().slice(0,1000) });
+    const oldRun=testRunSorties().get(item.id);
+    const draftRun=previousDrafts.find(entry=>entry.clientId===raw.clientId)||json(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId)?.payload_json,{}).participantDrafts?.find(entry=>entry.subtaskId===item.id);
+    const runPayload=Object.hasOwn(raw,'testRunPersonIds')?raw:draftRun?.testRunPersonIds?{...raw,testRunPersonIds:draftRun.testRunPersonIds,...(draftRun.testRunWorkDate?{testRunWorkDate:draftRun.testRunWorkDate}:{})}:raw;
+    const run=normalizeTestRunInput(runPayload,category,peopleById||new Map(maintenanceReportPeople(flightId).map(person=>[person.id,person])),{previous:oldRun,workDate,required:testRunSortiesEnabled()&&requireTestRun&&category==='试车'});
+    items.push({ testRun:run, row: item, chapter, title, category, standardHours, reportExplanation, entries, submission, remark:raw.remark===undefined?item.remark:String(raw.remark).trim().slice(0,1000) });
   }
   const omitted = [...existing.values()].filter(item => !seen.has(item.id));
   if (!allowOmitted && omitted.length) throw maintenanceDispatchError(`非例行“${omitted[0].title}”尚未纳入本次报工`);
@@ -7625,14 +7673,14 @@ function assertMaintenanceSubtaskCanBeRemovedDuringReport(subtask) {
 function saveMaintenanceNonroutineParticipantDrafts(flightId, items, user, synced) {
   const current = db.prepare("select * from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId);
   const payload = json(current?.payload_json, { items: [] });
-  const participantDrafts = synced ? [] : items.map(item => ({ subtaskId: item.row.id, entries: item.entries.map(entry => ({ role: entry.role, personId: entry.person.id })) }));
+  const participantDrafts = items.filter(item=>!synced||item.testRun).map(item=>({subtaskId:item.row.id,entries:synced?null:item.entries.map(entry=>({role:entry.role,personId:entry.person.id})),...testRunFields(item.testRun?{...item.testRun,status:'PENDING'}:null,user,true)}));
   writeMaintenanceReportDraft(flightId, "nonroutine", { ...payload, participantDrafts }, user, current);
 }
 
 function maintenanceNonroutineDraftEntries(flightId, subtaskId) {
   const payload = json(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId)?.payload_json, {});
   const selection = payload.participantDrafts?.find(item => item.subtaskId === subtaskId);
-  if (!selection) return null;
+  if (!selection||!Array.isArray(selection.entries)) return null;
   const people = new Map(maintenanceReportPeople(flightId).map(person => [person.id, person]));
   return selection.entries.map(entry => ({ ownerType: "subtask", ownerId: subtaskId, role: entry.role, personId: entry.personId, userName: people.get(entry.personId)?.name || "", team: people.get(entry.personId)?.team || "未设置" }));
 }
@@ -7643,6 +7691,7 @@ function applyMaintenanceNonroutineChanges(flightId, payload, user, { submit = f
     allowEmptyEntries: !submit,
     allowOmitted: true,
     validateComplete: submit,
+    requireTestRun: submit,
     peopleById,
     imported
   });
@@ -7653,6 +7702,7 @@ function applyMaintenanceNonroutineChanges(flightId, payload, user, { submit = f
   for (const item of normalized.items) {
     db.prepare("update maintenance_subtasks set card_no=?,title=?,content=?,category=?,standard_hours=?,remark=?,status=?,updated_by=?,updated_at=? where id=?")
       .run(item.chapter, item.title, item.reportExplanation, item.category, item.standardHours, item.remark??"", submit ? "已提报" : item.row.status, user.id, now(), item.row.id);
+    if(submit&&item.testRun)testRunSorties().stage(item.row.id,flightId,item.testRun,user.id);
     if (payload.syncRoster === true) syncNonroutineRoster(flightId,item,user,submit);
     if (submit) db.prepare("update maintenance_assignments set status='已提报',submitted_at=?,modified_at=? where owner_type='subtask' and owner_id=?").run(now(),now(),item.row.id);
   }
@@ -7675,6 +7725,9 @@ function maintenanceExistingReportChanged(flightId,items){
   return items.some(raw=>{const row=existing.find(item=>item.id===raw.id);if(!row)return true;
     if(raw.remark!==undefined&&String(raw.remark)!==String(row.remark||""))return true;
     if(String(raw.chapter??row.card_no)!==String(row.card_no||'')||String(raw.title??row.title)!==String(row.title||'')||String(raw.category??row.category)!==String(row.category||'')||String(raw.reportExplanation??row.content)!==String(row.content||'')||Number(raw.standardHours??row.standard_hours)!==Number(row.standard_hours))return true;
+    const currentRun=testRunSorties().get(row.id);
+    if(Object.hasOwn(raw,'testRunPersonIds')&&(!Array.isArray(raw.testRunPersonIds)||JSON.stringify([...raw.testRunPersonIds].sort())!==JSON.stringify(currentRun?.people?.map(x=>x.personId)||[])))return true;
+    if(raw.testRunWorkDate&&raw.testRunWorkDate!==currentRun?.workDate)return true;
     const savedEntries=maintenanceNonroutineDraftEntries(flightId,row.id);
     const stored=savedEntries ? savedEntries.map(entry=>JSON.stringify([entry.role,entry.personId])).sort() : db.prepare("select role,person_id from maintenance_assignments where owner_type='subtask' and owner_id=?").all(row.id).map(entry=>JSON.stringify([entry.role,entry.person_id])).sort();
     const incoming=(raw.entries||[]).map(entry=>JSON.stringify([normalizeMaintenanceSubtaskRole(entry.role),entry.personId])).sort();return JSON.stringify(stored)!==JSON.stringify(incoming);
@@ -7778,6 +7831,7 @@ function withdrawNonroutineReportSource(caseId,flightId,subtaskId,user,sourceAct
 }
 
 function deleteMaintenanceSubtaskForReport(subtask, user) {
+  if(testRunSorties().get(subtask.id)?.status==='PENDING')testRunSorties().stage(subtask.id,subtask.flight_id,null,user.id);
   retainMaintenanceReportSourcesForFlight(subtask.flight_id,user);
   const assessment = maintenanceNonroutineAssessment(subtask);
   if (assessment?.review_case_id) {
@@ -7879,6 +7933,8 @@ function saveMaintenanceReportConfirmation(flightId, payload, user, { finalize =
       const { items } = normalizeNonroutineReportItems(flightId, payload?.nonroutineItems, user, { createTemporary: true });
       const nonroutineEntries = items.flatMap(item => item.entries);
       for (const item of items) {
+        const recordedRun=testRunSorties().get(item.row.id);
+        if(recordedRun?.status==='PENDING'&&(!item.testRun||item.testRun.workDate!==recordedRun.workDate||JSON.stringify(item.testRun.people)!==JSON.stringify(recordedRun.people)))throw maintenanceReviewError('试车人员与原提报不一致，请按原报工记录确认',409);
         db.prepare("update maintenance_subtasks set card_no=?,title=?,content=?,category=?,standard_hours=?,remark=?,status='已提报',updated_by=?,updated_at=? where id=?")
           .run(item.chapter, item.title, item.reportExplanation, item.category, item.standardHours, item.remark??"", user.id, now(), item.row.id);
         db.prepare("update maintenance_assignments set status='已提报',modified_at=? where owner_type='subtask' and owner_id=?").run(now(),item.row.id);
@@ -8901,6 +8957,10 @@ function statsXlsx(data) {
     { name: "班组统计", rows: [["班组", "人数", "应读", "已读", "总未读", "未读", "超期未读", "超期已读", "已读率", "超期率"], ...data.teams.map(row => [row.team, row.peopleCount, row.total, row.read, row.totalUnread, row.unread, row.overdueUnread, row.overdueRead, `${row.readRate}%`, `${row.overdueRate}%`])] },
     { name: "个人统计", rows: [["姓名", "班组", "应读", "已读", "总未读", "未读", "超期未读", "超期已读", "已读率", "超期率"], ...data.people.map(row => [row.name, row.team, row.total, row.read, row.totalUnread, row.unread, row.overdueUnread, row.overdueRead, `${row.readRate}%`, `${row.overdueRate}%`])] }
   ];
+  return testRunWorkbook(tables);
+}
+
+function testRunWorkbook(tables) {
   const workbook = `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>${tables.map((table, index) => `<sheet name="${xmlEscape(table.name)}" sheetId="${index + 1}" r:id="rId${index + 1}"/>`).join("")}</sheets></workbook>`;
   const rels = `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${tables.map((_, index) => `<Relationship Id="rId${index + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${index + 1}.xml"/>`).join("")}</Relationships>`;
   const content = `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${tables.map((_, index) => `<Override PartName="/xl/worksheets/sheet${index + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`;
@@ -13225,7 +13285,12 @@ async function routeRequestMaintenance(req, res) {
       const id = routeParam(nonroutineReviewRoute[1]);
       if(nonroutineReviewRoute[2]==='candidates')return send(res,200,service.candidates(id,Object.fromEntries(url.searchParams),viewer));
       if(nonroutineReviewRoute[2]==='cancel'){
-        const cancellation=createNonroutineReviewCancellation({db,transaction:maintenanceTransaction,...(maintenanceSelectionEnabled()?{voidReport:true,can:(u,p,i)=>nonroutineReviewCan(u,'maintenance.nonroutine.review.finalize',i),qualifiedAccount:(a,p,i)=>nonroutineReviewQualifiedAccount(a,'maintenance.nonroutine.review.finalize',i)}:{can:nonroutineReviewCan,qualifiedAccount:nonroutineReviewQualifiedAccount}),sourceFacts:maintenanceReviewSourceFacts,clock:now,randomId});
+        const cancellation=createNonroutineReviewCancellation({db,transaction:callback=>maintenanceTransaction(()=>{
+          const output=callback();
+          const source=db.prepare('select flight_id from maintenance_nonroutine_review_cases where id=?').get(id);
+          if(source)settleMaintenanceTestRunSorties(source.flight_id,viewer.id);
+          return output;
+        }),...(maintenanceSelectionEnabled()?{voidReport:true,can:(u,p,i)=>nonroutineReviewCan(u,'maintenance.nonroutine.review.finalize',i),qualifiedAccount:(a,p,i)=>nonroutineReviewQualifiedAccount(a,'maintenance.nonroutine.review.finalize',i)}:{can:nonroutineReviewCan,qualifiedAccount:nonroutineReviewQualifiedAccount}),sourceFacts:maintenanceReviewSourceFacts,clock:now,randomId});
         const result=cancellation.cancel(id,await bodyJson(req),viewer);
         bumpMaintenanceVersion('', 'maintenance.nonroutine.review.changed');
         return send(res,200,{cancellation:result});
@@ -13735,6 +13800,45 @@ async function routeRequestMaintenance(req, res) {
       if (!maintenanceCanManage(login)) return send(res, 403, { error: "当前账号没有查看综合报表的权限" });
       const detail = maintenanceOpportunityAuditDetail(routeParam(opportunityAuditMatch[1]), maintenanceReportAllowedPersonIds(login));
       return detail ? send(res, 200, { detail }) : send(res, 404, { error: "未找到维修机会" });
+    }
+    if(method==='GET'&&['/api/maintenance/test-run-sorties','/api/maintenance/test-run-sorties/export.xlsx'].includes(url.pathname)){
+      const login=requireLogin(req,res);if(!login)return;
+      if(!hasRbac(login,'maintenance.view')||!hasAnyRbac(login,['maintenance.stats.self.view','maintenance.stats.manage.view','maintenance.export']))return send(res,403,{error:'没有查看维修统计权限'});
+      const download=url.pathname.endsWith('.xlsx'),manage=url.searchParams.get('scope')==='manage'||download;
+      if(manage&&!hasRbac(login,'maintenance.export'))return send(res,403,{error:'没有查看试车架次综合报表的权限'});
+      const filters=maintenanceReportFilters(Object.fromEntries(url.searchParams.entries()));
+      const range=filters.dateFrom<=filters.dateTo?[filters.dateFrom,filters.dateTo]:[filters.dateTo,filters.dateFrom];
+      const allowed=manage?maintenanceReportAllowedPersonIds(login):new Set(login.personId?[login.personId]:[]);
+      const canSee=id=>!allowed||allowed.has(id);
+      const person=url.searchParams.get('userId'),team=url.searchParams.get('team'),status=url.searchParams.get('status'),location=url.searchParams.get('location');
+      const rows=testRunSorties().rows(...range).filter(row=>canSee(row.person_id)&&(!person||row.person_id===person)&&(!team||row.team===team)&&(!status||row.status===status)&&(!location||db.prepare('select 1 from maintenance_flights where id=? and location_id=?').get(row.flight_id,location)))
+        .map(row=>({subtaskId:row.subtask_id,flightId:row.flight_id,date:row.work_date,aircraftNo:row.aircraft_no||'',title:row.title||'试车',status:row.status,revision:Number(row.revision),personId:row.person_id,name:row.user_name,team:row.team,sorties:Number(row.half_units)/2}));
+      const byPerson=new Map();
+      for(const row of rows){const item=byPerson.get(row.personId)||{personId:row.personId,name:row.name,team:row.team,confirmedSorties:0,pendingSorties:0};item[row.status==='CONFIRMED'?'confirmedSorties':'pendingSorties']+=row.sorties;byPerson.set(row.personId,item);}
+      const people=[...byPerson.values()].sort((a,b)=>b.confirmedSorties-a.confirmedSorties||a.personId.localeCompare(b.personId));
+      if(!download)return send(res,200,{people,rows,confirmedSorties:people.reduce((sum,row)=>sum+row.confirmedSorties,0),pendingSorties:people.reduce((sum,row)=>sum+row.pendingSorties,0)});
+      const data=testRunWorkbook([
+        {name:'个人试车架次',rows:[['姓名','班组','已确认试车架次','待确认试车架次（不计正式）'],...people.map(row=>[row.name,row.team,row.confirmedSorties,row.pendingSorties])]},
+        {name:'试车架次明细',rows:[['实际作业日期','机号','工作记录 ID','工作名称','试车人','班组','架次','状态'],...rows.map(row=>[row.date,row.aircraftNo,row.subtaskId,row.title,row.name,row.team,row.sorties,row.status==='CONFIRMED'?'已确认':'待确认'])]}
+      ]);
+      return sendBinary(res,200,data,'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',{'Content-Disposition':'attachment; filename="test-run-sorties_'+range[0]+'_'+range[1]+'.xlsx"'});
+    }
+    const testRunCorrection=url.pathname.match(/^\/api\/maintenance\/test-run-sorties\/([^/]+)\/corrections$/);
+    if(['GET','POST'].includes(method)&&testRunCorrection){
+      const login=requireLogin(req,res);if(!login)return;
+      if(!hasRbac(login,'maintenance.view')||!hasRbac(login,'maintenance.archive.modify'))return send(res,403,{error:'没有管理已确认试车架次的权限'});
+      const id=routeParam(testRunCorrection[1]),service=testRunSorties(),previous=service.get(id);
+      if(!previous||!maintenanceReviewPersonnelScope(login,previous.flightId).canEditEntireTree||previous.people.some(row=>!personnelAccess.allows(login,'maintenance',row.personId)))return send(res,404,{error:'试车记录不存在或超出范围'});
+      if(method==='GET')return send(res,200,{record:previous,history:service.history(id).map(row=>({revision:Number(row.revision),actorId:row.actor_id,reason:row.reason,before:row.before_json?JSON.parse(row.before_json):null,after:JSON.parse(row.after_json),at:row.created_at})),people:allPeople('maintenance').filter(row=>personnelAccess.allows(login,'maintenance',row.id)).map(row=>({id:row.id,name:row.name,team:row.team}))});
+      const raw=await bodyJson(req);
+      const record=maintenanceTransaction(()=>{
+        const actor=currentMaintenanceReviewActor(login);
+        if(!actor||!hasRbac(actor,'maintenance.archive.modify')||!maintenanceReviewPersonnelScope(actor,previous.flightId).canEditEntireTree)throw maintenanceReviewError('试车架次更正权限已变化',403);
+        const people=new Map(allPeople('maintenance').filter(row=>personnelAccess.allows(actor,'maintenance',row.id)).map(row=>[row.id,row]));
+        return service.correct(id,raw,people,actor.id);
+      },previous.flightId);
+      bumpMaintenanceVersion(previous.flightId,'maintenance.test-run-sorties.changed');
+      return send(res,200,{record});
     }
     if (method === "GET" && url.pathname === "/api/maintenance/report/export.xlsx") {
       const login = requireLogin(req, res);
