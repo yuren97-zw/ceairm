@@ -1,3 +1,4 @@
+import {nonroutineCategoryLabel} from './public/maintenance-allocation-categories.mjs';
 import {standardPublicationApplicability} from './maintenance-standard-publication-authority.mjs';
 import {describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 import {effectiveMaintenanceStandardRows,NONROUTINE_CATEGORY_STRATEGIES} from './maintenance-standards.mjs';
@@ -115,7 +116,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
        revision:Number(c.revision),actor:voided?.actor_id||c.finalized_by,date:voided?.created_at||c.finalized_at||c.updated_at,reason:voided?JSON.parse(voided.detail_json).reason:c.reason,linked:link?(parent(link.standard_id).status==='DRAFT'?'修订中':'已重新纳入'):one('select 1 from maintenance_standard_work_sources where work_case_id=?',c.id)?'已关联标准':''});
    }
    const term=String(q.search||'').trim().toLowerCase();
-   const filtered=rows.filter(r=>(!q.status||q.status===r.status)&&(!q.zero||r.standardHours===0)&&(!q.actor||r.actor?.includes(q.actor))&&(!q.from||r.date.slice(0,10)>=q.from)&&(!q.to||r.date.slice(0,10)<=q.to)&&[r.category,r.chapter,r.title,r.workScope].join(' ').toLowerCase().includes(term));
+   const filtered=rows.filter(r=>(!q.status||q.status===r.status)&&(!q.zero||r.standardHours===0)&&(!q.actor||r.actor?.includes(q.actor))&&(!q.from||r.date.slice(0,10)>=q.from)&&(!q.to||r.date.slice(0,10)<=q.to)&&[r.category,nonroutineCategoryLabel(r.category),r.chapter,r.title,r.workScope].join(' ').toLowerCase().includes(term));
    const offset=Math.max(0,Number(q.offset)||0);
    return {items:filtered.slice(offset,offset+30),total:filtered.length,categories:Object.keys(NONROUTINE_CATEGORY_STRATEGIES)};
  }

@@ -7598,7 +7598,7 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
     if (validateComplete && Math.abs(standardHours * 10 - Math.round(standardHours * 10)) > 1e-8) {
       throw maintenanceDispatchError(`${itemLabel}工时必须以0.1小时为单位`);
     }
-    const entries = normalizeMaintenanceReportEntries(raw.entries, currentNonroutineRoles(category,submission?.standard?.allocationRole||selection?.standard?.allocationRole||(assessment?.source_kind==="STANDARD"?JSON.parse(assessment.standard_json).allocationRole:null)), { ownerType: "subtask", ownerId: item.id, standardHours, peopleById, source: raw.temporary ? "临时非例行报工" : "非例行报工" });
+    const entries = normalizeMaintenanceReportEntries(raw.entries, (assessment?json(assessment.policy_json,{}).allowedRoles:null)||currentNonroutineRoles(category,submission?.standard?.allocationRole||selection?.standard?.allocationRole||(assessment?.source_kind==="STANDARD"?JSON.parse(assessment.standard_json).allocationRole:null)), { ownerType: "subtask", ownerId: item.id, standardHours, peopleById, source: raw.temporary ? "临时非例行报工" : "非例行报工" });
     if (validateComplete && !entries.length && !allowEmptyEntries) throw maintenanceDispatchError(`${itemLabel}尚未选择实际参与人员`);
     if (validateComplete && !pending && !submission && !selection) {
       for (const role of new Set(entries.map(entry => entry.role))) {

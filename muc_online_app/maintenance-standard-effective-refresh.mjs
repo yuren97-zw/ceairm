@@ -24,6 +24,7 @@ export const STANDARD_EFFECTIVE_REFRESH_SCHEMA=`create table if not exists maint
 create index if not exists maintenance_standard_effective_refresh_flight on maintenance_standard_effective_refreshes(flight_id,created_at);`;
 
 const identityFields=['category','chapter','title','workScope'];
+const allocationRole=standard=>standard.category==='拖机'?standard.allocationRole||'主做':null;
 
 export function createStandardEffectiveRefresh({db,clock,randomId,publishedStandards,aircraftConfig,isFrozen=()=>false,aircraftEnabled=true,aircraftCodeOf=code=>String(code||'').trim().toUpperCase()}){
   const refresh=function refresh(user,reason='新版标准生效且适用，未确认当前有效引用按原比例自动更新'){
@@ -41,7 +42,7 @@ export function createStandardEffectiveRefresh({db,clock,randomId,publishedStand
       if(!target||Number(target.version)<=Number(bound.version))continue;
       // 仅工时变化：同一工作、同范围（定义/类别/ATA/内容/适用条件实质变化不自动重分类）
       if(!identityFields.every(field=>String(bound[field]??'')===String(target[field]??'')))continue;
-      if(!sameAircraftScope(bound,target))continue;
+      if(!sameAircraftScope(bound,target)||allocationRole(bound)!==allocationRole(target))continue;
       if(Number(bound.standardHours)===Number(target.standardHours))continue;
       // 适用条件核实：机型（通用机型或精确命中）
       const code=aircraftCodeOf(row.aircraft_type);
