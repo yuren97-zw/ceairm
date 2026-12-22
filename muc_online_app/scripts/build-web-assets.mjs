@@ -29,7 +29,7 @@ if (styleBlocks.length) {
   index = index.replace(/<style(?:\s[^>]*)?>[\s\S]*?<\/style>/gi, "")
     .replace("</head>", `  <link rel="stylesheet" href="/${styleName}">\n</head>`);
 }
-index = index.replace(/<script(?: type="module")? src="app\.js(?:\?[^\"]*)?"><\/script>/, `<script type="module" src="/${hashedName}"></script>`);
+index = index.replace(/<script src="app\.js(?:\?[^\"]*)?"><\/script>/, `<script src="/${hashedName}"></script>`);
 await fs.writeFile(indexPath, index);
 
 const releaseVersion = String(process.env.RELEASE_VERSION || hash).replace(/[^a-zA-Z0-9._-]/g, "-");

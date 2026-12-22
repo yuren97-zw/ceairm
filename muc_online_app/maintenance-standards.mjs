@@ -1,4 +1,4 @@
-import {NONROUTINE_CATEGORY_STRATEGIES,normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
+import {NONROUTINE_CATEGORY_STRATEGIES,nonroutineCategoryLabel,normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
 export {NONROUTINE_CATEGORY_STRATEGIES};
 import {aircraftScopeMatches, describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 export const MAINTENANCE_STANDARDS_SCHEMA = `create table if not exists maintenance_standards(
@@ -117,7 +117,7 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
     const ata=normalizedText(chapter);
     const rank=item=>normalizedText(item.title).includes(query)?0:normalizedText(item.chapter)===query?1:2;
     const items = (fallback && !projectPicker && !aircraftConfig ? all : matched).filter(item => (!ata || normalizedText(item.chapter)===ata) && (!query ||
-      normalizedText([item.category, item.chapter, item.title, item.workScope].join(" ")).includes(query)));
+      normalizedText([item.category, nonroutineCategoryLabel(item.category), item.chapter, item.title, item.workScope].join(" ")).includes(query)));
     if(projectPicker&&query)items.sort((left,right)=>rank(left)-rank(right));
     return { aircraftCode: filterAircraft ? code : "", fallback, items: aircraftConfig ? items.map(item=>({...item,aircraftScopeLabel:describeAircraftScope(item,aircraftConfig())})) : items };
   }

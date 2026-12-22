@@ -1,3 +1,4 @@
+import {nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
 export function mountLibrary({root,api,escapeHtml:e}){
  const url='/maintenance/nonroutine-library';
  let status='启用',offset=0,busy=false,disposed=false,editing=false,items=[],categories=[],seq=0;
@@ -21,7 +22,7 @@ export function mountLibrary({root,api,escapeHtml:e}){
      <label><input type="checkbox" name="zero" ${query.zero?'checked':''}> 仅零工时</label></details></form>
      <div class="mw-actions">${['全部','启用','停用','归档','已作废'].map(s=>btn(s,s,s===status?'':'secondary')).join('')}</div><p role=status></p>
      ${items.length?`<div class="mw-library-list" role="list" aria-label="非例行工作明细"><div class="mw-library-row mw-library-columns" aria-hidden="true"><span>工作名称 / ATA</span><span>适用范围</span><span>工时</span><span>状态 / 版本</span><span>操作</span></div>${items.map((r,i)=>`<article class="mw-library-row" role="listitem">
-       <div><strong>${e(r.title)}</strong><small>${e(r.category)} · ATA ${e(r.chapter)}</small></div>
+       <div><strong>${e(r.title)}</strong><small>${e(nonroutineCategoryLabel(r.category))} · ATA ${e(r.chapter)}</small></div>
        <div><small class="mw-library-mobile-label">适用范围</small>${r.aircraftScopeLabel?e(r.aircraftScopeLabel):'—'}</div>
        <div><small>${r.archive?'认定工时':'标准工时'}</small><b>${r.standardHours==null?'—':Number(r.standardHours).toFixed(1)+' 小时'}</b></div>
        <div><span class="nr-kind" data-state="${r.status}">${r.status}</span><small>${r.version?'V'+r.version:''} ${r.linked||''}${r.pending?' 修订中':''}</small></div>
@@ -36,7 +37,7 @@ export function mountLibrary({root,api,escapeHtml:e}){
    const controls=r.linked||r.pending||r.status==='已作废'?'':(r.archive?(r.standardHours>0?btn('reopen','重新纳入'):''):r.status==='启用'?btn('disable','停用','secondary'):btn('enable','启用'))+(r.standardRound?'':btn('revise',r.archive?'修订后纳入':'修订'));
    root.innerHTML=`<div class="nr-library mw-library-detail"><div class="mw-heading mw-subhead-row"><h3>${labels[a]||'工作详情'} ${r.version?'V'+r.version:''}</h3>${btn('back','返回列表','secondary')}</div>
    <article class="nr-review-card">${facts(r)}<small>${e([r.actor,r.date?.slice(0,10)].filter(Boolean).join(' · '))}</small>${r.reason?`<p>${r.status==='已作废'?'作废原因':'裁定依据'} · ${e(r.reason)}</p>`:''}</article>
-   ${a?`<form data-change class="mw-subform">${a==='revise'?`<h4>拟修订内容</h4>${Object.entries(fields).map(([k,label])=>`<label>${label}${k==='category'?`<select name="category" required>${categories.map(c=>`<option ${c===r.category?'selected':''}>${e(c)}</option>`).join('')}</select>`:k==='workScope'?`<textarea required rows="3" name="workScope">${e(String(r[k]))}</textarea>`:`<input required name="${k}" value="${e(String(r[k]))}" ${k==='standardHours'?'type=number min=0.1 max=10000 step=0.1':''}>`}</label>`).join('')}<p>修改任意一项均需 12 人重新评议，本次修订不增加个人工时。</p>`:''}
+   ${a?`<form data-change class="mw-subform">${a==='revise'?`<h4>拟修订内容</h4>${Object.entries(fields).map(([k,label])=>`<label>${label}${k==='category'?`<select name="category" required>${categories.map(c=>`<option ${c===r.category?'selected':''}>${e(nonroutineCategoryLabel(c))}</option>`).join('')}</select>`:k==='workScope'?`<textarea required rows="3" name="workScope">${e(String(r[k]))}</textarea>`:`<input required name="${k}" value="${e(String(r[k]))}" ${k==='standardHours'?'type=number min=0.1 max=10000 step=0.1':''}>`}</label>`).join('')}<p>修改任意一项均需 12 人重新评议，本次修订不增加个人工时。</p>`:''}
    <label>${labels[a]}原因<textarea rows=2 required maxlength=2000 name=reason></textarea></label>
    <div class="mw-actions">${btn('cancel','取消','secondary')}<button class="btn">${a==='revise'?'提交修订评议':a==='reopen'?'确认纳入并发布':'确认'+labels[a]}</button></div></form>`:`<div class="mw-actions">${controls}</div>`}
    ${r.history?.length?`<details class="mw-subsection"><summary>标准版本记录</summary>${r.history.map(h=>`<p>V${h.version} · ${e(h.date.slice(0,10))}</p>${facts(h)}`).join('')}</details>`:''}

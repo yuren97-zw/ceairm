@@ -7983,3 +7983,29 @@ test('试车双轨：同维修机会两条工作、独立架次、按实际日�
     assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
   }finally{flags.forEach((k,i)=>{if(prior[i]===undefined)delete process.env[k];else process.env[k]=prior[i];});}
 });
+
+test('category allocation settings remain independent and retire the legacy amount at the API',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const fetchRules=async()=>(await request('/api/maintenance/rules',{cookie})).payload;
+  const write=body=>request('/api/maintenance/rules',{method:'PUT',cookie,body});
+  const base=await fetchRules();
+  const categoryRows=(source,category)=>source.rules.filter(row=>row.rule_type==='nonroutineCombinationRatio'&&row.category===category);
+  const cards=categoryRows(base,'工卡指令'),individual=categoryRows(base,'单项工作');
+  assert.equal(cards.length,12);assert.equal(individual.length,12);
+  assert.equal(base.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
+  assert.equal(db.prepare("select count(*) as n from maintenance_hour_rules where rule_type='nonroutineCategoryHours'").get().n,0);
+  const newIndividual=individual.map(row=>row.combination==='主做+检验'?{...row,value:row.role==='主做'?0.8:0.2}:row);
+  assert.equal((await write({rules:newIndividual})).res.statusCode,400);
+  try{
+    const result=await write({rules:newIndividual,ruleVersion:base.ruleVersion,reason:'独立分类比例验收'});
+    assert.equal(result.res.statusCode,200,JSON.stringify(result.payload));
+    assert.deepEqual(categoryRows(result.payload,'工卡指令'),cards);
+    assert.equal(categoryRows(result.payload,'单项工作').find(row=>row.combination==='主做+检验'&&row.role==='主做').value,0.8);
+    assert.equal((await write({rules:newIndividual,ruleVersion:base.ruleVersion,reason:'过期请求'})).res.statusCode,409);
+    assert.equal((await write({rules:[{rule_type:'nonroutineCategoryHours',name:'拖机',value:3}],ruleVersion:result.payload.ruleVersion,reason:'旧入口请求'})).res.statusCode,409);
+  }finally{
+    const current=await fetchRules();
+    assert.equal((await write({rules:individual,ruleVersion:current.ruleVersion,reason:'恢复隔离测试值'})).res.statusCode,200);
+  }
+});

@@ -1,3 +1,4 @@
+import {nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
 const normalize=value=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase();
 
 // The project picker receives the full eligible catalog. Keep the original version objects for registration.
@@ -12,7 +13,7 @@ function reviewedRows(items,escape,showAircraft){
   return items.map((item,index)=>`<label class="maintenance-standard-candidate reviewed-row">
     <input type="checkbox" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?'disabled':''}>
     <span class="reviewed-content"><strong>${escape(item.title)}</strong>
-      <span class="reviewed-meta"><span>${escape(item.category)} · ATA ${escape(item.chapter)}${showAircraft?' · '+escape(item.aircraftScopeLabel||item.aircraftCodes?.join(' / ')||'通用机型'):''}</span><b>${Number.isInteger(item.standardHours)?item.standardHours.toFixed(1):escape(item.standardHours)} h</b></span>
+      <span class="reviewed-meta"><span>${escape(nonroutineCategoryLabel(item.category))} · ATA ${escape(item.chapter)}${showAircraft?' · '+escape(item.aircraftScopeLabel||item.aircraftCodes?.join(' / ')||'通用机型'):''}</span><b>${Number.isInteger(item.standardHours)?item.standardHours.toFixed(1):escape(item.standardHours)} h</b></span>
       <span class="maintenance-standard-scope"><b>工作描述</b>${escape(item.workScope||'暂无描述')}</span>
       ${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}
     </span></label>`).join('');
@@ -55,7 +56,7 @@ export function bindReviewedSearch(dialog,picker,items,showScope){
   dialog.addEventListener('close',()=>clearTimeout(timer),{once:true});
 }
 
-const candidateRows=(candidates,escape,showAircraft=true)=>candidates.map((item, index) => `<label class="maintenance-standard-candidate"><input type="radio" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?"disabled":""}><span><strong>${escape(item.category)} · ATA ${escape(item.chapter)} · ${escape(item.title)}</strong><small>${showAircraft?`${escape(item.aircraftScopeLabel || item.aircraftCodes?.join(" / ") || "通用机型")} · `:""}${escape(item.standardHours)}小时 · V${escape(item.version)}</small><span class="maintenance-standard-scope">${escape(item.workScope)}</span><small>${escape(item.id)}</small>${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}</span></label>`).join("");
+const candidateRows=(candidates,escape,showAircraft=true)=>candidates.map((item, index) => `<label class="maintenance-standard-candidate"><input type="radio" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?"disabled":""}><span><strong>${escape(nonroutineCategoryLabel(item.category))} · ATA ${escape(item.chapter)} · ${escape(item.title)}</strong><small>${showAircraft?`${escape(item.aircraftScopeLabel || item.aircraftCodes?.join(" / ") || "通用机型")} · `:""}${escape(item.standardHours)}小时 · V${escape(item.version)}</small><span class="maintenance-standard-scope">${escape(item.workScope)}</span><small>${escape(item.id)}</small>${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}</span></label>`).join("");
 export function standardCandidatePickerHtml({ title, original, candidates, escapeHtml: escape, showAircraft = true, allowUnlistedRegistration = false }) {
   return `<div class="dialog-body maintenance-standard-picker-body"><div class="dialog-head"><h2>${escape(title)}</h2><button type="button" class="icon-btn" data-standard-picker-close aria-label="关闭">×</button></div>
     ${Object.values(original).some(Boolean) ? `<p>原工作 · ${escape(original.category || "类别待填")} · ATA ${escape(original.chapter || "待填")} · ${escape(original.title || "名称待填")}</p>

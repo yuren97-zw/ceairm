@@ -1,4 +1,6 @@
-import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,nonroutineCategoryLabel,nonroutineRolesForCategory} from './maintenance-allocation-categories.mjs';
+let maintenanceAllocationCategories;
+const nonroutineCategoryLabel=value=>maintenanceAllocationCategories?.nonroutineCategoryLabel(value)??value;
+const nonroutineRolesForCategory=(...args)=>maintenanceAllocationCategories.nonroutineRolesForCategory(...args);
 let pendingHomeDayTarget=null;
 let offsetUiImport=null;
 const offsetUi=()=>offsetUiImport||(offsetUiImport=import('./attendance-offset-ui.mjs'));
@@ -3846,7 +3848,8 @@ const maintenanceSortOptions = [
   ["plannedDeparture:asc", "起飞 正序"],
   ["plannedDeparture:desc", "起飞 倒序"]
 ];
-const subtaskCategories = NONROUTINE_CATEGORIES;
+let subtaskCategories=[];
+let NONROUTINE_COMBINATION_CATEGORIES=[];
 const priorityOptions = ["普通", "重要", "紧急"];
 const maintenanceRoleOptions = ["放行", "接机", "送机", "勤务", "例行检查", "例行机内", "例行L/G", "例行发动机", "例行机外", "例行电子"];
 const maintenanceSubtaskRoleOptions = ["主做", "检验", "辅助"];
@@ -4117,7 +4120,7 @@ function maintenanceSubtaskCard(flight, item) {
   return `<article class="maintenance-subtask" ${hasRbac("maintenance.content.manage") ? `data-maint-edit-target="subtask:${escapeHtml(item.id)}" title="双击修改"` : ""}>
     <div class="maintenance-subtask-main">
       <strong>${escapeHtml(item.title || "未填写标题")}</strong>
-      <span>${escapeHtml(item.category || "-")} · ${escapeHtml(nonroutineDisplayHours(item))} · ${escapeHtml(maintenanceAssignees(item, "subtask"))}</span>
+      <span>${escapeHtml(nonroutineCategoryLabel(item.category || "-"))} · ${escapeHtml(nonroutineDisplayHours(item))} · ${escapeHtml(maintenanceAssignees(item, "subtask"))}</span>
     </div>
     <div class="actions">
       ${maintenanceStatusBadge(item.status, `subtask:${item.id}`, flight.id, `subtask:${item.id}`, item)}
@@ -4141,7 +4144,7 @@ function maintenanceDraftSubtaskCard(item) {
   return `<article class="maintenance-subtask maintenance-subtask-draft">
     <div class="maintenance-subtask-main">
       <strong>${escapeHtml(item.title || "未命名非例行")}</strong>
-      <span>${escapeHtml(item.category || "其他")} · ${escapeHtml(item.standardHours === "" ? "-" : item.standardHours || 0)}h</span>
+      <span>${escapeHtml(nonroutineCategoryLabel(item.category || "其他"))} · ${escapeHtml(item.standardHours === "" ? "-" : item.standardHours || 0)}h</span>
       ${people ? `<div class="maintenance-draft-people">${people}</div>` : ""}
     </div>
     <span class="status-badge draft">草稿</span>
@@ -4441,7 +4444,7 @@ function renderMaintenanceExecute() {
         }).join("")
         : `<div class="execute-nonroutine-empty">尚未派工</div>`;
       return `<section class="execute-nonroutine-item ${item.draft ? "draft" : ""}">
-        <div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title || "未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(item.category || "非例行")} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${item.draft ? '<span class="execute-nonroutine-draft-badge">草稿</span>' : ""}</div>
+        <div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title || "未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(nonroutineCategoryLabel(item.category || "非例行"))} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${item.draft ? '<span class="execute-nonroutine-draft-badge">草稿</span>' : ""}</div>
         <div class="execute-nonroutine-people">${peopleHtml}</div>
       </section>`;
     }).join("");
@@ -6162,7 +6165,7 @@ function handoverNonroutineListHtml(flight){
   return `<div class="execute-subtask-heading">非例行 ${subtasks.length} 项</div><div class="execute-nonroutine-list">${subtasks.map(item=>{
     const groups=maintenanceAssigneeGroups(item,"subtask");
     const peopleHtml=groups.length?groups.map(([role,names])=>`<span class="execute-nonroutine-person-group"><strong>${escapeHtml(role)}：</strong><span>${names.map(name=>`<span class="execute-person-name">${escapeHtml(name)}</span>`).join("、")}</span></span>`).join(""):'<div class="execute-nonroutine-empty">尚未派工</div>';
-    return `<section class="execute-nonroutine-item"><div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title||"未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(item.category||"非例行")} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${handoverSubtaskStatusHtml(flight,item)}</div><div class="execute-nonroutine-people">${peopleHtml}</div>${String(item.content||"").trim()?`<small class="handover-opp-remark">报工说明：${escapeHtml(item.content)}</small>`:""}</section>`;
+    return `<section class="execute-nonroutine-item"><div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title||"未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(nonroutineCategoryLabel(item.category||"非例行"))} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${handoverSubtaskStatusHtml(flight,item)}</div><div class="execute-nonroutine-people">${peopleHtml}</div>${String(item.content||"").trim()?`<small class="handover-opp-remark">报工说明：${escapeHtml(item.content)}</small>`:""}</section>`;
   }).join("")}</div>`;
 }
 function handoverDraftSubtaskHtml(item){
@@ -9208,7 +9211,7 @@ function renderMaintenanceArchiveDeleteDialog() {
   const objectLabel = isSubtask ? "非例行" : "维修机会";
   body.innerHTML = `<div class="dialog-head"><h2>删除${status}${objectLabel}</h2><button class="icon-btn" data-close="maintenanceArchiveDeleteDialog" type="button">×</button></div>
     <div class="maintenance-archive-delete-summary"><strong>${escapeHtml(maintenanceDisplayFlightNo(draft.flight) || "-")} · ${escapeHtml(draft.flight.aircraftNo || "-")}</strong><span>${escapeHtml(draft.flight.date || "-")} · ${escapeHtml(draft.flight.workKind || draft.flight.workType || "其他")}</span></div>
-    ${isSubtask ? `<div class="maintenance-archive-delete-summary"><strong>${escapeHtml(draft.subtask?.title || "未命名非例行")}</strong><span>${escapeHtml(draft.subtask?.category || "其他")} · ${escapeHtml(draft.subtask?.standardHours || 0)}h</span></div>` : ""}
+    ${isSubtask ? `<div class="maintenance-archive-delete-summary"><strong>${escapeHtml(draft.subtask?.title || "未命名非例行")}</strong><span>${escapeHtml(nonroutineCategoryLabel(draft.subtask?.category || "其他"))} · ${escapeHtml(draft.subtask?.standardHours || 0)}h</span></div>` : ""}
     <p class="maintenance-archive-delete-warning">${isSubtask ? "仅该非例行及其派工、反馈和工时数据将永久移除；同一维修机会的其他内容不受影响，审计记录会保留。" : "删除后维修机会、非例行、工时及架次等关联数据将永久移除，审计记录会保留。"}</p>
     <label class="maintenance-archive-delete-reason">删除原因<textarea rows="4" data-maint-archive-delete-reason placeholder="请填写删除原因">${escapeHtml(draft.reason || "")}</textarea></label>
     <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
@@ -12051,6 +12054,9 @@ async function init() {
     return;
   }
   try {
+    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs");
+    subtaskCategories=maintenanceAllocationCategories.NONROUTINE_CATEGORIES;
+    NONROUTINE_COMBINATION_CATEGORIES=maintenanceAllocationCategories.NONROUTINE_COMBINATION_CATEGORIES;
     if (!Object.values(ROUTES).includes(location.pathname)) setRoute(ROUTES.login, true);
     try {
       state.user = await authService.current();
