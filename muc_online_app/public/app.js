@@ -4538,13 +4538,14 @@ function readMaintenanceAircraftHours() {
 function renderMaintenanceAircraftHours() {
   const config = state.maintenanceAircraftHoursDraft || state.maintenanceAircraftHours || { version: 0, groups: [] };
   const editable = hasRbac('maintenance.rules.manage');
-  return `<div style="overflow-x:auto;max-width:100%;overscroll-behavior-x:contain"><div style="display:flex;gap:12px;width:max-content;min-width:100%;padding:12px">
-    <div style="flex:none;width:90px;padding-top:132px">${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center">${escapeHtml(opportunity)}</div>`).join('')}</div>
+  if (!config.groups.length) return `<div class="mw-matrix-empty"><p class="mw-hint">暂无机型组。标准工时未配置。</p>${editable ? '<button type="button" class="btn secondary" data-aircraft-add>＋机型组</button>' : ''}</div>`;
+  return `<div class="mw-aircraft-scroll" style="overflow-x:auto;max-width:100%;overscroll-behavior-x:contain"><div style="display:flex;gap:12px;width:max-content;min-width:100%;padding:12px">
+    <div class="mw-aircraft-labels" style="flex:none;width:90px">${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center">${escapeHtml(opportunity)}</div>`).join('')}</div>
     ${config.groups.map(group => `<div data-aircraft-group="${escapeHtml(group.id)}" style="flex:none;width:210px">
-      <div style="height:132px;display:grid;gap:4px;align-content:start">
+      <div class="mw-aircraft-group-head">
         <input aria-label="机型组名称" data-aircraft-name value="${escapeHtml(group.name)}" placeholder="机型组名称" ${editable ? '' : 'disabled'}>
         <input aria-label="机型代码（空格分隔）" data-aircraft-codes value="${escapeHtml(Array.isArray(group.codes) ? group.codes.join(' ') : group.codes)}" placeholder="如 32N 320 325" ${editable ? '' : 'disabled'}>
-        <div><label><input type="checkbox" data-aircraft-enabled ${group.enabled !== false ? 'checked' : ''} ${editable ? '' : 'disabled'}>启用</label>${editable ? `<button type="button" class="btn secondary" data-aircraft-remove="${escapeHtml(group.id)}">删除组</button>` : ''}</div>
+        <div class="mw-aircraft-group-actions"><label><input type="checkbox" data-aircraft-enabled ${group.enabled !== false ? 'checked' : ''} ${editable ? '' : 'disabled'}>启用</label>${editable ? `<button type="button" class="btn secondary" data-aircraft-remove="${escapeHtml(group.id)}">删除组</button>` : ''}</div>
       </div>
       ${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center;gap:6px"><input style="width:160px" type="number" min="0.01" step="0.01" aria-label="${escapeHtml(group.name)} ${escapeHtml(opportunity)}标准工时" data-aircraft-hours="${escapeHtml(opportunity)}" value="${escapeHtml(group.hours?.[opportunity] ?? '')}" placeholder="未配置" ${editable ? '' : 'disabled'}><small>小时</small></div>`).join('')}
     </div>`).join('')}
@@ -4556,7 +4557,7 @@ function renderMaintenanceCategoryStrategies() {
   const strategies=state.maintenanceCategoryStrategies;
   if(!strategies||Object.keys(strategies).length!==8)return '<section class="status-line" role="status">新标准流程的类别策略尚未读取，请刷新核对；不自动补用默认策略。</section>';
   const labels={ROLE_COMBINATION:'角色组合分配',EQUAL:'有效参与人均分',UNDECIDED:'待业务确定'};
-  return `<details class="maintenance-rule-group" data-maint-category-strategies open><summary><strong>新标准流程：八类非例行策略</strong></summary><p>类别只选择原分配算法，不提供另一套比例配置。原有历史及旧“其他”的合法核算保留。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category"><p><strong>${escapeHtml(category)}</strong> · ${escapeHtml(labels[strategy]||'待核对')}</p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
+  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>新标准流程：八类非例行策略</strong></summary><p>类别只选择原分配算法，不提供另一套比例配置。原有历史及旧“其他”的合法核算保留。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(category)}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
 }
 
 function renderMaintenanceHours() {
@@ -4604,9 +4605,9 @@ function renderMaintenanceHours() {
     <div class="maintenance-rule-category-list">${nonroutineCategories}</div>
   </details>`;
   const groupHtml = `<details class="maintenance-rule-group" open><summary><strong>机型组 × 维修机会标准工时</strong></summary><p>同列机型共用标准工时；代码以空格、逗号或顿号分隔，精确匹配。空白表示未配置，不能提交例行工时。</p><div id="maintenanceAircraftMatrix">${renderMaintenanceAircraftHours()}</div></details>${routineGroup}${nonroutineGroup}${unlistedRules.length?simpleGroup("unlistedHours","未收录非例行工时规则（留空为未配置）",unlistedRules,"小时"):""}${maintenanceTowStandardOnly()?`<details class="maintenance-rule-group" data-maint-tow-history><summary><strong>拖机旧默认金额（历史）</strong></summary><p>旧默认 ${escapeHtml(towRules[0]?.value??'未配置')} 小时，仅保留追溯，已停止维护。</p><p>新拖机工作在执行页选择有效标准；未收录工作提交评议。个人分配仍由原工时规则计算。</p></details>`:simpleGroup("towHours", "拖机工时规则", towRules, "小时")}`;
-  return `<section class="data-panel maintenance-panel maintenance-rule-settings">
+  return `<section class="data-panel maintenance-panel maintenance-rule-settings" data-maint-workspace data-maint-ui-v2="hours">
     <div class="panel-title"><div><strong>工时规则</strong><span>维护标准工时与人员分配比例。</span></div></div>
-    <div class="maintenance-rule-groups">${renderMaintenanceCategoryStrategies()}${groupHtml}</div>
+    <div class="maintenance-rule-groups">${groupHtml}${renderMaintenanceCategoryStrategies()}</div>
     <details class="maintenance-rule-group"><summary><strong>规则变更历史</strong></summary><div data-rule-history-workbench></div></details>
     ${canManageRules ? '<div class="actions maintenance-rule-save"><button class="btn" type="button" data-maint-save-rules>保存工时规则</button></div>' : ""}
   </section>`;
@@ -5400,11 +5401,12 @@ function renderMaintenance() {
   state.maintenancePublicationController?.destroy();state.maintenancePublicationController=null;
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;
   state.maintenanceWorkflowController?.destroy();state.maintenanceWorkflowController=null;
-  const body = state.maintenanceTab==='workflows'?'<section class="data-panel" data-workflow-workbench></section>':state.maintenanceTab==='corrections'?'<section class="data-panel" data-correction-workbench></section>':state.maintenanceTab==='publications'?'<section class="data-panel" data-publication-workbench></section>':state.maintenanceTab==='standards'?'<section class="data-panel" data-maint-workspace data-standard-workbench></section>':state.maintenanceTab==='periods'?'<section class="data-panel" data-maint-workspace data-period-workbench></section>':['reviews','standardReviews'].includes(state.maintenanceTab)?'<section class="data-panel" data-maint-workspace data-review-workbench></section>':{ dispatch: renderMaintenanceDispatch, execute: renderMaintenanceExecute, data: renderMaintenanceData, report: renderMaintenanceReport, hours: renderMaintenanceHours }[state.maintenanceTab]?.() || "";
-  const html = `<div class="maintenance-tabs">${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
+  const body = state.maintenanceTab==='workflows'?'<section class="data-panel" data-workflow-workbench></section>':state.maintenanceTab==='corrections'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="corrections" data-correction-workbench></section>':state.maintenanceTab==='publications'?'<section class="data-panel" data-publication-workbench></section>':state.maintenanceTab==='standards'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="standards" data-standard-workbench></section>':state.maintenanceTab==='periods'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="periods" data-period-workbench></section>':['reviews','standardReviews'].includes(state.maintenanceTab)?`<section class="data-panel" data-maint-workspace ${state.maintenanceTab==='reviews'?'data-maint-ui-v2="reviews"':''} data-review-workbench></section>`:{ dispatch: renderMaintenanceDispatch, execute: renderMaintenanceExecute, data: renderMaintenanceData, report: renderMaintenanceReport, hours: renderMaintenanceHours }[state.maintenanceTab]?.() || "";
+  const unifiedUi = ["hours","reviews","periods","corrections","standards"].includes(state.maintenanceTab);
+  const html = `<div class="maintenance-tabs"${unifiedUi?" data-maint-ui-tabs":""}>${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
   if (state.maintenanceTab !== "dispatch" || !updateDispatchResults(panel, html)) panel.innerHTML = html;
   state.maintenanceRuleHistoryController?.destroy();state.maintenanceRuleHistoryController=null;
-  if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261113-1').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}
+  if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}
   if(state.maintenanceTab==='workflows'){
     const root=panel.querySelector('[data-workflow-workbench]'),accountId=state.user.id;state.maintenanceWorkflowControllerUser=accountId;
     import('./maintenance-workflow-workbench.mjs?v=20261112-audit-1').then(module=>{if(root.isConnected&&state.maintenanceTab==='workflows'&&state.user.id===accountId)state.maintenanceWorkflowController=module.createWorkflowWorkbench({root,api:apiRequest,escapeHtml,accountId});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
@@ -5413,7 +5415,7 @@ function renderMaintenance() {
     const root=panel.querySelector('[data-review-workbench]'),tab=state.maintenanceTab,purpose=tab==='standardReviews'?'STANDARD':'WORK',accountId=state.user.id;
     state.maintenanceReviewControllerUser=accountId;state.maintenanceReviewControllerPurpose=purpose;
     const initialReviewId=purpose==='STANDARD'?state.maintenanceStandardReviewInitialId:null;
-    import('./nonroutine-review-workbench.mjs?v=20261220-scope').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
+    import('./nonroutine-review-workbench.mjs?v=20261221-subpages').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
       state.maintenanceReviewController=module.createReviewWorkbench({root,api:apiRequest,escapeHtml,accountId,purpose,initialReviewId,notificationsEnabled:purpose==='STANDARD'&&state.maintenanceStandardNotificationsEnabled});
       if(purpose==='STANDARD')state.maintenanceStandardReviewInitialId=null;
     }}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
@@ -5423,7 +5425,7 @@ function renderMaintenance() {
     state.maintenancePeriodControllerUser=accountId;
     const current=()=>root.isConnected&&state.maintenanceTab==='periods'&&state.user.id===accountId;
     if(state.performanceAvailable){
-      import('./performance-ledger.mjs?v=20261220-month-nav').then(({createPerformanceWorkbench})=>{
+      import('./performance-ledger.mjs?v=20261221-subpages').then(({createPerformanceWorkbench})=>{
         if(current())state.maintenancePeriodController=createPerformanceWorkbench({root,api:apiRequest,escapeHtml,onRead:refreshPerformanceInbox});
       }).catch(error=>{if(current())root.textContent=error.message;});
     }else Promise.all([import('./maintenance-period-workbench.mjs?v=20261204-workspace-r3'),import('./maintenance-cross-period-workbench.mjs?v=20261204-workspace-r3')]).then(([periods,cross])=>{
@@ -5455,7 +5457,7 @@ function renderMaintenance() {
   }
   if(state.maintenanceTab==='corrections'){
     const root=panel.querySelector('[data-correction-workbench]'),accountId=state.user.id;state.maintenanceCorrectionControllerUser=accountId;
-    import('./nonroutine-correction-workbench.mjs?v=20261219').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
+    import('./nonroutine-correction-workbench.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='publications'){
     const root=panel.querySelector('[data-publication-workbench]'),accountId=state.user.id;state.maintenancePublicationControllerUser=accountId;
@@ -5474,14 +5476,14 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261220-scope').then(m=>{
+      import('./nonroutine-library.mjs?v=20261221-subpages').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
     if(state.maintenanceStandardManagementEnabled||state.maintenanceApprovedImportEnabled){
       const root=document.createElement('div');
       if(library){
-        const panel=document.createElement('details');panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
+        const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
       const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261220-scope'):import('./maintenance-approved-standard-workbench.mjs?v=20261213-import-blockers');
