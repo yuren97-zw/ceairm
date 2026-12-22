@@ -1602,7 +1602,7 @@ test("additional work import requires chapters, skips duplicate projects and rol
   const oldDirect=await request("/api/maintenance/subtasks/import",{method:"POST",cookie,body:{rows:[rows[0],{...rows[2],category:"工时平均分配"}]}});
   assert.equal(oldDirect.res.statusCode,409);
   assert.match(oldDirect.payload.errors[0].detail,/选择适用项目/);
-  assert.equal(db.prepare("select count(*) n from maintenance_subtasks where flight_id=?").get(flightId).n,0);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_subtasks where flight_id=?").get(flightId).n),0);
   const imported = await request("/api/maintenance/subtasks/import", { method: "POST", cookie, body: { rows } });
   assert.equal(imported.res.statusCode, 200, JSON.stringify(imported.payload));
   assert.equal(imported.payload.created, 4);
@@ -8043,7 +8043,7 @@ test('category allocation settings remain independent and retire the legacy amou
   const cards=categoryRows(base,'工卡指令'),individual=categoryRows(base,'单项工作');
   assert.equal(cards.length,12);assert.equal(individual.length,12);
   assert.equal(base.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
-  assert.equal(db.prepare("select count(*) as n from maintenance_hour_rules where rule_type='nonroutineCategoryHours'").get().n,0);
+  assert.equal(Number(db.prepare("select count(*) as n from maintenance_hour_rules where rule_type='nonroutineCategoryHours'").get().n),0);
   const newIndividual=individual.map(row=>row.combination==='主做+检验'?{...row,value:row.role==='主做'?0.8:0.2}:row);
   assert.equal((await write({rules:newIndividual})).res.statusCode,400);
   try{
