@@ -7919,9 +7919,9 @@ test("opportunity category changes confirm incompatible assignments atomically a
 });
 
 test('试车双轨：同维修机会两条工作、独立架次、按实际日统计及更正',async()=>{
-  const flags=['MUC_TEST_RUN_SORTIES_ENABLED','MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'];
+  const flags=['MUC_NONROUTINE_SOURCE_SELECTION_ENABLED','MUC_TEST_RUN_SORTIES_ENABLED','MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'];
   const prior=flags.map(k=>process.env[k]);
-  for(const k of flags)process.env[k]=k==='MUC_MAINTENANCE_V101'?'draft':'1';
+  for(const k of flags)process.env[k]=k==='MUC_MAINTENANCE_V101'?'draft':k==='MUC_NONROUTINE_SOURCE_SELECTION_ENABLED'?'0':'1';
   try{
     const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
     const rootCookie=String(login.res.headers['Set-Cookie']).split(';')[0],rootPerson=login.payload.user.personId,stamp=new Date().toISOString();
@@ -7981,6 +7981,17 @@ test('试车双轨：同维修机会两条工作、独立架次、按实际日�
     assert.equal((await call(route+'?scope=manage&'+range)).confirmedSorties,1);
     assert.deepEqual(hours(),original);
     assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
+    // Existing archived review can supplement a separate authorized test-run work.
+    process.env.MUC_NONROUTINE_SOURCE_SELECTION_ENABLED='1';
+    const selection=await call(base+'/nonroutine-selections','POST',{entryPoint:'review',selectionId:'sel-'+'ab'.repeat(18),standardId:'tr-sortie-standard',standardVersion:1});
+    const archive=(await call(base+'/review')).review;
+    const supplement={mode:'save',reason:'补录第三条实际完成的独立试车',expectedUpdatedAt:archive.flight.updatedAt,tasks:archive.tasks.map(t=>({ownerType:t.ownerType,ownerId:t.ownerId,assignments:t.assignments.map(x=>({personId:x.personId,role:x.role}))})),newSubtasks:[{clientId:'tr-sortie-archived-addition',selectionId:selection.selectionId,assignments:[{personId:aa.personId,role:'辅助'}],testRunPersonIds:[aa.personId,rb.personId],testRunWorkDate:'2026-10-01'}]};
+    await call(base+'/review','PUT',supplement);
+    assert.equal(count().length,3);
+    assert.equal((await call(route+'?scope=manage&'+range)).confirmedSorties,2);
+    assert.ok(hours().some(row=>row.person_id===aa.personId&&Number(row.hours)===2.4),'兼做辅助时工时仍只来自实际辅助角色');
+    assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
+
   }finally{flags.forEach((k,i)=>{if(prior[i]===undefined)delete process.env[k];else process.env[k]=prior[i];});}
 });
 

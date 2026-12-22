@@ -4344,7 +4344,7 @@ function publicMaintenanceSubtask(row) {
   const hourAssessment = maintenanceNonroutineHourAssessment(row);
   const selection=db.prepare('select id,definition_json,standard_snapshot_json from maintenance_nonroutine_selections where subtask_id=?').get(row.id);
   return {
-    ...testRunFields(testRunSorties().get(row.id),requestUser(),!!requestUser()&&maintenanceCanSubmitReport(requestUser(),row.flight_id)),
+    ...(row.category==='试车'?testRunFields(testRunSorties().get(row.id),requestUser(),!!requestUser()&&maintenanceCanSubmitReport(requestUser(),row.flight_id)):{}),
     ...(selection?{selectionId:selection.id,selectedRequestedHours:JSON.parse(selection.definition_json).requestedHours,selectionStandard:JSON.parse(selection.standard_snapshot_json||'null')}:{}),
     id: row.id,
     flightId: row.flight_id,
@@ -5127,7 +5127,11 @@ function maintenanceReviewTask(ownerType, owner, flight) {
   const archivedFlight = flight.status === "已确认" || Boolean(flight.archived_at);
   const accountingAssignments=maintenanceRecognitionAssignments(ownerType,owner,assignments.filter(row => row.role !== "放行"));
   const calculatedHours = maintenanceCalculatedHours(ownerType, owner, accountingAssignments);
+  const trial=ownerType==='subtask'?testRunSorties().get(owner.id):null;
+  const actor=requestUser();
+  const testRunPeople=trial?.people?.filter(row=>!actor||personnelAccess.allows(actor,'maintenance',row.personId));
   return {
+    ...(trial?{testRunWorkDate:trial.workDate,testRunSortieStatus:trial.status,testRunPeople}:{}),
     ownerType,
     ownerId: owner.id,
     title: ownerType === "flight" ? "维修机会" : (owner.title || "非例行"),
@@ -5155,8 +5159,8 @@ function maintenanceReviewTree(flightId) {
   if (!flight) return null;
   const subtasks = db.prepare("select * from maintenance_subtasks where flight_id=? order by created_at").all(flightId);
   return {
-    sourceSelectionRequired:maintenanceSelectionEnabled(),
-      testRunAuxOnly:process.env.MUC_TEST_RUN_SORTIES_ENABLED==="1",
+    sourceSelectionRequired:maintenanceSelectionEnabled(),testRunSortiesEnabled:testRunSortiesEnabled(),
+    testRunAuxOnly:process.env.MUC_TEST_RUN_SORTIES_ENABLED==="1",
     flight: {
       id: flight.id,
       date: flight.date || "",
@@ -7449,6 +7453,7 @@ function maintenanceReportsView(flightId, user) {
     ["放行", progress.batches.release ? "已提报" : "未提报"],
     ...routineRoles.map(role => [role, submittedRoutineRoles.has(role) ? "已提报" : "未提报"])
   ]);
+  const reportTestRunDrafts=new Map((json(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId)?.payload_json,{}).participantDrafts||[]).map(row=>[row.subtaskId,row]));
   return {
     flight: { id: flight.id, flightNo: flight.flightNo, departureFlightNo: flight.departureFlightNo, aircraftNo: flight.aircraftNo, aircraftType: flight.aircraftType, opportunity: flight.workKind, status: flight.status, routineHoursRule: flight.routineHoursRule, updatedAt: flight.updatedAt },
     people: maintenanceReportPeople(flightId),
@@ -7491,7 +7496,7 @@ function maintenanceReportsView(flightId, user) {
         title: item.title,
         category: item.hourAssessment || item.selectionId ? item.category : maintenanceNonroutineCategories.includes(item.category) ? item.category : "其他",
         standardHours: item.standardHours,
-        testRunPersonIds:item.testRunPersonIds??nonroutineDraft?.participantDrafts?.find(row=>row.subtaskId===item.id)?.testRunPersonIds,testRunWorkDate:item.testRunWorkDate??nonroutineDraft?.participantDrafts?.find(row=>row.subtaskId===item.id)?.testRunWorkDate,testRunSortieStatus:item.testRunSortieStatus,
+        testRunPersonIds:item.testRunPersonIds??reportTestRunDrafts.get(item.id)?.testRunPersonIds,testRunWorkDate:item.testRunWorkDate??reportTestRunDrafts.get(item.id)?.testRunWorkDate,testRunSortieStatus:item.testRunSortieStatus,
         hourAssessment: item.hourAssessment,
         ...(scopeReviewIds.has(item.id)?{standardScopeReviewRequired:true}:{}),
         reportExplanation: item.content || "",
@@ -13846,11 +13851,17 @@ async function routeRequestMaintenance(req, res) {
       if(!hasRbac(login,'maintenance.view')||!hasRbac(login,'maintenance.archive.modify'))return send(res,403,{error:'没有管理已确认试车架次的权限'});
       const id=routeParam(testRunCorrection[1]),service=testRunSorties(),previous=service.get(id);
       if(!previous||!maintenanceReviewPersonnelScope(login,previous.flightId).canEditEntireTree||previous.people.some(row=>!personnelAccess.allows(login,'maintenance',row.personId)))return send(res,404,{error:'试车记录不存在或超出范围'});
-      if(method==='GET')return send(res,200,{record:previous,history:service.history(id).map(row=>({revision:Number(row.revision),actorId:row.actor_id,reason:row.reason,before:row.before_json?JSON.parse(row.before_json):null,after:JSON.parse(row.after_json),at:row.created_at})),people:allPeople('maintenance').filter(row=>personnelAccess.allows(login,'maintenance',row.id)).map(row=>({id:row.id,name:row.name,team:row.team}))});
+      const getHistory=()=>service.history(id).map(row=>({revision:Number(row.revision),actorId:row.actor_id,reason:row.reason,before:row.before_json?JSON.parse(row.before_json):null,after:JSON.parse(row.after_json),at:row.created_at}));
+      const canSeeHistory=(user,history)=>history.every(row=>[...(row.before?.people||[]),...row.after.people].every(person=>personnelAccess.allows(user,'maintenance',person.personId)));
+      if(method==='GET'){
+        const history=getHistory();
+        if(!canSeeHistory(login,history))return send(res,404,{error:'试车架次履历涉及当前范围外人员'});
+        return send(res,200,{record:previous,history,people:allPeople('maintenance').filter(row=>personnelAccess.allows(login,'maintenance',row.id)).map(row=>({id:row.id,name:row.name,team:row.team}))});
+      }
       const raw=await bodyJson(req);
       const record=maintenanceTransaction(()=>{
         const actor=currentMaintenanceReviewActor(login);
-        if(!actor||!hasRbac(actor,'maintenance.archive.modify')||!maintenanceReviewPersonnelScope(actor,previous.flightId).canEditEntireTree)throw maintenanceReviewError('试车架次更正权限已变化',403);
+        if(!actor||!hasRbac(actor,'maintenance.archive.modify')||!maintenanceReviewPersonnelScope(actor,previous.flightId).canEditEntireTree||!canSeeHistory(actor,getHistory()))throw maintenanceReviewError('试车架次更正权限已变化',403);
         const people=new Map(allPeople('maintenance').filter(row=>personnelAccess.allows(actor,'maintenance',row.id)).map(row=>[row.id,row]));
         return service.correct(id,raw,people,actor.id);
       },previous.flightId);
