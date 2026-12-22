@@ -1,3 +1,4 @@
+import {assertActiveNonroutineCategory,normalizeNonroutineCategory,singleRoleFields} from './public/maintenance-allocation-categories.mjs';
 import {reviewStorage} from './review-storage.mjs';
 import {standardUsage} from './maintenance-standard-references.mjs';
 import {createHash} from 'node:crypto';
@@ -50,7 +51,7 @@ export function createStandardReview(options){
   const rounds=createNonroutineReview({...options,purpose:'STANDARD',finalizationEnabled:()=>true,sourceContext(item){
     const base=item.base_version_id&&db.prepare('select * from maintenance_standard_versions where id=? and standard_id=?').get(item.base_version_id,item.standard_id);
     if(item.base_version_id&&!base)throw fail('原标准版本来源不存在，请核对',409);
-    const baseDefinition=base?{version:Number(base.version),...normalizeDefinition({category:base.category,chapter:base.chapter,title:base.title,workScope:base.work_scope,standardHours:Number(base.standard_hours),aircraftCodes:JSON.parse(base.aircraft_codes_json),genericAircraft:Number(base.generic_aircraft)===1})}:null;
+    const baseDefinition=base?{version:Number(base.version),...normalizeDefinition({category:base.category,allocationRole:base.allocation_role,chapter:base.chapter,title:base.title,workScope:base.work_scope,standardHours:Number(base.standard_hours),aircraftCodes:JSON.parse(base.aircraft_codes_json),genericAircraft:Number(base.generic_aircraft)===1})}:null;
     const version=db.prepare("select version from maintenance_standard_versions where id=? and standard_id=?").get(item.version_id,item.standard_id);
     return {requestReason:item.reason,baseDefinition,version:version?Number(version.version):null};
   }});
@@ -75,8 +76,8 @@ export function createStandardReview(options){
       base=baseVersion&&db.prepare("select id from maintenance_standard_versions where standard_id=? and version=? and status='PUBLISHED'").get(standardId,baseVersion);
       if(!base)throw fail('修订申请缺少原已发布标准版本关联',409);
     }
-    const definition=normalizeDefinition({category:version.category,chapter:version.chapter,title:version.title,workScope:version.work_scope,standardHours:Number(version.standard_hours),aircraftCodes:JSON.parse(version.aircraft_codes_json),genericAircraft:Number(version.generic_aircraft)===1});
-    const application={category:definition.category,chapter:definition.chapter,title:definition.title,workScope:definition.workScope,requestedHours:definition.standardHours},aircraft={aircraftCodes:definition.aircraftCodes,genericAircraft:definition.genericAircraft};
+    const definition=normalizeDefinition({category:version.category,allocationRole:version.allocation_role,chapter:version.chapter,title:version.title,workScope:version.work_scope,standardHours:Number(version.standard_hours),aircraftCodes:JSON.parse(version.aircraft_codes_json),genericAircraft:Number(version.generic_aircraft)===1});
+    const application={category:definition.category,chapter:definition.chapter,title:definition.title,workScope:definition.workScope,requestedHours:definition.standardHours,...singleRoleFields(definition.category,definition.allocationRole)},aircraft={aircraftCodes:definition.aircraftCodes,genericAircraft:definition.genericAircraft};
     const id=randomId(options.direct?'nrrev':'stdreview'),stamp=clock();
     db.prepare(`insert into maintenance_standard_review_cases(id,standard_id,version_id,base_version_id,source_revision,application_json,aircraft_json,applicant_account_id,client_id,request_hash,reason,state,revision,created_at,updated_at)
       values(?,?,?,?,?,?,?,?,?,?,?,'PENDING_ACCEPTANCE',1,?,?)`).run(id,standardId,version.id,base?.id||null,standard.revision,JSON.stringify(application),JSON.stringify(aircraft),user.id,clientId,digest,reason,stamp,stamp);
@@ -95,11 +96,15 @@ export function createStandardReview(options){
     const item=db.prepare('select * from maintenance_standard_review_cases where id=?').get(id);
     if(!item||!can(user,permission('finalize'),item)||(!id.startsWith('nrrev-')&&item.finalizer_account_id!==user.id)||qualifiedAccount(user.id,permission('finalize'),item)?.personId!==user.personId)throw fail(id.startsWith('nrrev-')?'当前终审资格或数据范围不允许此操作':'只有本标准事项当前有效的指定终审人可以认定',403);
     if(!payload||Object.keys(payload).some(key=>!['revision','decision','admissionDecision','reason'].includes(key))||!payload.decision||Object.keys(payload.decision).some(key=>!['category','chapter','title','workScope','recognizedHours'].includes(key)))throw fail('标准终审仅接受五项认定及准入意向');
-    const aircraft=JSON.parse(item.aircraft_json),values=normalizeDefinition({category:payload.decision.category,chapter:payload.decision.chapter,title:payload.decision.title,workScope:payload.decision.workScope,standardHours:payload.decision.recognizedHours,...aircraft});
+    const original=JSON.parse(item.application_json),newCategory=normalizeNonroutineCategory(payload.decision.category);
+    const storedRole=db.prepare("select allocation_role from maintenance_standard_versions where id=?").get(item.version_id)?.allocation_role;
+    assertActiveNonroutineCategory(newCategory,{previousCategory:original.category});
+    const aircraft=JSON.parse(item.aircraft_json),values=normalizeDefinition({category:newCategory,allocationRole:original.category===newCategory?(original.allocationRole??storedRole):undefined,chapter:payload.decision.chapter,title:payload.decision.title,workScope:payload.decision.workScope,standardHours:payload.decision.recognizedHours,...aircraft});
     const decision={category:values.category,chapter:values.chapter,title:values.title,workScope:values.workScope,recognizedHours:values.standardHours},admissionDecision=payload.admissionDecision,reason=String(payload.reason||'').trim();
     if(!['PENDING','INCLUDE','EXCLUDE'].includes(admissionDecision)||reason.length>4000)throw fail('请明确准入意向并限制裁定依据长度');
     if(id.startsWith('nrrev-')&&(!['INCLUDE','EXCLUDE'].includes(admissionDecision)||admissionDecision==='INCLUDE'&&decision.recognizedHours<=0))throw fail('请选择终审决定，发布工时须大于零');
-    const original=JSON.parse(item.application_json),changed=['category','chapter','title','workScope'].some(key=>original[key]!==decision[key])||Number(original.requestedHours)!==decision.recognizedHours;
+    if(values.allocationRole&&original.allocationRole)decision.allocationRole=values.allocationRole;
+    const changed=['category','chapter','title','workScope'].some(key=>original[key]!==decision[key])||Number(original.requestedHours)!==decision.recognizedHours;
     if(changed&&!reason)throw fail('五项认定存在差异，请说明裁定依据');
     const digest=hash({decision,admissionDecision,reason}),prior=db.prepare('select input_digest from maintenance_standard_review_finals where case_id=?').get(id);
     if(prior){if(prior.input_digest!==digest)throw fail('本版本认定已锁定，不能改写或开启第二轮',409);return finalization(id,user);}
@@ -108,14 +113,14 @@ export function createStandardReview(options){
     if(statistics?.validCount===0&&!reason)throw fail('全员无法判断工时，请填写终审裁定依据');
     const standard=db.prepare('select * from maintenance_standards where id=?').get(item.standard_id),version=db.prepare('select * from maintenance_standard_versions where id=?').get(item.version_id);
     if(!standard||(standard.status==='DISABLED'&&!id.startsWith('nrrev-'))||Number(standard.revision)!==Number(item.source_revision)+1||version.status!=='DRAFT'||version.review_final_id||version.published_at)throw fail('原标准版本状态已变化，请核对来源',409);
-    const currentDefinition=normalizeDefinition({category:version.category,chapter:version.chapter,title:version.title,workScope:version.work_scope,standardHours:Number(version.standard_hours),aircraftCodes:JSON.parse(version.aircraft_codes_json),genericAircraft:Number(version.generic_aircraft)===1});
-    const originalDefinition=normalizeDefinition({category:original.category,chapter:original.chapter,title:original.title,workScope:original.workScope,standardHours:Number(original.requestedHours),...aircraft});
+    const currentDefinition=normalizeDefinition({category:version.category,allocationRole:version.allocation_role,chapter:version.chapter,title:version.title,workScope:version.work_scope,standardHours:Number(version.standard_hours),aircraftCodes:JSON.parse(version.aircraft_codes_json),genericAircraft:Number(version.generic_aircraft)===1});
+    const originalDefinition=normalizeDefinition({category:original.category,allocationRole:original.allocationRole??storedRole,chapter:original.chapter,title:original.title,workScope:original.workScope,standardHours:Number(original.requestedHours),...aircraft});
     if(JSON.stringify(currentDefinition)!==JSON.stringify(originalDefinition))throw fail('标准草稿定义已变化，请核对原申请来源',409);
     const finalId=randomId('std-final'),stamp=clock();
     db.prepare('insert into maintenance_standard_review_finals(id,case_id,version_id,input_digest,decision_json,aircraft_json,opinion_versions_json,statistics_json,admission_decision,reason,finalized_by,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(finalId,id,item.version_id,digest,JSON.stringify(decision),item.aircraft_json,JSON.stringify(opinions.map(row=>({personId:row.person_id,accountId:row.account_id,revision:Number(row.revision)}))),JSON.stringify(statistics),admissionDecision,reason,user.id,stamp);
-    db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,allocation_role=case when ?=category then allocation_role else null end,admission_decision=?,review_final_id=? where id=?')
-      .run(values.category,values.chapter,values.title,values.workScope,values.standardHours,values.category,admissionDecision,finalId,item.version_id);
+    db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,allocation_role=?,admission_decision=?,review_final_id=? where id=?')
+      .run(values.category,values.chapter,values.title,values.workScope,values.standardHours,values.allocationRole??null,admissionDecision,finalId,item.version_id);
     db.prepare('update maintenance_standards set revision=revision+1,updated_at=? where id=?').run(stamp,item.standard_id);
     db.prepare("update maintenance_standard_review_cases set state='FINALIZED',revision=revision+1,updated_at=? where id=?").run(stamp,id);
     db.prepare("update maintenance_standard_review_outbox set state='CANCELLED' where case_id=? and state='PENDING'").run(id);

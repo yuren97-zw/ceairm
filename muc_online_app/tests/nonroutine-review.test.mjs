@@ -197,7 +197,7 @@ test('five-field review saves suggestions and a private hours proposal atomicall
   db.prepare('update maintenance_nonroutine_review_cases set application_json=? where id=?')
     .run(JSON.stringify({...JSON.parse(snapshot.application_json),ruleBasedHours:true}),id);
   const fieldChoices={
-    category:{choice:'change',value:'其他',clientId:'batch_category'},
+    category:{choice:'change',value:'工卡指令',clientId:'batch_category'},
     chapter:{choice:'accept'},title:{choice:'accept'},workScope:{choice:'change',value:'持续观察 3 小时',clientId:'batch_scope'},
     hours:{choice:'change',value:'2.5'}
   };
@@ -209,7 +209,7 @@ test('five-field review saves suggestions and a private hours proposal atomicall
   assert.equal(review.opinions[0].basis,'');
   assert.equal(review.opinions[0].hours,null);
   assert.equal(review.opinions[0].fieldChoices.hours.value,2.5);
-  assert.equal(review.suggestions.find(s=>s.field==='category').proposedValue,'其他');
+  assert.equal(review.suggestions.find(s=>s.field==='category').proposedValue,'工卡指令');
   assert.equal(review.suggestions.find(s=>s.field==='workScope').proposedValue,'持续观察 3 小时');
   assert.equal(service.view(id,reviewers[1]).opinions.length,0);
   assert.equal(service.view(id,reviewers[1]).suggestions.length,0);

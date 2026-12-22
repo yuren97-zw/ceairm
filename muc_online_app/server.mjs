@@ -19,7 +19,7 @@ import {readMaintenanceWorkflowAudit} from './maintenance-workflow-audit.mjs';
 import {createNonroutineReviewCancellation} from './nonroutine-source-cancellation.mjs';
 import {createMaintenanceExtensionModules} from './maintenance-extension-modules.mjs';
 import {resolveManualUnlistedSubmissionMatch} from './maintenance-manual-sources.mjs';
-import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory,nonroutineCategoryLabel,assertManagedSingleRoleSource,rejectRetiredTowAmount} from './public/maintenance-allocation-categories.mjs';
+import {NONROUTINE_CATEGORIES,ACTIVE_NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,assertActiveNonroutineCategory,isActiveNonroutineCategory,singleRoleFields,normalizeSingleRole,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory,nonroutineCategoryLabel,assertManagedSingleRoleSource,rejectRetiredTowAmount} from './public/maintenance-allocation-categories.mjs';
 import {readNonroutineSourceFacts,saveNonroutineSourceBaseline,snapshotNonroutineSourceFacts,recordNonroutineSourceFactsChanges,approvedNonroutineSourceFacts} from './nonroutine-source-facts.mjs';
 import {frozenNonroutineFinalPolicy} from './nonroutine-frozen-policy.mjs';
 import {createTestRunSorties, normalizeTestRunInput} from './maintenance-test-run-sorties.mjs';
@@ -2356,8 +2356,8 @@ function maintenanceRolesForOwner(ownerType, owner) {
     if(policy?.allowedRoles)return policy.allowedRoles;
     if(owner?._selectionAllowedRoles)return owner._selectionAllowedRoles;
     if(owner?.category===SINGLE_ROLE_CATEGORY||owner?.category==="试车"){
-      const selected=owner?.id?db.prepare("select standard_snapshot_json from maintenance_nonroutine_selections where subtask_id=?").get(owner.id):null;
-      if(selected||owner?.category===SINGLE_ROLE_CATEGORY)return currentNonroutineRoles(owner.category,json(selected?.standard_snapshot_json,null)?.allocationRole);
+      const selected=owner?.id?db.prepare("select standard_snapshot_json,definition_json from maintenance_nonroutine_selections where subtask_id=?").get(owner.id):null;
+      if(selected||owner?.category===SINGLE_ROLE_CATEGORY)return currentNonroutineRoles(owner.category,json(selected?.standard_snapshot_json,null)?.allocationRole??json(selected?.definition_json,null)?.allocationRole);
     }
     return maintenanceSubtaskRoles;
   }
@@ -3145,13 +3145,14 @@ function maintenanceNonroutineHourAssessment(owner) {
   return { ...(assessment.review_case_id?{reviewState:db.prepare('select state from maintenance_nonroutine_review_cases where id=?').get(assessment.review_case_id)?.state}:{}),voidInfo:voidEvent?{actor:voidEvent.actor_id,date:voidEvent.created_at,reason:json(voidEvent.detail_json,{}).reason}:null,sourceKind:assessment.source_kind,strategy:policy.strategy,pending,cancelled:assessment.effective_hours===null&&!pending,reviewPending:pending && !final,syncPending:pending && Boolean(final),
     ...(final?{recognized:JSON.parse(final.decision_json),...(settlementReason?{settlementReason}:{})}:{}),reviewCaseId:assessment.review_case_id,requestedHours:estimateBase ?? null,
     standard:json(assessment.standard_json,null),
+    ...safeSingleRoleFields(application.category,application.allocationRole??json(assessment.standard_json,null)?.allocationRole),
     ...(application.aircraftGroupName?{aircraftGroupId:application.aircraftGroupId,aircraftGroupName:application.aircraftGroupName}:{}),
     effectiveHours:assessment.effective_hours===null?null:Number(assessment.effective_hours),
     ...(showEstimate ? { estimateOnly:true,personalEstimates:[...byPerson].map(([personId,hours])=>({personId,hours:hours===null?null:Math.round(hours*100)/100})),
       estimateUnavailable:!estimates.size } : {}) };
 }
 
-function captureMaintenanceNonroutinePolicy(category,entries,standard){
+function captureMaintenanceNonroutinePolicy(category,entries,standard,definition){
   const rows=db.prepare("select name,value from maintenance_hour_rules where rule_type='nonroutineCombinationRatio' and name like '%::%::%' order by name").all();
   const version=crypto.createHash("sha256").update(JSON.stringify(rows)).digest("hex");
   const configurationVersion=maintenanceRuleHistory().state();
@@ -3162,7 +3163,7 @@ function captureMaintenanceNonroutinePolicy(category,entries,standard){
       return [name,Object.fromEntries(roles.map(role=>[role,rows.find(row=>row.name===key+"::"+name+"::"+role)?.value??null]))];
     })):undefined;
     if(combinations)for(const ratios of Object.values(combinations))for(const role of Object.keys(ratios))if(ratios[role]!==null)ratios[role]=Number(ratios[role]);
-    return [key,{strategy,...(combinations?{combinations}:{}),allowedRoles:currentNonroutineRoles(key,key===category?standard?.allocationRole:null)}];
+    return [key,{strategy,...(combinations?{combinations}:{}),allowedRoles:currentNonroutineRoles(key,key===category?standard?.allocationRole??definition?.allocationRole:null)}];
   }));
   return frozenNonroutineFinalPolicy({policy_json:JSON.stringify({strategy:NONROUTINE_CATEGORY_STRATEGIES[category]||"UNDECIDED",category,version,capturedAt:now(),configurationVersion,categoryPolicies})},category,entries);
 }
@@ -3177,6 +3178,7 @@ function maintenanceUnlistedHourRule(category){
   return row ? {id:row.id,hours:Number(row.value),version:row.updated_at,category} : null;
 }
 
+function safeSingleRoleFields(category,value){try{return singleRoleFields(category,value);}catch(error){throw maintenanceReviewError(error.message,400);}}
 function maintenanceSelections(standards){
   return createNonroutineSelections({db,requireGroup:maintenanceNonroutineAircraftEnabled()?id=>nonroutineAircraftGroup(maintenanceAircraftConfig(),id):null,match:(input,aircraft)=> (standards||maintenanceOperationalStandards()).match(input,aircraft),clock:now});
 }
@@ -3195,7 +3197,7 @@ function assertMaintenanceSavedDraftDefinition(raw,previous){
     raw.standardId!==previous.standardId||Number(raw.standardVersion)!==Number(previous.standardVersion));
   if(replacingStandard)return; // Existing standard-choice services validate the new version and all five fields.
   assertNonroutineFields(raw,{category:previous.category,chapter:previous.chapter,title:previous.title,
-    reportExplanation:previous.reportExplanation,standardHours:previous.standardHours});
+    reportExplanation:previous.reportExplanation,standardHours:previous.standardHours,...safeSingleRoleFields(previous.category,previous.allocationRole)});
 }
 
 function maintenanceSourceRows(flightId){return [
@@ -3290,7 +3292,7 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
     const saved=selection.row.subtask_id||selectedDraftIds.has(selection.row.id);
     const standard=(saved&&retainedApprovedStandard(selection.standard,flight))||maintenanceSelections(standards).verify(selection,flight,{adoptExact:!maintenanceNonroutineAircraftEnabled()});
     if(standard&&!selection.standard&&!hasRbac(user,'maintenance.standard.view'))throw maintenanceReviewError('该工作现已有标准，须由有标准查看权限的人员核对后提交',403);
-    const snapshot=standard?{category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours}:
+    const snapshot=standard?{category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours,...safeSingleRoleFields(standard.category,standard.allocationRole)}:
       {...selection.definition,ruleBasedHours:false};
     Object.assign(item,selection.locked,{category:snapshot.category,chapter:snapshot.chapter,title:snapshot.title,reportExplanation:snapshot.workScope,standardHours:snapshot.requestedHours});
     result.set(item.id||item.clientId,{source:{kind:'SELECTION',fingerprint:selection.row.id},snapshot,
@@ -3300,7 +3302,9 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
     const raw = rawItems.find(item => item.clientId === source.client_id);
     if (raw.id || !raw.temporary) throw maintenanceReviewError("来源草稿不能冒用已有正式工作身份",409);
     const reference = json(source.standard_snapshot_json,null);
-    const input = { category: raw.category, chapter: raw.chapter, title: raw.title, workScope: raw.reportExplanation };
+    const input = { category: normalizeNonroutineCategory(raw.category), chapter: raw.chapter, title: raw.title, workScope: raw.reportExplanation };
+    const old=existing.find(item=>item.clientId===raw.clientId);
+    assertActiveNonroutineCategory(input.category,{previousCategory:old?.category??reference?.category});
     if (reference) Object.assign(input,{standardId:reference.id,standardVersion:reference.version});
     const retained=retainedApprovedStandard(reference,flight);
     const match = retained?{status:'MATCHED',standard:retained,basis:'RETAINED_APPROVED_REFERENCE'}:
@@ -3313,8 +3317,8 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
         standard && (String(raw.reportExplanation || "").trim() !== standard.workScope.trim() || Number(raw.standardHours)!==standard.standardHours)) throw maintenanceReviewError("已收录标准五项必须采用当前标准值，请刷新核对",409);
     const snapshot = standard ? { category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours }
       : { ...input, requestedHours: Number(raw.standardHours) };
+    Object.assign(snapshot,safeSingleRoleFields(snapshot.category,standard?.allocationRole??raw.allocationRole??old?.allocationRole));
     if(!standard&&maintenanceNonroutineAircraftEnabled()){
-      const old=existing.find(item=>item.clientId===raw.clientId);
       const group=nonroutineAircraftGroup(maintenanceAircraftConfig(),raw.aircraftGroupId??old?.aircraftGroupId);
       Object.assign(snapshot,old?.aircraftGroupId===group.aircraftGroupId?{
         aircraftGroupId:old.aircraftGroupId,aircraftGroupName:old.aircraftGroupName,aircraftGroupCodes:old.aircraftGroupCodes
@@ -3736,8 +3740,13 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
       if (raw[key] !== undefined && String(raw[key]) !== String(value)) throw maintenanceReviewError("已收录标准字段已锁定，请重新选择标准", 409);
     }
     const testRun=normalizeTestRunInput(raw,locked.category||category,new Map(maintenanceReportPeople(flightId).map(person=>[person.id,person])),{workDate:flight?.date});
-    const selectionStandard=raw.selectionId?JSON.parse(db.prepare("select standard_snapshot_json from maintenance_nonroutine_selections where id=?").get(raw.selectionId)?.standard_snapshot_json||"null"):null;
-    const allowedRoles = new Set(currentNonroutineRoles(category,snapshot?.allocationRole||selectionStandard?.allocationRole));
+    const selectionSource=raw.selectionId?db.prepare("select standard_snapshot_json,definition_json from maintenance_nonroutine_selections where id=?").get(raw.selectionId):null;
+    const selectionStandard=json(selectionSource?.standard_snapshot_json,null);
+    const selectionDefinition=json(selectionSource?.definition_json,null);
+    if(category)assertActiveNonroutineCategory(category,{previousCategory:previous.find(item=>item.clientId===raw.clientId)?.category??selectionDefinition?.category});
+    const allocation=safeSingleRoleFields(category,snapshot?.allocationRole??selectionStandard?.allocationRole??selectionDefinition?.allocationRole??raw.allocationRole);
+    const allowedRoles = new Set(currentNonroutineRoles(category,allocation.allocationRole));
+    if(allocation.allocationRole&&(raw.entries||[]).some(row=>!allowedRoles.has(normalizeMaintenanceSubtaskRole(row.role))))throw maintenanceReviewError("参与人员必须使用该项目冻结的单一工种",400);
     return {
       ...testRunFields(testRun?{...testRun,status:'PENDING'}:null,user,true),
       clientId: String(raw?.clientId || randomId("mtnrditem")).slice(0, 120),
@@ -3750,7 +3759,7 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
         .map(entry => ({ role: normalizeMaintenanceSubtaskRole(entry?.role), personId: String(entry?.personId || "") }))
         .filter(entry => allowedRoles.has(entry.role) && people.has(entry.personId))
         .filter((entry, index, entries) => entries.findIndex(item => item.role === entry.role && item.personId === entry.personId) === index),
-      ...locked,
+      ...locked,...allocation,
       ...(maintenanceNonroutineAircraftEnabled()&&!raw.selectionId&&!snapshot?
         nonroutineAircraftGroup(maintenanceAircraftConfig(),raw.aircraftGroupId):{}),
       ...(raw.remark!==undefined?{remark:String(raw.remark||'').trim().slice(0,1000)}:{}),
@@ -4341,7 +4350,7 @@ function publicMaintenanceSubtask(row) {
   const selection=db.prepare('select id,definition_json,standard_snapshot_json from maintenance_nonroutine_selections where subtask_id=?').get(row.id);
   return {
     ...(row.category==='试车'?testRunFields(testRunSorties().get(row.id),requestUser(),!!requestUser()&&maintenanceCanSubmitReport(requestUser(),row.flight_id)):{}),
-    ...(selection?{selectionId:selection.id,selectedRequestedHours:JSON.parse(selection.definition_json).requestedHours,selectionStandard:JSON.parse(selection.standard_snapshot_json||'null')}:{}),
+    ...(selection?{selectionId:selection.id,selectedRequestedHours:JSON.parse(selection.definition_json).requestedHours,selectionStandard:JSON.parse(selection.standard_snapshot_json||'null'),...safeSingleRoleFields(row.category,json(selection.definition_json,{}).allocationRole??json(selection.standard_snapshot_json,null)?.allocationRole)}:{}),
     id: row.id,
     flightId: row.flight_id,
     externalWorkNo: row.external_work_no || "",
@@ -5261,7 +5270,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
       status,
       remark: payload.remark
     };
-    if(selected)owner._selectionAllowedRoles=currentNonroutineRoles(payload.category,submission?.standard?.allocationRole);
+    if(selected)owner._selectionAllowedRoles=currentNonroutineRoles(payload.category,submission?.standard?.allocationRole??submission?.snapshot?.allocationRole);
     const normalized = normalizeMaintenanceAssignments("subtask", owner, Array.isArray(raw?.assignments) ? raw.assignments : []);
     if (!normalized.length) throw maintenanceReviewError(`新增非例行 ${index + 1}：请至少选择一名人员`);
     const testRun=normalizeTestRunInput(raw,payload.category,new Map(allPeople('maintenance').filter(person=>personnelAccess.allows(user,'maintenance',person.id)).map(person=>[person.id,person])),{workDate:db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date,required:testRunSortiesEnabled()&&payload.category==='试车'});
@@ -5270,6 +5279,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
     if(seen.has(source.clientId))throw maintenanceReviewError('同一补录来源标识在本次请求中重复，请核对原项',409);seen.add(source.clientId);
     if(source.replayed)return {owner,payload,normalized,source,replayed:true};
     if(selected?.row.subtask_id)throw maintenanceReviewError('所选来源已用于其他补录',409);
+    assertActiveNonroutineCategory(payload.category,{previousCategory:selected?.definition?.category});
     assertManagedSingleRoleSource(payload.category,{managed:Boolean(selected)});
     for (const item of selected ? [] : normalized) {
       if (maintenanceRatioRuleForOwner("subtask", owner, item.role, normalized) === null) throw maintenanceReviewError(`新增非例行 ${index + 1}：${item.role}缺少有效工时比例`);
@@ -6876,6 +6886,7 @@ function registerReviewedBatch(flight,actor,{items,entryPoint,confirmedDuplicate
 }
 
 function insertMaintenanceSubtask(flightId, payload, user, selection = null, deferRefresh = false) {
+  assertActiveNonroutineCategory(payload.category,{previousCategory:selection?.definition?.category});
   assertManagedSingleRoleSource(payload.category,{managed:!!selection});
   const flight = db.prepare("select * from maintenance_flights where id=?").get(flightId);
   if (!flight) return null;
@@ -6893,6 +6904,7 @@ function insertMaintenanceSubtask(flightId, payload, user, selection = null, def
 function updateMaintenanceSubtask(id, payload, user) {
   const existing = db.prepare("select * from maintenance_subtasks where id=?").get(id);
   if (!existing) return null;
+  assertActiveNonroutineCategory(payload.category,{previousCategory:existing.category});
   assertManagedSingleRoleSource(payload.category,{existingCategory:existing.category});
   if(existing.category===SINGLE_ROLE_CATEGORY && (payload.category!==existing.category||Number(payload.standardHours)!==Number(existing.standard_hours)))throw maintenanceReviewError("既有均分项目保留原类别与工时，不能通过旧入口改写",409);
   db.prepare(`update maintenance_subtasks set card_no=?,title=?,content=?,category=?,standard_hours=?,priority=?,status=?,remark=?,updated_by=?,updated_at=? where id=?`)
@@ -7127,7 +7139,7 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
       const invalid = maintenanceFlightValidationError(payload) || maintenanceFlightImportCompositionError(payload);
       if (invalid) throw new Error(invalid);
       const subPayload = maintenanceSubtaskPayload(raw);
-      if (subPayload.title || subPayload.cardNo || subPayload.content) assertManagedSingleRoleSource(subPayload.category);
+      if (subPayload.title || subPayload.cardNo || subPayload.content) {assertActiveNonroutineCategory(subPayload.category);assertManagedSingleRoleSource(subPayload.category);}
       const arrival = flightImportLeg(payload.flightNo), departure = flightImportLeg(payload.departureFlightNo);
       const preflight = flightImportPreflight(payload.workKind);
       const scope = JSON.stringify([payload.date, payload.location.id]);
@@ -7313,6 +7325,10 @@ function setMaintenanceAssignments(ownerType, ownerId, assignments, user, expect
         throw maintenanceReviewError("不能移除当前维修范围外人员", 403);
       }
       assertMaintenanceAssignmentRemovable(row, lockedRoles);
+    }
+    if(ownerType==="subtask"&&assignments.length){
+      const historical=db.prepare("select 1 from maintenance_assignments where owner_type='subtask' and owner_id=? limit 1").get(owner.id);
+      assertActiveNonroutineCategory(owner.category,{previousCategory:historical?owner.category:null});
     }
     const normalized = editSelection && !assignments.length ? [] : normalizeMaintenanceAssignments(ownerType, owner, assignments);
     if (normalized.some(item => !personnelAccess.allows(user, "maintenance", item.person.id))) throw maintenanceReviewError("新增人员不在当前维修范围内", 403);
@@ -7630,6 +7646,7 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
       const standard = JSON.parse(assessment.standard_json);
       if (category!==standard.category || chapter!==standard.chapter || title!==standard.title || reportExplanation!==standard.workScope || parsedStandardHours!==standard.standardHours) throw maintenanceReviewError("已提报的标准五项已锁定，不能在报工确认中改写",409);
     }
+    assertActiveNonroutineCategory(category,{previousCategory:item?.category??selection?.definition?.category??previousDrafts.find(row=>row.clientId===raw.clientId)?.category});
     assertManagedSingleRoleSource(category,{existingCategory:item?.category,managed:Boolean(submission||assessment||selection)});
     if(item?.category===SINGLE_ROLE_CATEGORY&&!submission&&!assessment&&!selection&&(category!==item.category||Number(standardHours)!==Number(item.standard_hours)))throw maintenanceReviewError("既有均分项目不能用原报工入口重写工时或类别",409);
     if (!item) {
@@ -7650,7 +7667,7 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
     if (validateComplete && Math.abs(standardHours * 10 - Math.round(standardHours * 10)) > 1e-8) {
       throw maintenanceDispatchError(`${itemLabel}工时必须以0.1小时为单位`);
     }
-    const entries = normalizeMaintenanceReportEntries(raw.entries, (assessment?json(assessment.policy_json,{}).allowedRoles:null)||currentNonroutineRoles(category,submission?.standard?.allocationRole||selection?.standard?.allocationRole||(assessment?.source_kind==="STANDARD"?JSON.parse(assessment.standard_json).allocationRole:null)), { ownerType: "subtask", ownerId: item.id, standardHours, peopleById, source: raw.temporary ? "临时非例行报工" : "非例行报工" });
+    const entries = normalizeMaintenanceReportEntries(raw.entries, (assessment?json(assessment.policy_json,{}).allowedRoles:null)||currentNonroutineRoles(category,submission?.standard?.allocationRole??submission?.snapshot?.allocationRole??selection?.standard?.allocationRole??selection?.definition?.allocationRole??(assessment?.source_kind==="STANDARD"?JSON.parse(assessment.standard_json).allocationRole:null)??raw.allocationRole), { ownerType: "subtask", ownerId: item.id, standardHours, peopleById, source: raw.temporary ? "临时非例行报工" : "非例行报工" });
     if (validateComplete && !entries.length && !allowEmptyEntries) throw maintenanceDispatchError(`${itemLabel}尚未选择实际参与人员`);
     if (validateComplete && !pending && !submission && !selection) {
       // A confirmed source is validated using its frozen policy, not the old manual category default.
@@ -7791,7 +7808,7 @@ function saveMaintenanceNonroutine(flightId, payload, user) {
 
 function recordNonroutineSubmittedSource(flightId,item,batch,user){
   const { source,snapshot,standard,matchBasis } = item.submission;
-  const policy = captureMaintenanceNonroutinePolicy(item.category,item.entries,item.submission?.standard);
+  const policy = captureMaintenanceNonroutinePolicy(item.category,item.entries,item.submission?.standard,item.submission?.snapshot);
   if (standard && (policy.strategy === "UNDECIDED" || policy.strategy === "ROLE_COMBINATION" && !policy.valid)) throw maintenanceReviewError("该标准的分配策略尚未就绪，请核对规则",409);
   const participants = maintenanceNonroutineParticipantRows(item.row.id)
     .map(row=>({personId:row.person_id,personName:row.user_name,team:row.team,role:row.role,assignmentId:row.id,assignedAt:row.assigned_at}));
@@ -9057,7 +9074,7 @@ function maintenanceReportXlsx(data, selectedSections = []) {
   if (selected.includes("nonroutine")) {
     const tasks = data.nonroutineAudit || [];
     tables.push({ name: "非例行任务", rows: [["条目ID", "日期", "航班号", "机号", "作业地点", "维修机会", "章节", "标题", "类别", "标准总工时", "实际总工时", "派工人数", "状态", "工时认定状态"],
-      ...tasks.map(row => [row.id, row.date, row.flightNo, row.aircraftNo, row.locationName, row.opportunity, row.chapter, row.title, row.category, row.standardHours, row.hasResults ? row.actualHours : "尚无工时结果", row.assignedCount, row.status, row.recognitionStatusLabel])] });
+      ...tasks.map(row => [row.id, row.date, row.flightNo, row.aircraftNo, row.locationName, row.opportunity, row.chapter, row.title, nonroutineCategoryLabel(row.category), row.standardHours, row.hasResults ? row.actualHours : "尚无工时结果", row.assignedCount, row.status, row.recognitionStatusLabel])] });
     tables.push({ name: "非例行人员工时", rows: [["条目ID", "日期", "航班号", "作业地点", "标题", "姓名", "班组", "核算工种", "原施工工种", "派工状态", "原始工时", "调整后工时", "最终工时", "结果状态", "工时认定状态"],
       ...tasks.flatMap(row => row.people.map(person => [row.id, row.date, row.flightNo, row.locationName, row.title, person.userName, person.team, person.role, person.assignmentRole||"", person.assignmentStatus,
         person.resultHours ?? "", person.adjustedHours ?? "", person.finalHours ?? "", person.resultStatus || "尚无工时结果", row.recognitionStatusLabel]))] });
@@ -12935,8 +12952,11 @@ async function routeRequestMaintenance(req, res) {
         return send(res, 403, { error: "当前账号没有查看非例行标准的权限" });
       }
       const flightId = routeParam(maintenanceStandardRoute[1]);
-      const scope = hasRbac(viewer, "maintenance.dispatch.view") ? "dispatch" : "execute";
-      const visible = maintenanceVisibleFlights(viewer, scope, { flightId, limit: 1 }).rows[0];
+      // A dispatcher may also work on an opportunity visible only via the
+      // existing execute relationship. Keep each permission and row scope intact.
+      const ownScope={flightId,limit:1};
+      const visible=(hasRbac(viewer,"maintenance.dispatch.view")?maintenanceVisibleFlights(viewer,"dispatch",ownScope).rows[0]:null)
+        ||(hasRbac(viewer,"maintenance.execute.view")?maintenanceVisibleFlights(viewer,"execute",ownScope).rows[0]:null);
       const reviewVisible=hasRbac(viewer,'maintenance.review.submit')&&maintenanceReviewPersonnelScope(viewer,flightId).canRead
         ? db.prepare("select * from maintenance_flights where id=? and status in ('待复核','已确认')").get(flightId) : null;
       const opportunity=visible||reviewVisible;
@@ -12951,7 +12971,7 @@ async function routeRequestMaintenance(req, res) {
         const config=maintenanceAircraftConfig();
         return send(res, 200, {...result, aircraftFilterEnabled,
           ...(maintenanceNonroutineAircraftEnabled()?{aircraftGroups:activeNonroutineGroups(config),suggestedAircraftGroupId:listedAircraftGroup(config,aircraftCode)?.id||null}:{}),
-          categories:Object.keys(NONROUTINE_CATEGORY_STRATEGIES)});
+          items:result.items.filter(item=>isActiveNonroutineCategory(item.category)),categories:ACTIVE_NONROUTINE_CATEGORIES});
       }
       const payload = await bodyJson(req);
       return send(res, 200, standards.match(payload, opportunity.aircraft_type));
@@ -13434,6 +13454,7 @@ async function routeRequestMaintenance(req, res) {
         if (!["普通", "重要", "紧急"].includes(priority)) throw maintenanceReviewError(`第 ${rowNumber} 行优先级无效`);
         const flight = maintenanceAdditionalWorkTarget({ date, flightNo, departureFlightNo, aircraftNo, workKind, location }, manager, rowNumber);
         const subtask = maintenanceSubtaskPayload({ ...raw, chapter, category, title, standardHours, priority, status: "未派工" });
+        assertActiveNonroutineCategory(subtask.category);
         assertManagedSingleRoleSource(subtask.category);
         const key=JSON.stringify([flight.id,subtask.cardNo,subtask.title,subtask.category]);
         const existing=db.prepare('select standard_hours from maintenance_subtasks where flight_id=? and trim(card_no)=? and trim(title)=? and trim(category)=?').all(flight.id,subtask.cardNo,subtask.title,subtask.category);

@@ -1,4 +1,4 @@
-import {nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
+import {nonroutineCategoryLabel,ACTIVE_NONROUTINE_CATEGORIES,SINGLE_ROLE_CATEGORY,NONROUTINE_ROLES,isActiveNonroutineCategory} from './maintenance-allocation-categories.mjs';
 const normalize=value=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase();
 
 // The project picker receives the full eligible catalog. Keep the original version objects for registration.
@@ -59,7 +59,7 @@ export function bindReviewedSearch(dialog,picker,items,showScope){
 const candidateRows=(candidates,escape,showAircraft=true)=>candidates.map((item, index) => `<label class="maintenance-standard-candidate"><input type="radio" name="standard-candidate" value="${index}" ${item.referenceAllowed===false?"disabled":""}><span><strong>${escape(nonroutineCategoryLabel(item.category))} · ATA ${escape(item.chapter)} · ${escape(item.title)}</strong><small>${showAircraft?`${escape(item.aircraftScopeLabel || item.aircraftCodes?.join(" / ") || "通用机型")} · `:""}${escape(item.standardHours)}小时 · V${escape(item.version)}</small><span class="maintenance-standard-scope">${escape(item.workScope)}</span><small>${escape(item.id)}</small>${item.referenceAllowed===false?'<small>当前维修机会暂不可引用</small>':''}</span></label>`).join("");
 export function standardCandidatePickerHtml({ title, original, candidates, escapeHtml: escape, showAircraft = true, allowUnlistedRegistration = false }) {
   return `<div class="dialog-body maintenance-standard-picker-body"><div class="dialog-head"><h2>${escape(title)}</h2><button type="button" class="icon-btn" data-standard-picker-close aria-label="关闭">×</button></div>
-    ${Object.values(original).some(Boolean) ? `<p>原工作 · ${escape(original.category || "类别待填")} · ATA ${escape(original.chapter || "待填")} · ${escape(original.title || "名称待填")}</p>
+    ${Object.values(original).some(Boolean) ? `<p>原工作 · ${escape(nonroutineCategoryLabel(original.category || "类别待填"))} · ATA ${escape(original.chapter || "待填")} · ${escape(original.title || "名称待填")}</p>
     <p class="maintenance-standard-scope">${escape(original.reportExplanation || original.workScope || "范围待完善")}</p>` : ''}
     ${allowUnlistedRegistration ? '<div class="maintenance-standard-source-actions"><button type="button" class="btn secondary" data-standard-unlisted>新增未收录非例行工作</button></div>' : ''}
     <div class="maintenance-standard-candidates">${(allowUnlistedRegistration?reviewedRows:candidateRows)(candidates,escape,showAircraft)}</div>
@@ -197,9 +197,10 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
   panel.setAttribute('aria-label','新增未收录非例行工作');
   panel.innerHTML=`<form class="dialog-body maintenance-standard-picker-body entry-grid">
     <div class="dialog-head"><h2>新增未收录非例行工作</h2><button type="button" class="icon-btn" data-registration-back aria-label="关闭">×</button></div>
-    <label>工作类别<select name="category" required><option value="">请选择工作类别</option>${categories.map(category=>`<option value="${escape(category)}">${escape(category)}</option>`).join('')}</select></label>
+    <label>工作类别<select name="category" required><option value="">请选择工作类别</option>${categories.map(category=>`<option value="${escape(category)}">${escape(nonroutineCategoryLabel(category))}</option>`).join('')}</select></label>
     ${groups? `<label>适用机型组<select name="aircraftGroupId" required><option value="">请选择机型组</option>${groups.map(group=>`<option value="${escape(group.id)}">${escape(group.name)}</option>`).join('')}</select></label>
     <p data-group-advice role="status">${groups.length?(suggestedGroupId ? '维修机会识别组：'+escape(groups.find(group=>group.id===suggestedGroupId)?.name||'') : '当前维修机会未识别机型组。'):'没有可用机型组，请联系维护人员。'}</p>` : ''}
+    <label data-allocation-role hidden>分配工种<select name="allocationRole" disabled>${NONROUTINE_ROLES.map(role=>`<option value="${escape(role)}">${escape(role)}</option>`).join('')}</select><small>同一工作只允许一种工种，实际参加人员平均分配。</small></label>
     <label>ATA章节<input name="chapter" required maxlength="200" placeholder="请输入ATA章节"></label>
     <label>工作标题<input name="title" required maxlength="500" placeholder="请输入工作标题"></label>
     <label>工作描述<textarea name="workScope" required maxlength="4000" placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。"></textarea></label>
@@ -221,6 +222,9 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     panel.querySelector('[data-group-advice]').textContent='维修机会识别组：'+suggested.name+
       (event.target.value && event.target.value!==suggested.id?'。所选组与机会识别组不同，请在评议时核对。':'');
   });
+  const category=panel.querySelector('[name="category"]'),role=panel.querySelector('[name="allocationRole"]');
+  const syncRole=()=>{const shown=category.value===SINGLE_ROLE_CATEGORY;role.disabled=!shown;role.closest('label').hidden=!shown;};
+  category.addEventListener('change',syncRole);syncRole();
   panel.querySelector('form').addEventListener('submit',async event=>{
     event.preventDefault();
     if(busy||!panel.open)return;
@@ -241,7 +245,7 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     }finally{
       busy=false;
       panel.removeAttribute('aria-busy');
-      controls.forEach(control=>{control.disabled=false;});
+      controls.forEach(control=>{control.disabled=false;});syncRole();
     }
   });
   panel.showModal();
@@ -253,7 +257,7 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
   const requests=new Map();
   const showAircraft=initial.aircraftFilterEnabled!==false;
   const register=input=>api(`/maintenance/flights/${encodeURIComponent(flightId)}/nonroutine-selections`,{method:'POST',body:{...input,entryPoint}});
-  const picker=openStandardCandidatePicker({parent,title:entryPoint?'从已评议数据库选择':'非例行数据库',original,candidates:initial.items,escapeHtml:escape,onDismiss,opener,focusFallback,showAircraft,
+  const picker=openStandardCandidatePicker({parent,title:entryPoint?'从已评议数据库选择':'非例行数据库',original,candidates:initial.items.filter(item=>isActiveNonroutineCategory(item.category)),escapeHtml:escape,onDismiss,opener,focusFallback,showAircraft,
     allowUnlistedRegistration:Boolean(entryPoint),dispatchBatch:entryPoint==='dispatch',
     onSelect:entryPoint?async selected=>{
       if(!isCurrent())return false;
@@ -282,9 +286,9 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
     }:onSelect});
   const {dialog}=picker;dialog.classList.add('maintenance-standard-browser');
   if(entryPoint)dialog.classList.add('reviewed-picker');
-  const categories=[...new Set([...(initial.categories||[]),...initial.items.map(item=>item.category)].filter(Boolean))];
+  const categories=ACTIVE_NONROUTINE_CATEGORIES;
   const codes=new Set([initial.aircraftCode,...initial.items.flatMap(item=>item.aircraftCodes||[])].filter(Boolean));
-  dialog.querySelector('.dialog-head').insertAdjacentHTML('beforeend',`<div class="maintenance-standard-browser-tools"><label>搜索<input type="search" data-standard-search maxlength="100" placeholder="标题 / 工作描述" autocomplete="off" enterkeyhint="search"></label>${entryPoint?`<label>工作类别<select data-standard-category><option value="">全部类别</option>${categories.map(name=>`<option>${escape(name)}</option>`).join('')}</select></label><label>ATA 章节<input autocomplete="off" enterkeyhint="search" data-standard-ata maxlength="200" placeholder="精确章节"></label>`:''}${!showAircraft?"":entryPoint?`<span>适用机型 ${escape(initial.aircraftCode||"通用")}</span>`:`<label>筛选机型<select data-standard-aircraft><option value="">全部机型</option>${[...codes].sort().map(code=>`<option value="${escape(code)}" ${code===initial.aircraftCode?'selected':''}>${escape(code)}</option>`).join('')}</select></label>`}${entryPoint?'':'<button type="button" class="btn secondary" data-standard-query>查询</button>'}<p data-standard-applicability role="status"></p></div>`);
+  dialog.querySelector('.dialog-head').insertAdjacentHTML('beforeend',`<div class="maintenance-standard-browser-tools"><label>搜索<input type="search" data-standard-search maxlength="100" placeholder="标题 / 工作描述" autocomplete="off" enterkeyhint="search"></label>${entryPoint?`<label>工作类别<select data-standard-category><option value="">全部类别</option>${categories.map(name=>`<option value="${escape(name)}">${escape(nonroutineCategoryLabel(name))}</option>`).join('')}</select></label><label>ATA 章节<input autocomplete="off" enterkeyhint="search" data-standard-ata maxlength="200" placeholder="精确章节"></label>`:''}${!showAircraft?"":entryPoint?`<span>适用机型 ${escape(initial.aircraftCode||"通用")}</span>`:`<label>筛选机型<select data-standard-aircraft><option value="">全部机型</option>${[...codes].sort().map(code=>`<option value="${escape(code)}" ${code===initial.aircraftCode?'selected':''}>${escape(code)}</option>`).join('')}</select></label>`}${entryPoint?'':'<button type="button" class="btn secondary" data-standard-query>查询</button>'}<p data-standard-applicability role="status"></p></div>`);
   if(!entryPoint)dialog.querySelector('.form-actions').insertAdjacentHTML('afterbegin',`<button type="button" class="btn secondary" data-standard-unlisted>${escape(unlistedLabel||'+ 新增未收录非例行工作')}</button>`);
   const notice=()=>dialog.querySelector('[data-standard-applicability]');
   const showScope=(result,filtered=false)=>{
@@ -295,8 +299,8 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
     notice().textContent=result.items.length?scope:empty+scope;
   };
   showScope(initial);
-  if(entryPoint)bindReviewedSearch(dialog,picker,initial.items,showScope);
-  const registerUnlisted=()=>openUnlistedRegistration({parent:dialog,categories:initial.categories||[],groups:initial.aircraftGroups,suggestedGroupId:initial.suggestedAircraftGroupId,escape,
+  if(entryPoint)bindReviewedSearch(dialog,picker,initial.items.filter(item=>isActiveNonroutineCategory(item.category)),showScope);
+  const registerUnlisted=()=>openUnlistedRegistration({parent:dialog,categories:ACTIVE_NONROUTINE_CATEGORIES,groups:initial.aircraftGroups,suggestedGroupId:initial.suggestedAircraftGroupId,escape,
     onSave:async input=>onRegistered(await register(input)),onSaved:picker.accept});
   let loading=false;
   dialog.addEventListener('click',async event=>{
@@ -312,7 +316,7 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
     loading=true;picker.setCandidates([]);notice().textContent='正在查询…';
     try{const result=await api(`${base}?${new URLSearchParams({search,...(aircraftCode===undefined?{}:{aircraftCode}),...(entryPoint?{projectPicker:"1",chapter}:{})})}`);if(!dialog.isConnected)return;
       if(dialog.querySelector('[data-standard-search]').value!==search||dialog.querySelector('[data-standard-aircraft]')?.value!==aircraftCode||(dialog.querySelector('[data-standard-ata]')?.value ?? '')!==chapter){notice().textContent='筛选已变化，请重新查询。';return;}
-      picker.setCandidates(result.items);showScope(result,Boolean(search.trim()||chapter.trim()));
+      const items=result.items.filter(item=>isActiveNonroutineCategory(item.category));picker.setCandidates(items);showScope({...result,items},Boolean(search.trim()||chapter.trim()));
     }catch(error){if(dialog.isConnected)notice().textContent=`${error.message}；原工作内容已保留。`;}finally{loading=false;}
   });
   if(startUnlisted&&entryPoint)registerUnlisted();

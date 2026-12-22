@@ -1,4 +1,4 @@
-import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
+import {normalizeNonroutineCategory,assertActiveNonroutineCategory,singleRoleFields} from './public/maintenance-allocation-categories.mjs';
 import { NONROUTINE_CATEGORY_STRATEGIES } from "./maintenance-standards.mjs";
 
 function invalid(message) {
@@ -25,6 +25,8 @@ export function nonroutineImportText(raw) {
     standardVersion: raw.standardVersion
   };
   if (item.category && !Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES, item.category)) throw invalid("非例行类别无效");
+  if(item.category)assertActiveNonroutineCategory(item.category);
+  try{Object.assign(item,singleRoleFields(item.category,raw.allocationRole??raw['分配工种']??raw['均分工种']));}catch(e){throw invalid(e.message);}
   if (!item.title && !item.reportExplanation) throw invalid("请至少填写工作名称或工作文字");
   return item;
 }

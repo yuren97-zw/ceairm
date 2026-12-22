@@ -8,8 +8,8 @@ import {createStandardManagement,normalizeMaintenanceStandardDefinition} from '.
 import {createStandardReview} from './maintenance-standard-review.mjs';
 import {loadWorkStandardRecognition} from './maintenance-work-recognition-source.mjs';
 const fail=(message,status=409)=>{throw Object.assign(new Error(message),{status})};
-const fields=['category','chapter','title','workScope','standardHours'];
-const definition=v=>({category:v.category,chapter:v.chapter,title:v.title,workScope:v.work_scope,standardHours:Number(v.standard_hours)});
+const fields=['category','chapter','title','workScope','standardHours','allocationRole'];
+const definition=v=>({category:v.category,...(v.category==="拖机"?{allocationRole:v.allocation_role||"主做"}:{}),chapter:v.chapter,title:v.title,workScope:v.work_scope,standardHours:Number(v.standard_hours)});
 const key=v=>[v.chapter,v.title].map(x=>x.normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase()).join('|');
 // All writes run in the caller's maintenance transaction, including admission and publication.
 export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,reviewEnabled,aircraftConfig,aircraftEnabled=false}){
@@ -164,14 +164,15 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
      }
    }
    if(action!=='revise'||!reviewEnabled)fail('当前无法发起修订');
-   if(!p.definition||Object.keys(p.definition).some(k=>!fields.includes(k)))fail('仅允许修订五项工作内容',400);
-   const d=normalizeMaintenanceStandardDefinition({...p.definition,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
+   if(!p.definition||Object.keys(p.definition).some(k=>!fields.includes(k)))fail('仅允许修订工作定义及单一工种',400);
+   const desired={...p.definition,...(p.definition.category===base.category&&base.allocationRole&&!String(p.definition.allocationRole??'').trim()?{allocationRole:base.allocationRole}:{})};
+   const d=normalizeMaintenanceStandardDefinition({...desired,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
    if(!d.standardHours||fields.every(k=>d[k]===base[k]))fail('请修改至少一项内容，标准工时须大于零');
    const {options}=services(user,item);
    const manager=createStandardManagement(options);
    const scope=archive?{aircraftCodes:JSON.parse(item.application_json||'{}').aircraftGroupCodes||[],genericAircraft:false}:
      {aircraftCodes:JSON.parse(v.aircraft_codes_json),genericAircraft:Number(v.generic_aircraft)===1};
-   const input={definition:{...p.definition,...(aircraftEnabled?scope:{})},reason,clientId:randomId('edit')};
+   const input={definition:{...desired,...(aircraftEnabled?scope:{})},reason,clientId:randomId('edit')};
    const result=archive?manager.create(input,user):manager.revise(id,{...input,revision,baseVersion:v.version},user);
    const version=result.versions[0],standardId=result.standard.id;
    log(standardId,version.id,origin,'REVISION',user,reason);

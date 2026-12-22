@@ -1,3 +1,4 @@
+import {assertActiveNonroutineCategory,normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import {createHash} from 'node:crypto';
 import {effectiveMaintenanceStandardRows} from './maintenance-standards.mjs';
 import {importedStandardDefinition} from './maintenance-standard-import.mjs';
@@ -54,7 +55,7 @@ export function createApprovedStandardBatches({db,transaction,can,clock,randomId
     )) order by v.standard_id,v.version`).all();
   return effectiveMaintenanceStandardRows(rows,at).map(row=>({
    id:row.standard_id,disabled:row.parent_status==='DISABLED',versionId:row.id,version:Number(row.version),revision:Number(row.parent_revision),
-   category:row.category,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),
+   category:row.category,allocationRole:row.allocation_role??null,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),
    aircraftCodes:JSON.parse(row.aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1
   }));
  }
@@ -68,6 +69,7 @@ export function createApprovedStandardBatches({db,transaction,can,clock,randomId
     if(raw.sourceError)throw fail(raw.sourceError);
     if(!actions.has(action))throw fail('操作须填写新增、修订或停用');
     if(!key(raw.chapter)||!key(raw.title))throw fail('请填写 ATA 和标题');
+    if(action!=='停用')assertActiveNonroutineCategory(raw.category);
     const definition=action==='停用'?null:importedStandardDefinition(raw);
     if(definition){
      const scope=applicability(definition);
@@ -145,7 +147,9 @@ export function createApprovedStandardBatches({db,transaction,can,clock,randomId
    if(target)db.prepare("update maintenance_standards set status='PUBLISHED',revision=revision+1,updated_at=? where id=?").run(stamp,standardId);
    else db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'PUBLISHED',1,?,?,?)").run(standardId,user.id,stamp,stamp);
    const version=Number(db.prepare('select coalesce(max(version),0) as latest from maintenance_standard_versions where standard_id=?').get(standardId).latest)+1;
-   const versionId=randomId('msv'),d=item.definition;
+   const versionId=randomId('msv'),d={...item.definition};
+   const raw=JSON.parse(row.rows_json).find(source=>source.rowNumber===item.rowNumber);
+   if(target?.category===normalizeNonroutineCategory(d.category)&&target.allocationRole&&!String(raw?.allocationRole??'').trim())d.allocationRole=target.allocationRole;
    db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,allocation_role,aircraft_codes_json,
     generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at)
     values(?,?,?,?,?,?,?,?,?,?,?,'PUBLISHED','INCLUDE',?,?,?,?)`)

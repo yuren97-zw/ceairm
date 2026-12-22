@@ -1,4 +1,4 @@
-import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
+import {normalizeNonroutineCategory,singleRoleFields,assertActiveNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import { createHash } from 'node:crypto';
 import { NONROUTINE_CATEGORY_STRATEGIES } from './maintenance-standards.mjs';
 import { roundStatistics } from './nonroutine-review.mjs';
@@ -68,6 +68,15 @@ export function createNonroutineFinalization({db,transaction,can,qualifiedAccoun
       workScope:String(raw.workScope || '').trim(),recognizedHours:raw.recognizedHours};
     if(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,decision.category) || !decision.chapter || decision.chapter.length>200 || !decision.title || decision.title.length>500 || !decision.workScope || decision.workScope.length>4000)throw fail('终审类别、ATA、名称、范围必须完整且在长度限制内');
     const application=JSON.parse(item.application_json);
+    if(!lockedDecision)assertActiveNonroutineCategory(decision.category,{previousCategory:application.category});
+    // New work recognizes the role that was frozen when submitted, not a client override.
+    // Previously finalized decisions remain byte-identical for idempotent replay.
+    if(decision.category==="拖机"&&(lockedDecision?Object.hasOwn(lockedDecision,"allocationRole"):Object.hasOwn(application,"allocationRole")||Boolean(JSON.parse(item.policy_json||"{}").categoryPolicies))){
+      const basis=lockedDecision?.allocationRole??(application.category===decision.category?application.allocationRole:null);
+      Object.assign(decision,singleRoleFields(decision.category,basis));
+    }
+    if(Object.hasOwn(raw,"allocationRole")&&raw.allocationRole!==decision.allocationRole)throw fail('终审工种以原冻结工种为准',409);
+
     if(application.aircraftGroupId){
       for(const key of ['aircraftGroupId','aircraftGroupName','aircraftGroupCodes']){
         decision[key]=lockedDecision?.[key]??application[key];

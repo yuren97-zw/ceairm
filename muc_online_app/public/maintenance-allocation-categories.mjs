@@ -6,6 +6,18 @@ export const NONROUTINE_CATEGORY_STRATEGIES=Object.freeze({
  '三方附加':'EQUAL','试车':'EQUAL','人工除冰':'UNDECIDED','联合除冰':'UNDECIDED','其他':'UNDECIDED'
 });
 export const NONROUTINE_CATEGORIES=Object.freeze(Object.keys(NONROUTINE_CATEGORY_STRATEGIES));
+export const ACTIVE_NONROUTINE_CATEGORIES=Object.freeze(['工卡指令','单项工作',SINGLE_ROLE_CATEGORY,'试车']);
+export function isActiveNonroutineCategory(category){return ACTIVE_NONROUTINE_CATEGORIES.includes(normalizeNonroutineCategory(category));}
+export function assertActiveNonroutineCategory(category,{previousCategory}={}){
+ const key=normalizeNonroutineCategory(category);
+ if(!isActiveNonroutineCategory(key)&&(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,key)||key!==normalizeNonroutineCategory(previousCategory)))
+  throw Object.assign(Error('此类别暂不开放新增、选用、导入或派工，仅保留历史及原在途工作'),{status:409});
+ return key;
+}
+export function singleRoleFields(category,value){
+ const allocationRole=normalizeSingleRole(normalizeNonroutineCategory(category),value);
+ return allocationRole?{allocationRole}:{};
+}
 export const NONROUTINE_COMBINATION_CATEGORIES=Object.freeze(['工卡指令','单项工作']);
 export const NONROUTINE_ROLES=Object.freeze(['主做','检验','辅助']);
 export function normalizeNonroutineCategory(value){

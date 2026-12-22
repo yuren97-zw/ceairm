@@ -1,9 +1,9 @@
-import {nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
+import {nonroutineCategoryLabel,ACTIVE_NONROUTINE_CATEGORIES,NONROUTINE_ROLES} from './maintenance-allocation-categories.mjs';
 export function mountLibrary({root,api,escapeHtml:e}){
  const url='/maintenance/nonroutine-library';
  let status='启用',offset=0,busy=false,disposed=false,editing=false,items=[],categories=[],seq=0;
  const query={search:'',from:'',to:'',actor:'',zero:''};
- const fields={category:'工作类别',chapter:'ATA 章节',title:'工作标题',workScope:'工作描述',standardHours:'标准工时（小时）'};
+ const fields={category:'工作类别',chapter:'ATA 章节',title:'工作标题',workScope:'工作描述',standardHours:'标准工时（小时）',allocationRole:'分配工种'};
  const btn=(key,label,cls='')=>`<button type="button" class="btn ${cls}" data-do="${key}">${label}</button>`;
  const labels={enable:'启用',disable:'停用',reopen:'重新纳入',revise:'修订'};
  const facts=(row,hourLabel)=>`<div class="nr-library-facts">${row.aircraftScopeLabel?`<div><small>适用机型</small><b>${e(row.aircraftScopeLabel)}</b></div>`:''}${Object.entries(fields).map(([k,label])=>`<div><small>${k==='standardHours'?(hourLabel||(row.archive?'认定工时（小时）':label)):label}</small><b>${e(String(row[k]??'—'))}</b></div>`).join('')}</div>`;
@@ -37,7 +37,7 @@ export function mountLibrary({root,api,escapeHtml:e}){
    const controls=r.linked||r.pending||r.status==='已作废'?'':(r.archive?(r.standardHours>0?btn('reopen','重新纳入'):''):r.status==='启用'?btn('disable','停用','secondary'):btn('enable','启用'))+(r.standardRound?'':btn('revise',r.archive?'修订后纳入':'修订'));
    root.innerHTML=`<div class="nr-library mw-library-detail"><div class="mw-heading mw-subhead-row"><h3>${labels[a]||'工作详情'} ${r.version?'V'+r.version:''}</h3>${btn('back','返回列表','secondary')}</div>
    <article class="nr-review-card">${facts(r)}<small>${e([r.actor,r.date?.slice(0,10)].filter(Boolean).join(' · '))}</small>${r.reason?`<p>${r.status==='已作废'?'作废原因':'裁定依据'} · ${e(r.reason)}</p>`:''}</article>
-   ${a?`<form data-change class="mw-subform">${a==='revise'?`<h4>拟修订内容</h4>${Object.entries(fields).map(([k,label])=>`<label>${label}${k==='category'?`<select name="category" required>${categories.map(c=>`<option ${c===r.category?'selected':''}>${e(nonroutineCategoryLabel(c))}</option>`).join('')}</select>`:k==='workScope'?`<textarea required rows="3" name="workScope">${e(String(r[k]))}</textarea>`:`<input required name="${k}" value="${e(String(r[k]))}" ${k==='standardHours'?'type=number min=0.1 max=10000 step=0.1':''}>`}</label>`).join('')}<p>修改任意一项均需 12 人重新评议，本次修订不增加个人工时。</p>`:''}
+   ${a?`<form data-change class="mw-subform">${a==='revise'?`<h4>拟修订内容</h4>${Object.entries(fields).map(([k,label])=>`<label>${label}${k==='allocationRole'?`<select name="allocationRole"><option value="">沿用已确定工种 / 新均分默认主做</option>${NONROUTINE_ROLES.map(role=>`<option value="${e(role)}" ${role===r.allocationRole?'selected':''}>${e(role)}</option>`).join('')}</select>`:k==='category'?`<select name="category" required>${ACTIVE_NONROUTINE_CATEGORIES.map(c=>`<option value="${e(c)}" ${c===r.category?'selected':''}>${e(nonroutineCategoryLabel(c))}</option>`).join('')}</select>`:k==='workScope'?`<textarea required rows="3" name="workScope">${e(String(r[k]))}</textarea>`:`<input required name="${k}" value="${e(String(r[k]))}" ${k==='standardHours'?'type=number min=0.1 max=10000 step=0.1':''}>`}</label>`).join('')}<p>修改任意一项均需 12 人重新评议，本次修订不增加个人工时。</p>`:''}
    <label>${labels[a]}原因<textarea rows=2 required maxlength=2000 name=reason></textarea></label>
    <div class="mw-actions">${btn('cancel','取消','secondary')}<button class="btn">${a==='revise'?'提交修订评议':a==='reopen'?'确认纳入并发布':'确认'+labels[a]}</button></div></form>`:`<div class="mw-actions">${controls}</div>`}
    ${r.history?.length?`<details class="mw-subsection"><summary>标准版本记录</summary>${r.history.map(h=>`<p>V${h.version} · ${e(h.date.slice(0,10))}</p>${facts(h)}`).join('')}</details>`:''}
@@ -70,6 +70,7 @@ export function mountLibrary({root,api,escapeHtml:e}){
    busy=true;
    try{
      const {id,archive,version,revision}=row,{reason,...definition}=values;
+     if(definition.category!=="拖机")delete definition.allocationRole;
      const result=await api(url,{method:'POST',body:{id,archive,version,revision,action,reason,definition}});
      if(disposed)return;
      editing=false;busy=false;offset=0;

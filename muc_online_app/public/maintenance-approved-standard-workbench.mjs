@@ -1,3 +1,4 @@
+import {nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
 const endpoint='/maintenance/approved-standard-batches';
 const template='操作,类别,ATA,标题,工作描述,标准工时,适用机型,通用适用,标准ID,分配工种\r\n新增,试车,71,更换为审定标题,更换为审定描述,1.5,"A320,A321",否,,\r\n';
 const pageSize=25;
@@ -38,7 +39,7 @@ export function createApprovedStandardWorkbench({root,api,escapeHtml:escape}){
   if(disposed)return;
   const result=batch?.result;
   const catalog=new Map((batch?.catalog||[]).map(item=>[item.id,item]));
-  const describe=item=>`ATA ${escape(item.chapter)} · ${escape(item.title)} · ${escape(item.category)} · ${escape(item.standardHours)} 小时 · ${escape(item.genericAircraft?'不区分机型':item.aircraftCodes.join('、'))}`;
+  const describe=item=>`ATA ${escape(item.chapter)} · ${escape(item.title)} · ${escape(nonroutineCategoryLabel(item.category))} · ${escape(item.standardHours)} 小时${item.allocationRole?" · "+escape(item.allocationRole):""} · ${escape(item.genericAircraft?'不区分机型':item.aircraftCodes.join('、'))}`;
   const rowHtml=item=>{
    if(item.error)return `<article class="sm-card"><strong>第 ${item.rowNumber} 行 · ${escape(item.title)}</strong><p role="alert">${escape(item.error)}</p></article>`;
    const target=catalog.get(selected.get(item.rowNumber));

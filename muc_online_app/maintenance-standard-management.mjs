@@ -1,4 +1,4 @@
-import {normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
+import {normalizeNonroutineCategory,normalizeSingleRole,assertActiveNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import {standardPublicationApplicability} from './maintenance-standard-publication-authority.mjs';
 import {aircraftScopeMatches, scopeCode, resolveStandardScope, describeAircraftScope, storedScopeGroups} from './maintenance-nonroutine-aircraft.mjs';
 import {standardUsage} from './maintenance-standard-references.mjs';
@@ -80,7 +80,13 @@ export function createStandardManagement({db,aircraftConfig,transaction,can,cloc
     if(changingDefinition){
       if(!aircraftEnabled&&(!payload.definition||typeof payload.definition!=='object'||Array.isArray(payload.definition)))throw fail('标准定义须为对象');
       if(!aircraftEnabled&&['aircraftCodes','genericAircraft'].some(field=>Object.hasOwn(payload.definition,field)))throw fail('适用机型维护已暂停',409);
-      values=aircraftEnabled?definition(aircraftConfig?resolveStandardScope(payload.definition,aircraftConfig()):payload.definition):definition({...payload.definition,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
+      const supplied=payload.definition;
+      const priorDefinition=action==='VERSION_DRAFT'?db.prepare("select category,allocation_role from maintenance_standard_versions where standard_id=? and version=?").get(id,payload.baseVersion):
+        action==='UPDATED'?db.prepare("select category,allocation_role from maintenance_standard_versions where standard_id=? and id=?").get(id,payload.versionId):null;
+      const nextCategory=normalizeNonroutineCategory(supplied?.category);
+      const definitionInput=priorDefinition?.category===nextCategory&&priorDefinition.allocation_role&&!String(supplied.allocationRole??'').trim()?{...supplied,allocationRole:priorDefinition.allocation_role}:supplied;
+      values=aircraftEnabled?definition(aircraftConfig?resolveStandardScope(definitionInput,aircraftConfig()):definitionInput):definition({...definitionInput,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
+      assertActiveNonroutineCategory(values.category,{previousCategory:action==='UPDATED'?priorDefinition?.category:null});
     }
     if(values&&aircraftConfig&&aircraftEnabled){
       const applicability=standardPublicationApplicability(values,aircraftConfig());

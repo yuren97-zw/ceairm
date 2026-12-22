@@ -106,6 +106,9 @@ test('finalization and preview use submitted roles and reject overrides even wit
 test('valid zero and undecided strategy recognition persist while unknown period or allocation prevents delivery',t=>{
   const f=fixture(t);f.seal();const base=f.payload();
   for(const recognizedHours of [null,true,' ',0.15,-1])assert.throws(()=>f.service.finalize(f.id,{...base,decision:{...base.decision,recognizedHours}},f.finalizer),{status:400});
+  assert.throws(()=>f.service.finalize(f.id,{...base,decision:{...base.decision,category:'人工除冰',recognizedHours:0},reason:'新建转换不允许',admissionDecision:'EXCLUDE'},f.finalizer),{status:409});
+  const saved=JSON.parse(f.db.prepare('select application_json from maintenance_nonroutine_review_cases where id=?').get(f.id).application_json);
+  f.db.prepare('update maintenance_nonroutine_review_cases set application_json=? where id=?').run(JSON.stringify({...saved,category:'人工除冰'}),f.id);
   const result=f.service.finalize(f.id,{...base,decision:{...base.decision,category:'人工除冰',recognizedHours:0},reason:'认定0，策略待业务确认',admissionDecision:'EXCLUDE'},f.finalizer);
   assert.equal(result.decision.recognizedHours,0);
   assert.equal(result.policy.strategy,'UNDECIDED');

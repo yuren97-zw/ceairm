@@ -40,7 +40,7 @@ create table if not exists maintenance_standard_publications(
 );`;
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const definition=(row,options)=>normalizeMaintenanceStandardDefinition({category:row.category,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),aircraftCodes:JSON.parse(row.aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1},options);
+const definition=(row,options)=>normalizeMaintenanceStandardDefinition({category:row.category,allocationRole:row.allocation_role,chapter:row.chapter,title:row.title,workScope:row.work_scope,standardHours:Number(row.standard_hours),aircraftCodes:JSON.parse(row.aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1},options);
 const requiredText=(value,label,max)=>{if(typeof value!=='string'||!value.trim()||value.trim().length>max)throw fail(`${label}须明确填写且不超过${max}字`);return value.trim();};
 // Authority and applicability approval come from server-owned policy, never request booleans.
 // The domain does not assign roles or publish automatically; callers must provide current business authority.
@@ -56,7 +56,7 @@ export function createStandardPublication({db,transaction,can,clock,randomId,air
     const item=final&&db.prepare('select * from maintenance_standard_review_cases where id=? and version_id=? and standard_id=?').get(final.case_id,versionId,standardId);
     if(!final||!item||item.state!=='FINALIZED')throw fail('只有独立12人评议终审锁定的版本可办理准入',409);
     const decision=JSON.parse(final.decision_json),aircraft=JSON.parse(final.aircraft_json);
-    const values=normalizeMaintenanceStandardDefinition({category:decision.category,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:decision.recognizedHours,...aircraft},validation);
+    const values=normalizeMaintenanceStandardDefinition({category:decision.category,allocationRole:decision.allocationRole??version.allocation_role,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:decision.recognizedHours,...aircraft},validation);
     if(final.input_digest!==hash({decision,admissionDecision:final.admission_decision,reason:final.reason})||JSON.stringify(values)!==JSON.stringify(definition(version,validation))||JSON.stringify(aircraft)!==item.aircraft_json)throw fail('版本定义或终审来源不一致，请核对，不允许发布',409);
     const snapshot={kind:'STANDARD_FINAL',standardId,versionId,caseId:item.id,finalId:final.id,decision,aircraft,reviewAdmissionIntent:final.admission_decision};
     return {version,final,snapshot,digest:hash(snapshot)};
@@ -96,7 +96,7 @@ export function createStandardPublication({db,transaction,can,clock,randomId,air
       left join maintenance_standard_work_publications wp on wp.version_id=v.id
       where ((w.version_id is not null and wc.state='FINALIZED' and wf.approved_revision=1) or (w.version_id is null and c.state='FINALIZED'))
         and v.id>? and (v.title like ? or v.chapter like ?) order by v.id limit 51`).all(cursor,`%${search}%`,`%${search}%`);
-    return {items:rows.slice(0,50).map(row=>({standardId:row.standard_id,versionId:row.version_id,version:Number(row.version),category:row.category,chapter:row.chapter,title:row.title,standardHours:Number(row.standard_hours),sourceKind:row.source_kind,versionStatus:row.version_status,standardStatus:row.standard_status,revision:Number(row.revision),admissionDecision:row.admission_decision||null,publicationId:row.publication_id||null,effectiveAt:row.effective_at||null})),nextCursor:rows.length>50?rows[49].version_id:null};
+    return {items:rows.slice(0,50).map(row=>({standardId:row.standard_id,versionId:row.version_id,version:Number(row.version),category:row.category,allocationRole:row.allocation_role,chapter:row.chapter,title:row.title,standardHours:Number(row.standard_hours),sourceKind:row.source_kind,versionStatus:row.version_status,standardStatus:row.standard_status,revision:Number(row.revision),admissionDecision:row.admission_decision||null,publicationId:row.publication_id||null,effectiveAt:row.effective_at||null})),nextCursor:rows.length>50?rows[49].version_id:null};
   }
   function request(id,action,payload,user){
     authorize(user);if(!payload||typeof payload!=='object'||Array.isArray(payload))throw fail('准入发布请求须为对象');

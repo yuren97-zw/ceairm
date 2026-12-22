@@ -3849,6 +3849,7 @@ const maintenanceSortOptions = [
   ["plannedDeparture:desc", "起飞 倒序"]
 ];
 let subtaskCategories=[];
+let activeNonroutineCategories=[];
 let NONROUTINE_COMBINATION_CATEGORIES=[];
 const priorityOptions = ["普通", "重要", "紧急"];
 const maintenanceRoleOptions = ["放行", "接机", "送机", "勤务", "例行检查", "例行机内", "例行L/G", "例行发动机", "例行机外", "例行电子"];
@@ -3859,7 +3860,7 @@ function maintenanceSubtaskRoles(category, singleRole) {
   return [...nonroutineRolesForCategory(category,singleRole,{testRunSorties:Boolean(state.maintenanceTestRunAuxOnly)})];
 }
 function maintenanceLegacyCategories(existingCategory='') {
-  return subtaskCategories.filter(category=>category!=='拖机'||existingCategory==='拖机');
+  return [...new Set([...activeNonroutineCategories.filter(category=>category!=='拖机'||existingCategory==='拖机'),...(existingCategory&&subtaskCategories.includes(existingCategory)?[existingCategory]:[])])];
 }
 
 async function ensureMaintenanceRules() {
@@ -4552,7 +4553,7 @@ function renderMaintenanceCategoryStrategies() {
   const strategies=state.maintenanceCategoryStrategies;
   if(!strategies||Object.keys(strategies).length!==8)return '<section class="status-line" role="status">新标准流程的类别策略尚未读取，请刷新核对；不自动补用默认策略。</section>';
   const labels={ROLE_COMBINATION:'角色组合分配',EQUAL:'有效参与人均分',UNDECIDED:'待业务确定'};
-  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>按工作类别使用独立比例或均分。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
+  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>工卡指令、单项工作各用一套独立比例；工时平均分配只选一种工种，实际人员均分；试车辅助均分、试车架次另计。其余类别仅保留历史及已有在途。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'使用本类别独立的 7 个工种组合；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
 }
 
 function renderMaintenanceHours() {
@@ -5579,7 +5580,7 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261221-subpages').then(m=>{
+      import('./nonroutine-library.mjs?v=20261222-category-closure').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
@@ -5589,7 +5590,7 @@ function renderMaintenance() {
         const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
-      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261220-scope'):import('./maintenance-approved-standard-workbench.mjs?v=20261213-import-blockers');
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure');
       load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
         root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
         importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
@@ -7922,7 +7923,7 @@ function showMaintenanceLocationChoices({ open = true, all = false } = {}) {
 }
 
 function maintenanceSubtaskFormHtml(flight, subtask = {}, locked = false) {
-  const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "其他";
+  const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "单项工作";
   const defaultChapter = (subtask.cardNo || "");
   const defaultHours = locked ? (subtask.standardHours ?? (!subtask.hourAssessment ? subtask.selectedRequestedHours : null) ?? "") : (subtask.standardHours || 0);
   return `<div class="dialog-head"><h2>${subtask.id ? "修改非例行" : "新增非例行"}</h2><button class="icon-btn" data-close="maintenanceTaskDialog" type="button" aria-label="关闭">×</button></div>
@@ -7934,6 +7935,7 @@ function maintenanceSubtaskFormHtml(flight, subtask = {}, locked = false) {
       <div class="status-line">继承维修机会：${escapeHtml(flight.date || "-")} · ${escapeHtml(maintenanceDisplayFlightNo(flight) || "-")} · ${escapeHtml(flight.aircraftNo || "-")}</div>
       <input id="maintSubPriority" type="hidden" value="${escapeHtml(subtask.priority || "普通")}">
       <input id="maintSubStatus" type="hidden" value="${escapeHtml(subtask.status || "未派工")}">
+      ${category==="拖机"?`<label>分配工种<input id="maintSubAllocationRole" readonly value="${escapeHtml(subtask.allocationRole||subtask.selectionStandard?.allocationRole||subtask.hourAssessment?.allocationRole||"主做")}"></label>`:""}
       <label>工作类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>
       <label>ATA章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
       <label>工作标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
@@ -8031,7 +8033,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           openingPicker=true;
           reviewed.disabled=unlisted.disabled=true;
           try {
-            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure');
             if(!isCurrent())return;
             await openExecutionStandardPicker({
               parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
@@ -8044,7 +8046,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
               onRegistered(selected){
                 if(!isCurrent())return false;
                 body.innerHTML=maintenanceSubtaskFormHtml(flight,{selectionId:selected.selectionId,cardNo:selected.chapter,
-                  title:selected.title,category:selected.category,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
+                  title:selected.title,category:selected.category,allocationRole:selected.allocationRole??selected.standard?.allocationRole,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
                   selectedRequestedHours:selected.requestedHours},hours,true);
                 return true;
               }
@@ -8342,8 +8344,9 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     importedUnlisted: raw.importedUnlisted === true,
     manualManaged:raw.manualManaged===true||raw.sourceKind==='MANUAL',sourceKind:raw.sourceKind||'',
     standardSnapshot: raw.standardSnapshot || null,
+    allocationRole:raw.allocationRole??raw.standardSnapshot?.allocationRole??null,
     reportExplanation: String(raw.reportExplanation || raw.content || ""),
-    roles: maintenanceSubtaskRoles(raw.category,raw.standardSnapshot?.allocationRole),
+    roles: maintenanceSubtaskRoles(raw.category,raw.allocationRole??raw.standardSnapshot?.allocationRole),
     entries: Array.isArray(raw.entries) ? raw.entries : [],
     standardHours: raw.standardHours ?? "",
     temporary: true
@@ -8421,7 +8424,8 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     hourAssessment: item.hourAssessment || null,
     standardSnapshot: item.hourAssessment?.standard || item.selectionStandard || null,
     reportExplanation: item.reportExplanation || "",
-    roles: maintenanceSubtaskRoles(item.category,item.standardSnapshot?.allocationRole||item.selectionStandard?.allocationRole||item.hourAssessment?.standard?.allocationRole||item.allocationRole),
+    allocationRole:item.allocationRole??item.selectionStandard?.allocationRole??item.hourAssessment?.allocationRole??item.hourAssessment?.standard?.allocationRole??null,
+    roles: maintenanceSubtaskRoles(item.category,item.allocationRole??item.selectionStandard?.allocationRole??item.hourAssessment?.allocationRole??item.hourAssessment?.standard?.allocationRole),
     entries: item.entries || [],
     standardHours: item.standardHours ?? (!item.hourAssessment ? item.selectedRequestedHours : null) ?? "",
     temporary: false
@@ -8485,7 +8489,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
         flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.filter(item=>item.category!=="试车").map(item=>item.standardSnapshot?.id).filter(Boolean),
@@ -8496,7 +8500,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
             if(current.contexts.some(item=>item.selectionId===project.selectionId))continue;
             const item=maintenanceTemporaryReportContext({clientId:project.selectionId,selectionId:project.selectionId,category:project.category,
               chapter:project.chapter,title:project.title,reportExplanation:project.workScope,standardHours:project.requestedHours,
-              standardSnapshot:project.standard,manualManaged:true},current.contexts.length);
+              standardSnapshot:project.standard,allocationRole:project.allocationRole??project.standard?.allocationRole,manualManaged:true},current.contexts.length);
             current.contexts.push(item);
             for(const role of item.roles){current.selections.set(`${item.key}|${role}`,new Set());current.selectionOrder.set(`${item.key}|${role}`,new Map());}
             current.activeContextKey=item.key;current.activeRole=item.roles[0]||'';
@@ -8512,14 +8516,14 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
         const result=await apiRequest(`/maintenance/flights/${encodeURIComponent(draft.report.flight.id)}/standards/match`,{method:'POST',body:{standardId:selected.id,standardVersion:selected.version}});
         if(result.status!=='MATCHED')throw new Error('该标准已失效或不适用于原维修机会机型；筛选不代表适用性审批，请核对或新增未收录申请。');
         if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
-        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category,standard.allocationRole),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category);Object.assign(context,{standardSnapshot:standard,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
+        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category,standard.allocationRole),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category);Object.assign(context,{standardSnapshot:standard,allocationRole:standard.allocationRole??null,roles:allowed,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
       },onUnlisted(){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
         if(context.sourceFingerprint&&!context.manualManaged){context.standardSnapshot=null;draft.message='继续完善当前原导入草稿；正式提报时重新匹配，仍有标准候选时须先核对选择。';renderMaintenanceWorkReportDialog();return true;}
         const empty=!context.label&&!context.chapter&&!context.reportExplanation&&!context.standardSnapshot&&!maintenanceWorkReportEntries(context).length;
@@ -8538,7 +8542,8 @@ function setMaintenanceWorkContextCategory(context, category) {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || !context || context.category === category) return false;
   context.category = category;
-  const roles = maintenanceSubtaskRoles(category);
+  context.allocationRole=category==="拖机"?(context.standardSnapshot?.allocationRole??"主做"):null;
+  const roles = maintenanceSubtaskRoles(category,context.allocationRole);
   for (const role of context.roles || []) {
     if (roles.includes(role)) continue;
     draft.selections.delete(`${context.key}|${role}`);
@@ -8649,7 +8654,7 @@ function renderMaintenanceWorkReportDialog() {
   const isCreateNonroutine = draft.reportType === "nonroutine-create";
   const importedSubmissionPending = draft.contexts.some(item=>item.sourceFingerprint&&item.sourceKind!=='MANUAL')&&draft.report.nonroutine.importedDraftSubmissionReady!==true || draft.contexts.some(item=>item.manualManaged)&&draft.report.nonroutine.manualDraftSubmissionReady!==true;
   const lockedStandard = Boolean(context?.standardSnapshot || context?.selectionId || draft.report.nonroutine.sourceSelectionRequired);
-  const availableCategories = lockedStandard ? [context?.category||""] : context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...subtaskCategories, "三方附加", "试车", "人工除冰", "联合除冰"] : maintenanceLegacyCategories(context?.temporary?'':context?.category);
+  const availableCategories = lockedStandard ? [context?.category||""] : context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...new Set([...activeNonroutineCategories,context?.category].filter(Boolean))] : maintenanceLegacyCategories(context?.temporary?"":context?.category);
 
   const title = importedSubmissionPending ? "非例行草稿" : draft.reportType === "routine" ? "例行报工" : draft.reportType === "nonroutine" ? "非例行报工" : isCreateNonroutine ? "新增非例行并报工" : "报工确认";
   const showContextTabs = draft.contexts.length > 1 || isCreateNonroutine || draft.reportType === "nonroutine";
@@ -8669,11 +8674,12 @@ function renderMaintenanceWorkReportDialog() {
   if (context?.ownerType === "subtask") {
     const chapterField = `<label class="maintenance-temp-chapter">${isCreateNonroutine ? "ATA章节" : "章节"}<input data-maint-temp-field="chapter" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.chapter || "")}" placeholder="${isCreateNonroutine ? "请输入ATA章节" : "填写章节"}"></label>`;
     const categoryField = `<label class="maintenance-temp-category">${isCreateNonroutine ? "工作类别" : "类别"}<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, lockedStandard || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>`;
+    const allocationField=context.category==="拖机"?`<label class="maintenance-temp-allocation">分配工种<input readonly value="${escapeHtml(context.allocationRole||"主做")}"></label>`:"";
     const hoursField = `<label class="maintenance-temp-hours">${isCreateNonroutine ? "提报工时（小时）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="${isCreateNonroutine ? "请输入提报工时" : "小时"}"></label>`;
     const titleField = `<label class="maintenance-temp-title">${isCreateNonroutine ? "工作标题" : "标题"}<input data-maint-temp-field="title" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.label)}" placeholder="${isCreateNonroutine ? "请输入工作标题" : "填写标题"}"></label>`;
     temporaryFields = isCreateNonroutine
-      ? `<div class="maintenance-temporary-fields nr-report-fields">${categoryField}${chapterField}${titleField}${activeFeedback}${hoursField}</div>`
-      : `<div class="maintenance-temporary-fields">${chapterField}${categoryField}${hoursField}${titleField}</div>`;
+      ? `<div class="maintenance-temporary-fields nr-report-fields">${categoryField}${allocationField}${chapterField}${titleField}${activeFeedback}${hoursField}</div>`
+      : `<div class="maintenance-temporary-fields">${chapterField}${categoryField}${allocationField}${hoursField}${titleField}</div>`;
   }
   const lockedRelease = draft.reportType === "finalize" && draft.lockedRelease
     ? `<div class="maintenance-locked-release"><strong>放行（已锁定）</strong><span>${escapeHtml(draft.lockedRelease.userName || "-")} · ${escapeHtml(draft.lockedRelease.team || "未设置")}</span></div>`
@@ -8769,6 +8775,7 @@ function maintenanceNonroutinePayload({ preserveIncomplete = false } = {}) {
       ? (context.temporary ? (context.standardHours === '' ? null : context.standardHours) : context.selectionDefinitionHours ?? null)
       : preserveIncomplete ? context.standardHours : context.standardHours === '' ? null : Number(context.standardHours),
     reportExplanation: context.reportExplanation || "",
+    ...(context.category==="拖机"&&context.allocationRole?{allocationRole:context.allocationRole}:{}),
     remark: context.remark || "",
     ...(context.category==='试车'&&(draft.report.nonroutine.testRunSortiesEnabled||context.testRunPersonIds?.length)?{testRunPersonIds:(context.testRunPersonIds||[]).filter(Boolean),testRunWorkDate:context.testRunWorkDate||draft.report.flight.date}:{}),
     entries: maintenanceWorkReportEntries(context)
@@ -10322,7 +10329,8 @@ document.addEventListener("click", async event => {
           task.standardId=project.standard?.id;
           Object.assign(task,{selectionId:project.selectionId,chapter:project.chapter,title:project.title,category:project.category,
             standardHours:project.requestedHours,reportExplanation:project.workScope});
-          task.roles=maintenanceSubtaskRoles(task.category);
+          task.allocationRole=project?.allocationRole??project?.standard?.allocationRole??task.allocationRole;
+          task.roles=maintenanceSubtaskRoles(task.category,task.allocationRole);
           task.selections=new Map(task.roles.map(role=>[role,new Set()]));
         }
         draft.newSubtasks.push(task);
@@ -10337,7 +10345,7 @@ document.addEventListener("click", async event => {
     if(draft.review.sourceSelectionRequired){
       const parent=$("#maintenanceReviewDialog");
       try{
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure');
         await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
           entryPoint:'review',existingIds:draft.newSubtasks.filter(task=>task.category!=="试车").map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
       }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}
@@ -12108,8 +12116,9 @@ async function init() {
     return;
   }
   try {
-    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs");
+    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure");
     subtaskCategories=maintenanceAllocationCategories.NONROUTINE_CATEGORIES;
+    activeNonroutineCategories=maintenanceAllocationCategories.ACTIVE_NONROUTINE_CATEGORIES;
     NONROUTINE_COMBINATION_CATEGORIES=maintenanceAllocationCategories.NONROUTINE_COMBINATION_CATEGORIES;
     if (!Object.values(ROUTES).includes(location.pathname)) setRoute(ROUTES.login, true);
     try {

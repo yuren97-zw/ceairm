@@ -62,7 +62,7 @@ export function createWorkStandardIntake({db,transaction,can,clock,randomId,publ
       (payload.genericAircraft||JSON.stringify(payload.aircraftCodes)!==JSON.stringify(application.aircraftGroupCodes))){
       throw fail('须沿用原提报冻结的机型组');
     }
-    const values=normalizeMaintenanceStandardDefinition({category:decision.category,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:basis.hours,aircraftCodes:payload.aircraftCodes,genericAircraft:payload.genericAircraft},{allowUnspecifiedAircraft:!aircraftEnabled});
+    const values=normalizeMaintenanceStandardDefinition({category:decision.category,allocationRole:decision.allocationRole,chapter:decision.chapter,title:decision.title,workScope:decision.workScope,standardHours:basis.hours,aircraftCodes:payload.aircraftCodes,genericAircraft:payload.genericAircraft},{allowUnspecifiedAircraft:!aircraftEnabled});
     const aircraft={aircraftCodes:values.aircraftCodes,genericAircraft:values.genericAircraft},digest=hash({caseId,finalId:final.id,aircraft,reason});
     const prior=db.prepare('select * from maintenance_standard_work_sources where created_by=? and client_id=?').get(user.id,clientId);
     if(prior){if(prior.request_hash!==digest)throw fail('同一请求标识不能用于不同施工认定或标准范围',409);return {replayed:true,result:publicationView(prior.standard_id,prior.version_id,user)};}
@@ -74,7 +74,7 @@ export function createWorkStandardIntake({db,transaction,can,clock,randomId,publ
     if(overlapping)throw fail('已有同 ATA、同标题且机型重叠的有效标准，请核对现有标准',409);
     const stamp=clock(),standardId=randomId('mst'),versionId=randomId('msv');
     db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'DRAFT',1,?,?,?)").run(standardId,user.id,stamp,stamp);
-    db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,review_final_id,created_at) values(?,?,1,?,?,?,?,?,?,?,'DRAFT','PENDING',?,?)").run(versionId,standardId,values.category,values.chapter,values.title,values.workScope,values.standardHours,JSON.stringify(aircraft.aircraftCodes),aircraft.genericAircraft?1:0,final.id,stamp);
+    db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,allocation_role,aircraft_codes_json,generic_aircraft,status,admission_decision,review_final_id,created_at) values(?,?,1,?,?,?,?,?,?,?,?,'DRAFT','PENDING',?,?)").run(versionId,standardId,values.category,values.chapter,values.title,values.workScope,values.standardHours,values.allocationRole??null,JSON.stringify(aircraft.aircraftCodes),aircraft.genericAircraft?1:0,final.id,stamp);
     db.prepare('insert into maintenance_standard_work_sources(version_id,standard_id,work_final_id,work_case_id,final_digest,aircraft_json,created_by,client_id,request_hash,reason,created_at) values(?,?,?,?,?,?,?,?,?,?,?)').run(versionId,standardId,final.id,caseId,final.input_digest,JSON.stringify({...aircraft,...(basis.rule?{hourRule:basis.rule}:{})}),user.id,clientId,digest,reason,stamp);
     return {replayed:false,result:publicationView(standardId,versionId,user)};
   });}

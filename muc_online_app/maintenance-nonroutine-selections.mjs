@@ -1,4 +1,4 @@
-import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
+import {normalizeNonroutineCategory,assertActiveNonroutineCategory,singleRoleFields,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
 import {NONROUTINE_CATEGORY_STRATEGIES} from './maintenance-standards.mjs';
 
 export const NONROUTINE_SELECTION_SCHEMA=`create table if not exists maintenance_nonroutine_selections (
@@ -17,7 +17,7 @@ create index if not exists maintenance_nonroutine_selection_flight
 
 const fail=(message,status=409)=>Object.assign(new Error(message),{status});
 
-function definitionFrom(input) {
+function definitionFrom(input,previousCategory) {
   const reportedHours=input.requestedHours;
   if(!Object.hasOwn(input,'requestedHours'))throw fail('请填写建议工时',400);
   if(!['number','string'].includes(typeof reportedHours))throw fail('提报工时须大于0，以0.1小时为单位',400);
@@ -36,6 +36,8 @@ function definitionFrom(input) {
     !title||title.length>500||!workScope||workScope.length>4000){
     throw fail('请填写有效类别、章节、标题、工作描述',400);
   }
+  assertActiveNonroutineCategory(category,{previousCategory});
+  try{Object.assign(definition,singleRoleFields(category,input.allocationRole));}catch(e){throw fail(e.message,400);}
   return definition;
 }
 
@@ -47,12 +49,12 @@ function hasExactCandidates(result,definition){
 
 export function lockedNonroutineFields(definition) {
   return {category:definition.category,chapter:definition.chapter,title:definition.title,
-    reportExplanation:definition.workScope,standardHours:definition.requestedHours};
+    reportExplanation:definition.workScope,standardHours:definition.requestedHours,...singleRoleFields(definition.category,definition.allocationRole)};
 }
 
 export function assertNonroutineFields(raw,fields) {
   for(const [key,value] of Object.entries(fields)){
-    if(Object.hasOwn(raw,key)&&String(raw[key]??'')!==String(value??''))throw fail('非例行项目定义已锁定，请核对项目来源');
+    if(Object.hasOwn(raw,key)&&(key==='category'?normalizeNonroutineCategory(raw[key])!==normalizeNonroutineCategory(value):String(raw[key]??'')!==String(value??'')))throw fail('非例行项目定义已锁定，请核对项目来源');
   }
 }
 
@@ -64,6 +66,8 @@ export function createNonroutineSelections({db,match,clock,requireGroup}) {
     if(previous&&(previous.discarded_at||previous.flight_id!==flight.id||previous.account_id!==actor.id||previous.entry_point!==input.entryPoint)){
       throw fail('项目选择不可用');
     }
+    const previousDefinition=previous?JSON.parse(previous.definition_json):null;
+    const previousStandard=previous?JSON.parse(previous.standard_snapshot_json||"null"):null;
     let standard=null;
     let definition;
     if(input.standardId){
@@ -72,10 +76,12 @@ export function createNonroutineSelections({db,match,clock,requireGroup}) {
       const result=match({standardId:input.standardId,standardVersion:input.standardVersion},flight.aircraft_type);
       if(result.status!=='MATCHED')throw fail('所选标准已失效或不适用当前机型');
       standard=result.standard;
+      assertActiveNonroutineCategory(standard.category,{previousCategory:previousStandard?.id===standard.id&&previousStandard.version===standard.version?previousDefinition?.category:null});
+      if(Object.hasOwn(input,'allocationRole')&&input.allocationRole!==normalizeSingleRole(standard.category,standard.allocationRole))throw fail('已收录工作须使用该标准版本锁定的分配工种');
       definition={category:standard.category,chapter:standard.chapter,title:standard.title,
-        workScope:standard.workScope,requestedHours:standard.standardHours};
+        workScope:standard.workScope,requestedHours:standard.standardHours,...singleRoleFields(standard.category,standard.allocationRole)};
     }else{
-      definition=definitionFrom(input);
+      definition=definitionFrom({...input,...(!Object.hasOwn(input,"allocationRole")&&previousDefinition?.allocationRole?{allocationRole:previousDefinition.allocationRole}:{})},previousDefinition?.category);
       if(requireGroup){
         const group=requireGroup(input.aircraftGroupId);
         const saved=previous?JSON.parse(previous.definition_json):null;
@@ -91,7 +97,8 @@ export function createNonroutineSelections({db,match,clock,requireGroup}) {
     const facts=JSON.stringify(definition);
     if(previous){
       const old=JSON.parse(previous.standard_snapshot_json||'null');
-      if(previous.definition_json!==facts||old?.id!==standard?.id||old?.version!==standard?.version){
+      const sameDefinition=Object.keys({...definition,...previousDefinition}).every(key=>key==='allocationRole'?normalizeSingleRole(definition.category,definition.allocationRole)===normalizeSingleRole(previousDefinition.category,previousDefinition.allocationRole):JSON.stringify(definition[key])===JSON.stringify(previousDefinition[key]));
+      if(!sameDefinition||old?.id!==standard?.id||old?.version!==standard?.version){
         throw fail('原选择标识已用于其他项目，请重新选择');
       }
     }else{
@@ -129,6 +136,11 @@ export function createNonroutineSelections({db,match,clock,requireGroup}) {
     const result=match(standard?{standardId:standard.id,standardVersion:standard.version}:{...selection.definition,projectPicker:true},flight.aircraft_type);
     if((standard&&result.status!=='MATCHED')||result.status==='BLOCKED'||hasExactCandidates(result,selection.definition)||(!standard&&result.status==='MATCHED'&&!adoptExact)){
       throw fail('适用标准已变化，请重新核对项目来源');
+    }
+    if(standard&&normalizeSingleRole(standard.category,standard.allocationRole)!==normalizeSingleRole(result.standard.category,result.standard.allocationRole))throw fail('标准版本的分配工种与原选择不一致，请重新选择');
+    if(!standard&&adoptExact&&result.status==='MATCHED'){
+      assertActiveNonroutineCategory(result.standard.category,{previousCategory:selection.definition.category});
+      if(normalizeSingleRole(selection.definition.category,selection.definition.allocationRole)!==normalizeSingleRole(result.standard.category,result.standard.allocationRole))throw fail('新匹配标准分配工种与原工作不同，请重新选择');
     }
     return standard||adoptExact&&result.status==='MATCHED'?result.standard:null;
   }
