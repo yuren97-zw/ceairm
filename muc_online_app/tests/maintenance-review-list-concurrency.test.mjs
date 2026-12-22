@@ -43,3 +43,31 @@ test('pending base blocks pagination using the preceding base cursor',async()=>{
   assert.equal(state.maintenanceNextCursor,'old');
   assert.deepEqual(state.maintenanceFlights,[{id:'a'}]);
 });
+
+function tabRefreshHarness(refresh) {
+ const state={user:{id:'worker'},maintenanceTab:'execute',activePage:'maintenancePage',maintenanceTabRefreshSequence:0,maintenanceTaskListSession:1};
+ const notices=[];
+ const ctx=vm.createContext({state,refreshMaintenance:refresh,showMaintenanceTabRefreshStatus:(s)=>notices.push(s),setTimeout:(fn)=>fn()});
+ const start=source.indexOf('async function refreshMaintenanceAfterTabSwitch()');
+ vm.runInContext(source.slice(start,source.indexOf('async function refreshMaintenanceFromSync(',start)),ctx);
+ return {state,notices,run:ctx.refreshMaintenanceAfterTabSwitch};
+}
+test('tab switch retries a transient failure without a native alert',async()=>{
+ let calls=0;
+ const h=tabRefreshHarness(async()=>{if(++calls===1)throw Error('Failed to fetch');});
+ await h.run(); assert.equal(calls,2);
+ assert.deepEqual(h.notices,['','正在重试读取维修页面…','']);
+});
+test('legitimate tab failure is bounded and reported inline',async()=>{
+ let calls=0;const h=tabRefreshHarness(async()=>{calls++;throw Error('offline');});
+ await h.run(); assert.equal(calls,3);
+ assert.match(h.notices.at(-1),/请重新进入/);
+});
+test('leaving a tab, changing session or cancelling a request cannot show old tab errors',async()=>{
+ for (const leave of [s=>{s.maintenanceTab='dispatch';},s=>{s.activePage='homePage';},s=>{s.maintenanceTaskListSession++;},()=>{}]) {
+  let reject;
+  const h=tabRefreshHarness(()=>new Promise((_,r)=>{reject=r;}));
+  const p=h.run();leave(h.state);reject(Object.assign(Error('cancelled'),{name:leave.toString()==='()=>{}'?'AbortError':'Error'}));await p;
+  assert.deepEqual(h.notices,['']);
+ }
+});

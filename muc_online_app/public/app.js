@@ -139,6 +139,7 @@ const state = {
   maintenanceTaskListBasePending: 0,
   maintenanceTaskListSession: 0,
   maintenanceSyncRetry: null,
+  maintenanceTabRefreshSequence: 0,
   maintenanceLocations: [],
   maintenanceLocationFormBackup: null,
   maintenanceLeftLocations: new Set(),
@@ -7681,6 +7682,47 @@ function maintenanceHasOpenEditor() {
   return Boolean(state.maintenanceDispatchDraft || state.maintenanceReviewDraft || state.maintenanceArchiveDeleteDraft || state.maintenanceWorkReportDraft || state.maintenanceReleaseConfirmSubmitting || ["maintenanceUnifiedImportDialog", "maintenanceTaskDialog", "maintenanceDispatchDialog", "maintenanceReviewDialog", "maintenanceArchiveDeleteDialog", "maintenanceWorkReportDialog", "maintenanceReleaseConfirmDialog"].some(id => $( `#${id}` )?.open));
 }
 
+function showMaintenanceTabRefreshStatus(message) {
+  const page = $("#maintenancePage");
+  if (!page) return;
+  let status = page.querySelector("[data-maint-tab-refresh-status]");
+  if (!message) { status?.remove(); return; }
+  if (!status) {
+    status = document.createElement("p");
+    status.className = "status-line";
+    status.setAttribute("role", "status");
+    status.setAttribute("data-maint-tab-refresh-status", "");
+    page.prepend(status);
+  }
+  status.textContent = message;
+}
+
+async function refreshMaintenanceAfterTabSwitch() {
+  const seq = ++state.maintenanceTabRefreshSequence;
+  const userId = state.user?.id;
+  const session = state.maintenanceTaskListSession;
+  const tab = state.maintenanceTab;
+  const current = () => seq === state.maintenanceTabRefreshSequence
+    && userId === state.user?.id && session === state.maintenanceTaskListSession
+    && state.activePage === "maintenancePage" && tab === state.maintenanceTab;
+  showMaintenanceTabRefreshStatus("");
+  for (let attempt = 0; attempt <= 2 && current(); attempt++) {
+    try {
+      await refreshMaintenance();
+      if (current()) showMaintenanceTabRefreshStatus("");
+      return;
+    } catch (error) {
+      if (!current() || error?.name === "AbortError") return;
+      if (attempt === 2) {
+        showMaintenanceTabRefreshStatus("维修页面暂未刷新成功，请重新进入当前页签或刷新页面。");
+        return;
+      }
+      showMaintenanceTabRefreshStatus("正在重试读取维修页面…");
+      await new Promise(resolve => setTimeout(resolve, 500 * (2 ** attempt)));
+    }
+  }
+}
+
 async function refreshMaintenanceFromSync(version = 0, retry = 0) {
   const nextVersion = Number(version || 0);
   // Home has its own snapshot version; loading the execution list must not consume its update.
@@ -9998,7 +10040,7 @@ document.addEventListener("click", async event => {
       ensureMaintenanceDispatchStatusDefaults();
       renderMaintenance();
     }
-    refreshMaintenance().catch(error => alert(`刷新维修页面失败：${error.message}`));
+    refreshMaintenanceAfterTabSwitch();
     return;
   }
   const maintenanceReportView = event.target.closest("[data-maint-report-view]");
