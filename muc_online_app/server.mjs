@@ -19,7 +19,7 @@ import {readMaintenanceWorkflowAudit} from './maintenance-workflow-audit.mjs';
 import {createNonroutineReviewCancellation} from './nonroutine-source-cancellation.mjs';
 import {createMaintenanceExtensionModules} from './maintenance-extension-modules.mjs';
 import {resolveManualUnlistedSubmissionMatch} from './maintenance-manual-sources.mjs';
-import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory,assertManagedSingleRoleSource,rejectRetiredTowAmount} from './public/maintenance-allocation-categories.mjs';
+import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory,nonroutineCategoryLabel,assertManagedSingleRoleSource,rejectRetiredTowAmount} from './public/maintenance-allocation-categories.mjs';
 import {readNonroutineSourceFacts,saveNonroutineSourceBaseline,snapshotNonroutineSourceFacts,recordNonroutineSourceFactsChanges,approvedNonroutineSourceFacts} from './nonroutine-source-facts.mjs';
 import {frozenNonroutineFinalPolicy} from './nonroutine-frozen-policy.mjs';
 import {createTestRunSorties, normalizeTestRunInput} from './maintenance-test-run-sorties.mjs';
@@ -6371,8 +6371,7 @@ function maintenancePersonalCategory(row) {
   const category = String(row.subtask_category || "").trim();
   if (["工卡指令", "EO", "工程指令"].includes(category)) return "工卡指令";
   if (["单项工作", "ADD WORK", "NRC", "临时工作"].includes(category)) return "单项工作";
-  if (category === "拖机") return "拖机";
-  return "其他";
+  return NONROUTINE_CATEGORIES.includes(category)?category:"其他";
 }
 
 function maintenancePersonalHourDetail(row) {
@@ -6389,6 +6388,7 @@ function maintenancePersonalHourDetail(row) {
     taskName: row.owner_type === "subtask" ? (row.subtask_title || row.subtask_card_no || "非例行") : (row.work_kind || row.work_type || "维修机会"),
     role: row.role || "-",
     category: maintenancePersonalCategory(row),
+    categoryLabel:nonroutineCategoryLabel(maintenancePersonalCategory(row)),
     type: row.owner_type === "subtask" ? "nonroutine" : "routine",
     hours: Number(maintenanceFinalHours(row).toFixed(2)),
     status: row.status
@@ -6591,6 +6591,7 @@ function maintenancePersonalStats(params, user) {
       pendingTotal,
       items: [...totals.entries()].map(([category, values]) => ({
         category,
+        categoryLabel:nonroutineCategoryLabel(category),
         hours: Number(values.hours.toFixed(2)),
         pendingHours: Number(values.pendingHours.toFixed(2)),
         percent: total ? Number((values.hours / total * 100).toFixed(1)) : 0
@@ -6716,7 +6717,7 @@ function maintenancePersonalDetails(params, user) {
   }
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(params.date || "")) ? String(params.date) : "";
   const period = params.period === "month" ? "month" : "day";
-  const category = String(params.category || "").trim();
+  const category=normalizeNonroutineCategory(params.category);
   let rows = maintenancePersonalHourRows().filter(row => row.person_id === user.personId && matchesStatus(row));
   if (params.locationId) rows = rows.filter(row => (row.location_id || defaultMaintenanceLocationId) === params.locationId);
   if (date) rows = rows.filter(row => row.date === date);
@@ -6730,7 +6731,7 @@ function maintenancePersonalDetails(params, user) {
     for(const item of details)if(item.status==='已确认')item.settlementMonth=months.get(item.id)||'';
   }
   return {
-    title: date ? `${date} ${resultStatus === "pending" ? "待复核" : ""}工时明细` : `${bounds.month} ${resultStatus === "pending" ? "待复核" : ""}${category || "工时"}明细`,
+    title: date ? `${date} ${resultStatus === "pending" ? "待复核" : ""}工时明细` : `${bounds.month} ${resultStatus === "pending" ? "待复核" : ""}${nonroutineCategoryLabel(category) || "工时"}明细`,
     unit: "小时",
     total: Number(details.reduce((sum, row) => sum + row.hours, 0).toFixed(2)),
     rows: details
