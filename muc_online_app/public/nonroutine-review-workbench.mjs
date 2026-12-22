@@ -1,7 +1,7 @@
 import {NONROUTINE_CATEGORIES as categories,nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
 import {createWorkspaceNavigation,workspaceHeading,workspaceStatus,workspaceBack} from './maintenance-workspace-ui.mjs?v=20261204-workspace-r3';
-import {initialFinalDraft,renderFinalizationSection,finalizationStatus,renderFinalOriginal} from './nonroutine-finalization-view.mjs?v=20261221-subpages';
-import {initialStandardFinalDraft,renderStandardSource,renderStandardFinalization,standardFinalizationStatus} from './maintenance-standard-finalization-view.mjs?v=20261217-hours';
+import {initialFinalDraft,renderFinalizationSection,finalizationStatus,renderFinalOriginal} from './nonroutine-finalization-view.mjs?v=20261222-category-display';
+import {initialStandardFinalDraft,renderStandardSource,renderStandardFinalization,standardFinalizationStatus} from './maintenance-standard-finalization-view.mjs?v=20261222-category-display';
 import {renderReviewNotifications} from './nonroutine-notification-view.mjs?v=20261204-workspace-r3';
 const states={PENDING_ACCEPTANCE:'待受理',IN_REVIEW:'评议中',SEALED:'待终审',FINALIZED:'已认定',CANCELLED:'已取消'};
 const suggestionFields={category:'类别',chapter:'ATA',title:'工作名称',workScope:'工作描述'};
@@ -16,14 +16,14 @@ function submissionTime(value){
 function previousSuggestions(review,accountId,field,entry,escape){
   return (review.suggestions||[]).filter(item=>item.accountId===accountId && item.field===field &&
     !(entry?.choice==='change' && entry.clientId && entry.clientId===item.clientId))
-    .map(item=>`<div class="nr-scope mw-note">曾建议修改为 ${escape(item.proposedValue)}${item.reason&&item.reason!=='逐项评审提出修改'?`（${escape(item.reason)}）`:''}</div>`).join('');
+    .map(item=>`<div class="nr-scope mw-note">曾建议修改为 ${escape(item.field==="category"?nonroutineCategoryLabel(item.proposedValue):item.proposedValue)}${item.reason&&item.reason!=='逐项评审提出修改'?`（${escape(item.reason)}）`:''}</div>`).join('');
 }
 function renderSubmittedReview(review,own,escape){
   const rows=Object.entries(reviewFieldLabels).map(([field,label])=>{
     const entry=own.fieldChoices?.[field];
     const hours=field==='hours';
     const original=hours?review.application.requestedHours:review.application[field];
-    const format=value=>value==null?'未填写':escape(value)+(hours?' 小时':'');
+    const format=value=>value==null?'未填写':escape(field==='category'?nonroutineCategoryLabel(value):value)+(hours?' 小时':'');
     const result=hours&&entry?.choice==='unable'?'<div class="nr-review-change">无法判断</div>':entry?.choice==='change'
       ? `<div class="nr-review-change"><span>建议修改为</span><div class="nr-scope">${format(entry.value)}</div></div>`
       : !entry&&hours ? `<div class="nr-scope">${own.hours==null?'按规则计算':`本人评议 ${format(own.hours)}`}</div>` : '';
@@ -63,11 +63,11 @@ export function renderReviewWorkbench({items=[],review=null,accountId='',hours='
   const dutyMatches = {mine:item=>item.mySubmission, pending:item=>item.canReview&&!item.myOpinion,
     reviewed:item=>item.myOpinion, finalizing:item=>item.canFinalize&&item.state==='SEALED',
     finalized:item=>item.canFinalize&&item.state==='FINALIZED'};
-  const visible=items.filter(item=>(!filterDuty||dutyMatches[filterDuty]?.(item))&&(!filterState||item.state===filterState)&&(!query||[item.title,item.category,item.chapter].some(value=>String(value??'').toLocaleLowerCase().includes(query))));
+  const visible=items.filter(item=>(!filterDuty||dutyMatches[filterDuty]?.(item))&&(!filterState||item.state===filterState)&&(!query||[item.title,item.category,nonroutineCategoryLabel(item.category),item.chapter].some(value=>String(value??'').toLocaleLowerCase().includes(query))));
   const suggestions=review?.suggestions||[];
   const suggestionDetail=item=>isWorkReview?`<article class="nr-final-suggestion"><div class="nr-final-head"><small>${escape(review.seats?.find(seat=>seat.personId===item.personId)?.personName||item.personId)} · ${escape(String(item.createdAt||'').slice(0,10))}</small>
     ${review.capabilities?.finalize&&finalDraft&&!finalization?`<button type="button" data-nr-apply="${escape(item.id)}">采用建议</button>`:''}</div>
-    <strong class="nr-scope">${escape(item.proposedValue)}</strong>${item.reason&&item.reason!=='逐项评审提出修改'?`<p>${escape(item.reason)}</p>`:''}</article>`:`<article class="nr-review-card"><span class="nr-scope">${escape(item.originalValue)} → ${escape(item.proposedValue)}</span><p>${escape(item.reason)}</p><small>${escape(review?.seats?.find(seat=>seat.personId===item.personId)?.personName||item.personId)} · ${escape(item.createdAt)}</small></article>`;
+    <strong class="nr-scope">${escape(item.field==="category"?nonroutineCategoryLabel(item.proposedValue):item.proposedValue)}</strong>${item.reason&&item.reason!=='逐项评审提出修改'?`<p>${escape(item.reason)}</p>`:''}</article>`:`<article class="nr-review-card"><span class="nr-scope">${escape(item.field==="category"?nonroutineCategoryLabel(item.originalValue):item.originalValue)} → ${escape(item.field==="category"?nonroutineCategoryLabel(item.proposedValue):item.proposedValue)}</span><p>${escape(item.reason)}</p><small>${escape(review?.seats?.find(seat=>seat.personId===item.personId)?.personName||item.personId)} · ${escape(item.createdAt)}</small></article>`;
   const revisionRound=review?.id?.startsWith('nrrev-');
   const isWorkReview=purpose==='WORK'||revisionRound;
   const fieldReview=isWorkReview&&!own&&review?.capabilities?.submitOpinion&&Array.isArray(review.reviewCategories);
@@ -94,10 +94,10 @@ export function renderReviewWorkbench({items=[],review=null,accountId='',hours='
     <div class="mw-grid">
     <section class="mw-list" aria-label="评议事项">
       <p class="mw-list-title">评议事项 <span class="mw-note" aria-live="polite">${visible.length} 项</span></p>
-      ${visible.map(item=>`<button class="mw-item" type="button" data-nr-open="${escape(item.id)}" aria-current="${review?.id===item.id}"><strong>${escape(item.title)}</strong><small class="mw-note">${escape(item.category)} · ATA ${escape(item.chapter)}</small><span class="mw-actions">${workspaceStatus(escape(states[item.state]||item.state),item.state==='FINALIZED'?'good':item.state==='SEALED'?'warning':'active')}${isWorkReview&&item.myOpinion?reviewedStatus(item.submittedCount,escape):`<small>${escape(item.submittedCount)}/12 份意见</small>`}</span></button>`).join('')||`<p class="mw-empty">${message==='正在加载…'?'正在加载评议事项…':items.length?'没有符合当前筛选条件的事项。':'当前没有可访问的评议事项。'}</p>`}
+      ${visible.map(item=>`<button class="mw-item" type="button" data-nr-open="${escape(item.id)}" aria-current="${review?.id===item.id}"><strong>${escape(item.title)}</strong><small class="mw-note">${escape(nonroutineCategoryLabel(item.category))} · ATA ${escape(item.chapter)}</small><span class="mw-actions">${workspaceStatus(escape(states[item.state]||item.state),item.state==='FINALIZED'?'good':item.state==='SEALED'?'warning':'active')}${isWorkReview&&item.myOpinion?reviewedStatus(item.submittedCount,escape):`<small>${escape(item.submittedCount)}/12 份意见</small>`}</span></button>`).join('')||`<p class="mw-empty">${message==='正在加载…'?'正在加载评议事项…':items.length?'没有符合当前筛选条件的事项。':'当前没有可访问的评议事项。'}</p>`}
       ${nextCursor?'<div class="mw-more"><button type="button" class="btn secondary" data-nr-more>加载更多</button></div>':''}
     </section>
-    <section class="mw-detail" aria-label="事项详情">${review?`${workspaceBack}${finalPage?renderFinalOriginal(review,escape):personalReview?'':`<article class="nr-review-card">${isWorkReview&&(canReadAll||review.capabilities?.submitOpinion)?'<h4 class="mw-subhead">原始提报信息</h4>':''}<h3>${escape(review.application.title)}</h3><p>${escape(review.application.category)} · ATA ${escape(review.application.chapter)} · ${escape(states[review.state]||review.state)} · ${escape(review.submittedCount)}/12</p><p class="nr-scope">${escape(review.application.workScope)}</p>${review.application.aircraftGroupName?`<p>提报机型组 ${escape(review.application.aircraftGroupName)}</p>`:""}${review.application.requestedHours==null?"":`<p>${purpose==='STANDARD'?'待评标准工时':'申请总工时'} ${escape(review.application.requestedHours)} 小时，仅供参考</p>`}</article>`}
+    <section class="mw-detail" aria-label="事项详情">${review?`${workspaceBack}${finalPage?renderFinalOriginal(review,escape):personalReview?'':`<article class="nr-review-card">${isWorkReview&&(canReadAll||review.capabilities?.submitOpinion)?'<h4 class="mw-subhead">原始提报信息</h4>':''}<h3>${escape(review.application.title)}</h3><p>${escape(nonroutineCategoryLabel(review.application.category))} · ATA ${escape(review.application.chapter)} · ${escape(states[review.state]||review.state)} · ${escape(review.submittedCount)}/12</p>${review.application.category==="拖机"?`<p>冻结分配工种 · ${escape(review.application.allocationRole||"主做（历史默认）")}</p>`:""}<p class="nr-scope">${escape(review.application.workScope)}</p>${review.application.aircraftGroupName?`<p>提报机型组 ${escape(review.application.aircraftGroupName)}</p>`:""}${review.application.requestedHours==null?"":`<p>${purpose==='STANDARD'?'待评标准工时':'申请总工时'} ${escape(review.application.requestedHours)} 小时，仅供参考</p>`}</article>`}
       ${purpose==='STANDARD'?renderStandardSource(review,escape,finalization):!finalPage&&review.sourceFacts?.changed?'<p role="status">原评议依据已变化或待核对。原提报快照仍保留，终审需核实变化后处理。</p>':''}
 
       ${review.capabilities?.assign?`<form data-nr-accept class="mw-subform"><fieldset><legend>人工受理与指定人员</legend><p>请明确指定12名不同人员及终审负责人。${notificationsEnabled?'受理成功才开始计时和提醒。':'受理成功才开始计时；本页暂不提供站内提醒。'}</p><label>查找候选<input name="candidateSearch" value="${escape(candidateSearch)}" placeholder="姓名 / 工号 / 账户标识"></label><button type="button" data-nr-candidates>查询合资格人员</button>${truncated?'<p>候选超过100项，请输入姓名或工号缩小范围。</p>':''}<p data-nr-nominee-count>已选 ${nominees.length}/12 人</p><div style="max-height:280px;overflow:auto">${candidates.map(person=>`<label><input type="checkbox" name="nominee" value="${escape(person.accountId)}" ${nominees.includes(person.accountId)?'checked':''}> ${escape(person.name)} · ${escape(person.employeeNo)} · ${escape(person.accountId)}</label>`).join('')}</div><label>终审负责人<select name="finalizer" required><option value="">请明确选择</option>${finalizers.map(person=>`<option value="${escape(person.accountId)}" ${finalizer===person.accountId?'selected':''}>${escape(person.name)} · ${escape(person.employeeNo)} · ${escape(person.accountId)}</option>`).join('')}</select></label><button type="submit">受理并指定12人</button></fieldset></form>`:''}

@@ -5519,7 +5519,7 @@ function renderMaintenance() {
     const root=panel.querySelector('[data-review-workbench]'),tab=state.maintenanceTab,purpose=tab==='standardReviews'?'STANDARD':'WORK',accountId=state.user.id;
     state.maintenanceReviewControllerUser=accountId;state.maintenanceReviewControllerPurpose=purpose;
     const initialReviewId=purpose==='STANDARD'?state.maintenanceStandardReviewInitialId:null;
-    import('./nonroutine-review-workbench.mjs?v=20261221-subpages').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
+    import('./nonroutine-review-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
       state.maintenanceReviewController=module.createReviewWorkbench({root,api:apiRequest,escapeHtml,accountId,purpose,initialReviewId,notificationsEnabled:purpose==='STANDARD'&&state.maintenanceStandardNotificationsEnabled});
       if(purpose==='STANDARD')state.maintenanceStandardReviewInitialId=null;
     }}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
@@ -5561,7 +5561,7 @@ function renderMaintenance() {
   }
   if(state.maintenanceTab==='corrections'){
     const root=panel.querySelector('[data-correction-workbench]'),accountId=state.user.id;state.maintenanceCorrectionControllerUser=accountId;
-    import('./nonroutine-correction-workbench.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
+    import('./nonroutine-correction-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='publications'){
     const root=panel.querySelector('[data-publication-workbench]'),accountId=state.user.id;state.maintenancePublicationControllerUser=accountId;
@@ -5580,7 +5580,7 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261222-category-closure-r2').then(m=>{
+      import('./nonroutine-library.mjs?v=20261222-category-closure-r3').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
@@ -5590,7 +5590,7 @@ function renderMaintenance() {
         const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
-      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-r2'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-r2');
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-r3'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-r3');
       load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
         root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
         importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
@@ -8033,7 +8033,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           openingPicker=true;
           reviewed.disabled=unlisted.disabled=true;
           try {
-            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r2');
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
             if(!isCurrent())return;
             await openExecutionStandardPicker({
               parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
@@ -8494,7 +8494,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r2');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
         flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.filter(item=>item.category!=="试车").map(item=>item.standardSnapshot?.id).filter(Boolean),
@@ -8521,7 +8521,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r2');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
@@ -10352,7 +10352,7 @@ document.addEventListener("click", async event => {
     if(draft.review.sourceSelectionRequired){
       const parent=$("#maintenanceReviewDialog");
       try{
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r2');
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
         await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
           entryPoint:'review',existingIds:draft.newSubtasks.filter(task=>task.category!=="试车").map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
       }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}
@@ -12123,7 +12123,7 @@ async function init() {
     return;
   }
   try {
-    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure-r2");
+    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure-r3");
     subtaskCategories=maintenanceAllocationCategories.NONROUTINE_CATEGORIES;
     activeNonroutineCategories=maintenanceAllocationCategories.ACTIVE_NONROUTINE_CATEGORIES;
     NONROUTINE_COMBINATION_CATEGORIES=maintenanceAllocationCategories.NONROUTINE_COMBINATION_CATEGORIES;
