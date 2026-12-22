@@ -33,7 +33,11 @@ test("standards migration and SQLite initialization have identical additive sche
   migrated.exec(migration);
   migrated.exec(migration);
   const structure = database => database.prepare("select name,sql from sqlite_master where name like 'maintenance_standard%' order by name").all();
-  assert.deepEqual(structure(migrated), structure(db));
+  // PostgreSQL 080 adds the new column separately; emulate its ADD step in SQLite,
+  // then compare metadata independent of ALTER placement.
+  migrated.exec('alter table maintenance_standard_versions add column allocation_role text');
+  const columns=database=>Object.fromEntries(structure(database).map(row=>[row.name,row.name.endsWith('_lookup')?row.sql:database.prepare('pragma table_info('+row.name+')').all().map(({cid,...column})=>column).sort((a,b)=>a.name.localeCompare(b.name))]));
+  assert.deepEqual(columns(migrated), columns(db));
 });
 
 test("standard matching uses exact aircraft and all four defining fields without writes", t => {

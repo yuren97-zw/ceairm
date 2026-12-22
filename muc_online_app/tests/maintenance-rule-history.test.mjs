@@ -4,10 +4,10 @@ import test from 'node:test';
 import {DatabaseSync} from 'node:sqlite';
 import {MAINTENANCE_RULE_HISTORY_SCHEMA,createMaintenanceRuleHistory} from '../maintenance-rule-history.mjs';
 function fixture(t){
- const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec("create table maintenance_hour_rules(rule_type text,name text,value real,unique(rule_type,name));insert into maintenance_hour_rules values('nonroutineCombinationRatio','主做::主做',1),('nonroutineCategoryHours','拖机',3)");db.exec(MAINTENANCE_RULE_HISTORY_SCHEMA);let seq=0;
+ const db=new DatabaseSync(':memory:');t.after(()=>db.close());db.exec("create table maintenance_hour_rules(rule_type text,name text,value real,unique(rule_type,name));insert into maintenance_hour_rules values('nonroutineCombinationRatio','主做::主做',1),('roleRatio','历史规则验收值',3)");db.exec(MAINTENANCE_RULE_HISTORY_SCHEMA);let seq=0;
  const service=createMaintenanceRuleHistory({db,clock:()=> '2026-11-13T05:00:00Z',randomId:prefix=>`${prefix}-${++seq}`}),actor={id:'manager',personId:'person-manager'},qualification={accountId:actor.id,personId:actor.personId,permissions:['PRIVATE-QUALIFICATION']};
  function tx(action){db.exec('begin immediate');try{const result=action();db.exec('commit');return result;}catch(error){db.exec('rollback');throw error;}}
- function change(value,expected=service.state(),after=()=>{}){return tx(()=>{const before=service.begin(expected);db.prepare("update maintenance_hour_rules set value=? where name='拖机'").run(value);const result=service.record(before,{actor,qualification,reason:'原授权规则变更'});after();return result;});}
+ function change(value,expected=service.state(),after=()=>{}){return tx(()=>{const before=service.begin(expected);db.prepare("update maintenance_hour_rules set value=? where name='历史规则验收值'").run(value);const result=service.record(before,{actor,qualification,reason:'原授权规则变更'});after();return result;});}
  return {db,service,actor,qualification,tx,change};
 }
 test('rule history migration matches runtime, is replayable and reads never fabricate past versions',t=>{
@@ -17,15 +17,15 @@ test('rule history migration matches runtime, is replayable and reads never fabr
 });
 test('actual before and after configuration, actor qualification and explicit reason are appended once; no-op is not a new version',t=>{
  const f=fixture(t),first=f.change(4);assert.equal(first.revision,1);assert.equal(first.continuity,'FIRST_OBSERVATION');assert.equal(first.writeMode,'VERSIONED');
- const row=f.db.prepare('select * from maintenance_rule_change_history').get();assert.equal(JSON.parse(row.qualification_json).personId,f.actor.personId);assert.equal(JSON.parse(row.before_json).find(item=>item.name==='拖机').value,3);assert.equal(JSON.parse(row.after_json).find(item=>item.name==='拖机').value,4);
+ const row=f.db.prepare('select * from maintenance_rule_change_history').get();assert.equal(JSON.parse(row.qualification_json).personId,f.actor.personId);assert.equal(JSON.parse(row.before_json).find(item=>item.name==='历史规则验收值').value,3);assert.equal(JSON.parse(row.after_json).find(item=>item.name==='历史规则验收值').value,4);
  assert.equal(f.change(4),null);assert.equal(f.service.state().revision,1);assert.equal(f.service.list().items[0].changes[0].beforeValue,3);assert.ok(!JSON.stringify(f.service.list()).includes('PRIVATE-QUALIFICATION'));
 });
 test('version and actual content reject stale saves including ABA; unversioned legacy writes are labelled honestly',t=>{
  const f=fixture(t),old=f.service.state();f.change(4);assert.throws(()=>f.change(5,old),{status:409});f.change(3);assert.equal(f.service.state().fingerprint,old.fingerprint);assert.throws(()=>f.change(5,old),{status:409});
- const before=f.service.begin(undefined);f.tx(()=>{f.db.prepare("update maintenance_hour_rules set value=5 where name='拖机'").run();f.service.record(before,{actor:f.actor,qualification:f.qualification});});assert.equal(f.service.list().items[0].writeMode,'LEGACY_UNVERSIONED');
+ const before=f.service.begin(undefined);f.tx(()=>{f.db.prepare("update maintenance_hour_rules set value=5 where name='历史规则验收值'").run();f.service.record(before,{actor:f.actor,qualification:f.qualification});});assert.equal(f.service.list().items[0].writeMode,'LEGACY_UNVERSIONED');
 });
 test('unrecorded changes are exposed as gaps, never reconstructed as a fabricated intermediate version',t=>{
- const f=fixture(t);f.change(4);const original=f.db.prepare('select * from maintenance_rule_change_history').get();f.db.prepare("update maintenance_hour_rules set value=7 where name='拖机'").run();assert.equal(f.service.state().hasUnjournaledChanges,true);f.change(8);assert.equal(f.service.list().items[0].continuity,'UNJOURNALED_GAP');assert.equal(f.service.list().items[0].changes[0].beforeValue,7);assert.deepEqual(f.db.prepare('select * from maintenance_rule_change_history where revision=1').get(),original);assert.equal(f.service.list().items.length,2);
+ const f=fixture(t);f.change(4);const original=f.db.prepare('select * from maintenance_rule_change_history').get();f.db.prepare("update maintenance_hour_rules set value=7 where name='历史规则验收值'").run();assert.equal(f.service.state().hasUnjournaledChanges,true);f.change(8);assert.equal(f.service.list().items[0].continuity,'UNJOURNALED_GAP');assert.equal(f.service.list().items[0].changes[0].beforeValue,7);assert.deepEqual(f.db.prepare('select * from maintenance_rule_change_history where revision=1').get(),original);assert.equal(f.service.list().items.length,2);
 });
 test('history or downstream audit failure rolls configuration and version back together',t=>{
  const f=fixture(t),before=f.service.state();f.db.exec("create trigger reject_history before insert on maintenance_rule_change_history begin select raise(abort,'history unavailable');end");assert.throws(()=>f.change(4));assert.deepEqual(f.service.state(),before);f.db.exec('drop trigger reject_history');assert.throws(()=>f.change(4,undefined,()=>{throw Error('downstream audit unavailable');}));assert.deepEqual(f.service.state(),before);assert.equal(f.db.prepare('select count(*) n from maintenance_rule_change_history').get().n,0);

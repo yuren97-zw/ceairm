@@ -285,8 +285,7 @@ test("maintenance hour rules are hidden from workers and dispatchers unless expl
   assert.equal((await request('/api/maintenance/nonroutine-options',{cookie:workerCookie})).res.statusCode,403);
   const formOptions=await request('/api/maintenance/nonroutine-options',{cookie:dispatcherCookie});
   assert.equal(formOptions.res.statusCode,200,JSON.stringify(formOptions.payload));
-  assert.deepEqual(Object.keys(formOptions.payload),['towDefaultHours']);
-  assert.ok(formOptions.payload.towDefaultHours>0);
+  assert.deepEqual(Object.keys(formOptions.payload),[]);
   const newFlight=await request('/api/maintenance/flights',{method:'POST',cookie:dispatcherCookie,body:{date:'2026-11-16',flightNo:'MUNONROUTINE',aircraftNo:'B-NRO',aircraftType:'A320',workKind:'短停'}});
   assert.equal(newFlight.res.statusCode,201,JSON.stringify(newFlight.payload));
   const newWork=await request(`/api/maintenance/flights/${newFlight.payload.flight.id}/subtasks`,{method:'POST',cookie:dispatcherCookie,body:{cardNo:'05',title:'未提交工作',category:'其他',standardHours:1}});
@@ -312,8 +311,8 @@ test("maintenance hour rules are hidden from workers and dispatchers unless expl
   assignRole(worker.id, "addon_maintenance_rules");
   const authorizedCookie = await login(worker);
   assert.equal((await request("/api/maintenance/rules", { cookie: authorizedCookie })).res.statusCode, 200);
-  const authorizedRules = (await request("/api/maintenance/rules", { cookie: authorizedCookie })).payload.rules;
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: authorizedCookie, body: { rules: authorizedRules } })).res.statusCode, 200);
+  const authorizedRules = (await request("/api/maintenance/rules", { cookie: authorizedCookie })).payload;
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: authorizedCookie, body: { rules: authorizedRules.rules,ruleVersion:authorizedRules.ruleVersion,reason:"复验明确授权" } })).res.statusCode, 200);
 });
 
 test("read-only personnel authorization overview searches within current personnel scope", async () => {
@@ -409,7 +408,7 @@ test("self-scoped participants can report eligible people across teams without w
   const reports = await request(`/api/maintenance/flights/${flightId}/reports`, { cookie });
   assert.equal(reports.res.statusCode, 200, JSON.stringify(reports.payload));
   assert.equal(reports.payload.report.canSubmit, true);
-  assert.equal(reports.payload.report.defaults.towStandardHours, Number(db.prepare("select value from maintenance_hour_rules where rule_type='nonroutineCategoryHours' and name='拖机'").get().value));
+  assert.equal(reports.payload.report.defaults.towStandardHours,undefined);
   assert.equal((await request("/api/maintenance/rules", { cookie })).res.statusCode, 403);
   assert.ok(reports.payload.report.people.some(p => p.id === colleague.personId && p.employeeNo && !p.accountId));
   assert.ok(reports.payload.report.routine.people.some(p => p.id === colleague.personId && p.employeeNo && !p.accountId), JSON.stringify({ candidates: reports.payload.report.routine.people, colleague: db.prepare('select id,data_status,personnel_group_id from personnel where id=?').get(colleague.personId), permissions: login.payload.user.rbacPermissions, scopes: login.payload.user.dataScopes }));
@@ -532,7 +531,7 @@ test("every execution report dialog uses participant report data without loading
   const dialog = source.slice(start, end);
   assert.ok(start >= 0 && end > start);
   assert.match(dialog, /maintenanceService\.getReports\(flightId\)/);
-  assert.match(dialog, /report\.defaults\?\.towStandardHours/);
+  assert.doesNotMatch(dialog, /towStandardHours|towDefaultHours/);
   assert.doesNotMatch(dialog, /ensureMaintenanceRules\(|\/maintenance\/rules/);
   assert.match(source.slice(source.indexOf("const mainWorkHtml ="), source.indexOf("const flightCardHtml =")), /hasRbac\("maintenance\.execute\.submit"\)/);
 });
@@ -1597,9 +1596,13 @@ test("additional work import requires chapters, skips duplicate projects and rol
   const rows = [
     { ...base, externalWorkNo: "nr-001", chapter: "25", title: "工卡工作", category: "工卡指令", standardHours: 1.2 },
     { ...base, externalWorkNo: "NR-002", chapter: "26", title: "单项工作", category: "单项工作", standardHours: 0.5 },
-    { ...base, externalWorkNo: "NR-003", chapter: "09", title: "拖机", category: "拖机", standardHours: 3 },
+    { ...base, externalWorkNo: "NR-003", chapter: "09", title: "拖机", category: "三方附加", standardHours: 3 },
     { ...base, externalWorkNo: "NR-004", chapter: "27", title: "其他工作", category: "其他", standardHours: 0.4, reportExplanation: "说明", priority: "重要", remark: "备注" }
   ];
+  const oldDirect=await request("/api/maintenance/subtasks/import",{method:"POST",cookie,body:{rows:[rows[0],{...rows[2],category:"工时平均分配"}]}});
+  assert.equal(oldDirect.res.statusCode,409);
+  assert.match(oldDirect.payload.errors[0].detail,/选择适用项目/);
+  assert.equal(db.prepare("select count(*) n from maintenance_subtasks where flight_id=?").get(flightId).n,0);
   const imported = await request("/api/maintenance/subtasks/import", { method: "POST", cookie, body: { rows } });
   assert.equal(imported.res.statusCode, 200, JSON.stringify(imported.payload));
   assert.equal(imported.payload.created, 4);
@@ -3509,7 +3512,7 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
   const f = await supplementalWorkFixture("MUTOW");
   const rules = await request("/api/maintenance/rules", { cookie: f.cookie });
   const towRule = rules.payload.rules.find(row => row.rule_type === "nonroutineCategoryHours" && row.name === "拖机");
-  assert.equal(towRule.value, 3);
+  assert.equal(towRule,undefined);
   assert.ok(rules.payload.rules.some(row => row.rule_type === "roleRatio" && row.name === "主做"));
   assert.ok(!rules.payload.rules.some(row => row.rule_type === "roleRatio" && row.name === "主作"));
 
@@ -3526,12 +3529,26 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
     standardHours: 1,
     assignments: people.map(person => ({ personId: person.personId, role: "主做" }))
   };
-  const invalid = await f.putReview({ reason: "拖机补录", newSubtasks: [{ ...base, assignments: [{ personId: people[0].personId, role: "检验" }] }] });
-  assert.equal(invalid.res.statusCode, 400);
-
-  const saved = await f.putReview({ reason: "拖机补录", newSubtasks: [base] });
-  assert.equal(saved.res.statusCode, 200, JSON.stringify(saved.payload));
-  const subtask = db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
+  const attempt=await f.putReview({reason:"旧接口不能新建",newSubtasks:[base]});
+  assert.equal(attempt.res.statusCode,409);
+  const stamp=new Date().toISOString(), standardId="tow-equal-source-"+f.id;
+  db.prepare("update maintenance_flights set aircraft_type='A320' where id=?").run(f.id);
+  db.prepare("insert into maintenance_standards(id,status,created_by,created_at,updated_at) values(?,'PUBLISHED',?,?,?)").run(standardId,f.user.id,stamp,stamp);
+  db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values(?,?,1,'拖机','09',?,'审批发布的工作',1,'[]',1,'PUBLISHED','INCLUDE',?,?,?,?)").run(standardId+'-v',standardId,base.title,stamp,f.user.id,stamp,stamp);
+  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SOURCE_SELECTION_ENABLED'];
+  const oldFlags=flags.map(k=>process.env[k]);
+  let subtask;
+  try{
+    for(const key of flags)process.env[key]=key==="MUC_MAINTENANCE_V101"?"draft":"1";
+    const selectionId="sel-"+"1".repeat(36);
+    const choice=await request("/api/maintenance/flights/"+f.id+"/nonroutine-selections",{method:"POST",cookie:f.cookie,body:{selectionId,entryPoint:"review",standardId,standardVersion:1}});
+    assert.ok([200,201].includes(choice.res.statusCode),JSON.stringify(choice.payload));
+    const invalid=await f.putReview({reason:"错误工种",newSubtasks:[{clientId:"no-tow",selectionId,assignments:[{personId:people[0].personId,role:"检验"}]}]});
+    assert.equal(invalid.res.statusCode,400,JSON.stringify(invalid.payload));
+    const saved=await f.putReview({reason:"从审核发布标准补录",newSubtasks:[{clientId:"valid-tow",selectionId,assignments:base.assignments}]});
+    assert.equal(saved.res.statusCode,200,JSON.stringify(saved.payload));
+    subtask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
+  }finally{flags.forEach((key,i)=>{if(oldFlags[i]===undefined)delete process.env[key];else process.env[key]=oldFlags[i];});}
   assert.equal(subtask.card_no, "09");
   const actualParticipants = db.prepare("select role from maintenance_report_entries where owner_type='subtask' and owner_id=?").all(subtask.id);
   assert.equal(actualParticipants.length,3);assert.deepEqual(new Set(actualParticipants.map(row => row.role)),new Set(['主做']));
@@ -3553,8 +3570,9 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
 
 test("nonroutine combination rules allocate full task hours and preserve existing results", async () => {
   const f = await supplementalWorkFixture("MUCOMBORULE");
-  const initial = (await request("/api/maintenance/rules", { cookie: f.cookie })).payload.rules;
-  const combinations = initial.filter(row => row.rule_type === "nonroutineCombinationRatio");
+  const envelope=(await request("/api/maintenance/rules",{cookie:f.cookie})).payload;
+  const initial=envelope.rules;
+  const combinations = initial.filter(row => row.rule_type === "nonroutineCombinationRatio"&&row.category==="工卡指令");
   assert.equal(combinations.length, 12);
   for (const name of ["主做+检验+辅助", "主做+检验", "主做+辅助", "检验+辅助", "主做", "检验", "辅助"]) {
     assert.equal(Number(combinations.filter(row => row.combination === name).reduce((sum, row) => sum + row.value, 0).toFixed(2)), 1);
@@ -3579,13 +3597,15 @@ test("nonroutine combination rules allocate full task hours and preserve existin
   const before = results("主做检验");
   const changed = combinations.map(row => row.combination === "主做+检验" ? { ...row, value: row.role === "主做" ? 0.55 : 0.45 } : row);
   const invalid = changed.map(row => row.combination === "主做+检验" && row.role === "主做" ? { ...row, value: 0.56 } : row);
-  const withRules = items => initial.map(row => row.rule_type === "nonroutineCombinationRatio" ? items.find(item => item.id === row.id) : row);
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(invalid) } })).res.statusCode, 400);
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(changed) } })).res.statusCode, 200);
+  const withRules = items => initial.map(row => row.rule_type === "nonroutineCombinationRatio" && row.category==="工卡指令" ? items.find(item => item.id === row.id) : row);
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(invalid),ruleVersion:envelope.ruleVersion,reason:"组合分组验收" } })).res.statusCode, 400);
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(changed),ruleVersion:envelope.ruleVersion,reason:"组合分组验收" } })).res.statusCode, 200);
   assert.deepEqual(results("主做检验"), before);
   const after = await f.putReview({ reason: "新增使用新比例", newSubtasks: [task("更新后组合", [[f.user.personId, "主做"], [ids[0], "检验"]])] });
   assert.equal(after.res.statusCode, 200, JSON.stringify(after.payload));
-  assert.deepEqual(results("更新后组合").map(row => row.hours).sort(), [0.45, 0.55]);
+  assert.deepEqual(results("更新后组合").map(row => row.hours).sort(), [0.4, 0.6]);
+  const current=(await request("/api/maintenance/rules",{cookie:f.cookie})).payload;
+  assert.equal((await request("/api/maintenance/rules",{method:"PUT",cookie:f.cookie,body:{rules:combinations,ruleVersion:current.ruleVersion,reason:"恢复类别比例测试数据"}})).res.statusCode,200);
 });
 
 test('original rule updates journal actual versions, preserve old accounting, reject stale saves and roll audit or qualification failure back',async()=>{
@@ -3601,14 +3621,15 @@ test('original rule updates journal actual versions, preserve old accounting, re
   assert.deepEqual(db.prepare('select subtask_id,policy_json from maintenance_nonroutine_assessments order by subtask_id').all(),frozenPolicies);
   const after=snapshot();assert.equal((await write(original,initial.ruleVersion)).res.statusCode,409);assert.deepEqual(snapshot(),after);
   const noChange=await write(changed,saved.payload.ruleVersion);assert.equal(noChange.res.statusCode,200);assert.equal(noChange.payload.ruleVersion.revision,saved.payload.ruleVersion.revision);
-  const legacy=await write(original,undefined);assert.equal(legacy.res.statusCode,200);const latest=(await request('/api/maintenance/rules/history',{cookie})).payload;assert.equal(latest.items[0].writeMode,'LEGACY_UNVERSIONED');assert.ok(latest.items[0].changes.some(row=>row.name==='主做+检验::主做'&&row.beforeValue===0.51));
+  const legacy=await write(original,undefined);assert.equal(legacy.res.statusCode,400);const latest=(await request('/api/maintenance/rules/history',{cookie})).payload;assert.equal(latest.items[0].writeMode,'VERSIONED');assert.ok(latest.items[0].changes.some(row=>row.name.endsWith('::主做+检验::主做')&&row.value===0.51));
+  assert.equal((await write(original,(await get()).ruleVersion,'恢复初值供故障注入')).res.statusCode,200);
   for(const table of ['maintenance_rule_change_history','audit_logs']){
    const before=snapshot(),drop=installFailureTrigger('fail_rule_journal',table,'insert',table==='audit_logs'?"new.action='maintenance_update_rules'":'1=1','injected rule version audit failure');
    try{assert.equal((await write(changed,(await get()).ruleVersion)).res.statusCode,500);assert.deepEqual(snapshot(),before);}finally{drop();}
   }
   const originalExec=db.exec,before=snapshot(),oldStatus=db.prepare('select status from users where id=?').get(actor.id).status;let injected=false;
   db.exec=sql=>{if(!injected&&/^begin immediate$/i.test(String(sql).trim())){injected=true;db.prepare("update users set status='inactive' where id=?").run(actor.id);}return originalExec(sql);};
-  try{const blocked=await write(changed,legacy.payload.ruleVersion);assert.equal(injected,true);assert.equal(blocked.res.statusCode,403,JSON.stringify(blocked.payload));assert.deepEqual(snapshot(),before);}finally{db.exec=originalExec;db.prepare('update users set status=? where id=?').run(oldStatus,actor.id);}
+  try{const blocked=await write(changed,(await get()).ruleVersion);assert.equal(injected,true);assert.equal(blocked.res.statusCode,403,JSON.stringify(blocked.payload));assert.deepEqual(snapshot(),before);}finally{db.exec=originalExec;db.prepare('update users set status=? where id=?').run(oldStatus,actor.id);}
   const worker=createMaintenanceTestAccount(db.prepare('select * from users where id=?').get(actor.id),{id:'rule-history-worker',name:'规则历史无权人员'}),workerLogin=await request('/api/login',{method:'POST',body:{username:worker.username,password:'muc2026'}});assert.equal((await request('/api/maintenance/rules/history',{cookie:String(workerLogin.res.headers['Set-Cookie']).split(';')[0]})).res.statusCode,403);
  }finally{const current=await get();assert.equal((await write(original,current.ruleVersion,'恢复隔离验收原配置')).res.statusCode,200);}
 });
@@ -4134,10 +4155,10 @@ test('aircraft matrix saves atomically, freezes reported hours and blocks unmatc
     const create = async aircraftType => (await request('/api/maintenance/flights', { method: 'POST', cookie, body: { date: '2026-10-06', flightNo: `MU-${aircraftType || 'EMPTY'}`, aircraftNo: 'B-AIRHOUR', aircraftType, workKind: '短停' } })).payload.flight;
     const flight = await create('320');
     const config = { ...initial.aircraftHours, groups: [...initial.aircraftHours.groups, { id: 'multi-model', name: '同工时组', codes: '32n 320 32N 325', enabled: true, hours: { 短停: 4, 航前: 2 } }] };
-    const save = (aircraftHours, fields = {}) => request('/api/maintenance/rules', { method: 'PUT', cookie, body: { rules: initial.rules, aircraftHours, reason: '机型规则验收', ...fields } });
+    const save = (aircraftHours, fields = {}) => request('/api/maintenance/rules', { method: 'PUT', cookie, body: { rules: initial.rules.filter(row=>row.rule_type!=='nonroutineCombinationRatio'), aircraftHours, reason: '机型规则验收', ...fields } });
     const legacyBefore = db.prepare("select * from maintenance_hour_rules where rule_type='workType' and name='短停'").get();
     for (const key of ['rule_type', 'ruleType']) {
-      const rejected = await save(config, { rules: [...initial.rules, { [key]: 'workType', name: '短停', value: 999 }] });
+      const rejected = await save(config, { rules: [...initial.rules.filter(row=>row.rule_type!=='nonroutineCombinationRatio'), { [key]: 'workType', name: '短停', value: 999 }] });
       assert.equal(rejected.res.statusCode, 400);
       assert.match(rejected.payload.error, /旧标准工时已停止维护/);
       assert.deepEqual(db.prepare("select * from maintenance_hour_rules where rule_type='workType' and name='短停'").get(), legacyBefore);
@@ -4815,25 +4836,26 @@ test('tow monetary retirement preserves legacy work, rejects new legacy bypasses
  const beforeStandards=db.prepare("select count(*) n from maintenance_standards").get().n,standardId='tow-transition-standard';
  try{
   delete process.env.MUC_TOW_STANDARD_ONLY_ENABLED;
-  const initial=await request('/api/maintenance/rules',{cookie:f.cookie}),oldRule=initial.payload.rules.find(row=>row.rule_type==='nonroutineCategoryHours'&&row.name==='拖机');assert.equal(initial.payload.towTransition.mode,'LEGACY');assert.deepEqual(initial.payload.categoryStrategies,{'工卡指令':'ROLE_COMBINATION','单项工作':'ROLE_COMBINATION','拖机':'EQUAL','三方附加':'EQUAL','试车':'EQUAL','其他':'UNDECIDED','人工除冰':'UNDECIDED','联合除冰':'UNDECIDED'});
-  assert.equal((await call('/api/maintenance/rules',{rules:initial.payload.rules},'PUT')).res.statusCode,200);
+  const initial=await request('/api/maintenance/rules',{cookie:f.cookie}),oldRule={rule_type:'nonroutineCategoryHours',name:'拖机',value:3};
+  assert.equal(initial.payload.towTransition,undefined);assert.equal(initial.payload.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
   const oldBody={title:'切换前原拖机',chapter:'09',category:'拖机',standardHours:3,reportExplanation:'原合法在途来源'};
-  const original=await call(`/api/maintenance/flights/${f.id}/subtasks`,oldBody);assert.equal(original.res.statusCode,201,JSON.stringify(original.payload));
+  const original=await call(`/api/maintenance/flights/${f.id}/subtasks`,oldBody);assert.equal(original.res.statusCode,409,JSON.stringify(original.payload));
+  const seeded='historical-tow-'+f.id,stamp0=new Date().toISOString();
+  db.prepare("insert into maintenance_subtasks(id,flight_id,card_no,title,content,category,standard_hours,priority,status,remark,created_by,updated_by,created_at,updated_at) values(?,?,?,?,?,'拖机',3,'普通','未派工','',?,?,?,?)").run(seeded,f.id,'09',oldBody.title,oldBody.reportExplanation,f.user.id,f.user.id,stamp0,stamp0);
   const oldTask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
   const otherBody={title:'切换前其他工作',chapter:'27',category:'单项工作',standardHours:1,reportExplanation:'原其他来源'};
   assert.equal((await call(`/api/maintenance/flights/${f.id}/subtasks`,otherBody)).res.statusCode,201);
   const otherTask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='单项工作'").get(f.id);
   const ruleSnapshot=()=>JSON.stringify(db.prepare('select * from maintenance_hour_rules order by id').all()),rulesBefore=ruleSnapshot();
   process.env.MUC_TOW_STANDARD_ONLY_ENABLED='1';delete process.env.MUC_NONROUTINE_MANUAL_ENABLED;
-  const notReady=(await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition;assert.equal(notReady.mode,'STANDARD_ONLY');assert.equal(notReady.ready,false);assert.equal(notReady.legacyAmountWritable,false);
+  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition,undefined);
   const ratio=initial.payload.rules.find(row=>row.rule_type==='roleRatio'&&row.name!=='放行');
   assert.equal((await call('/api/maintenance/rules',{rules:[{...ratio,value:0.9},{...oldRule,value:4}]},'PUT')).res.statusCode,409);assert.equal(ruleSnapshot(),rulesBefore);
   assert.equal((await call('/api/maintenance/rules',{rules:[{ruleType:' nonroutineCategoryHours ',name:' 拖机 ',value:oldRule.value}]},'PUT')).res.statusCode,409);assert.equal(ruleSnapshot(),rulesBefore);
   process.env.MUC_MAINTENANCE_V101='draft';for(const key of flags.slice(2))process.env[key]='1';
   const stamp='2026-01-01T00:00:00Z';db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'PUBLISHED',1,?,?,?)").run(standardId,f.user.id,stamp,stamp);
   db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values(?,?,1,'拖机','09','切换后标准拖机','标准拖机范围',1.2,'[\"A320\"]',0,'PUBLISHED','INCLUDE',?,?,?,?)").run(standardId+'-v1',standardId,stamp,f.user.id,stamp,stamp);
-  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition.ready,true);
-  assert.equal((await call('/api/maintenance/rules',{rules:initial.payload.rules.filter(row=>!(row.rule_type==='nonroutineCategoryHours'&&row.name==='拖机'))},'PUT')).res.statusCode,200);assert.deepEqual(db.prepare("select value from maintenance_hour_rules where rule_type='nonroutineCategoryHours' and name='拖机'").get().value,oldRule.value);
+  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
   const sourceBefore=JSON.stringify(db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id));
   assert.equal((await call(`/api/maintenance/flights/${f.id}/subtasks`,{...oldBody,title:'不得创建新旧拖机'})).res.statusCode,409);
   assert.equal((await call(`/api/maintenance/subtasks/${otherTask.id}`,{...otherBody,category:'拖机'},'PUT')).res.statusCode,409);assert.equal(JSON.stringify(db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id)),sourceBefore);
@@ -4850,7 +4872,7 @@ test('tow monetary retirement preserves legacy work, rejects new legacy bypasses
   assert.equal((await f.putReview({reason:'不能新增旧金额拖机',newSubtasks:[{...oldBody,assignments:[{personId:f.user.personId,role:'主做'}]}]})).res.statusCode,409);assert.deepEqual(db.prepare('select * from maintenance_hour_results where owner_id=? order by id').all(oldTask.id),oldHours);
   const g=await supplementalWorkFixture('MUTOWNEWSOURCE');db.prepare("update maintenance_flights set status='已派工',aircraft_type='A320' where id=?").run(g.id);
   const reportUrl=`/api/maintenance/flights/${g.id}/reports`,submitUrl=reportUrl+'/nonroutine',report=(await request(reportUrl,{cookie:g.cookie})).payload.report;
-  assert.equal(report.defaults.towTransition.mode,'STANDARD_ONLY');assert.equal(report.nonroutine.manualDraftSubmissionReady,true);
+  assert.equal(report.defaults.towTransition,undefined);assert.equal(report.nonroutine.manualDraftSubmissionReady,true);
   const items=[{clientId:'tow-new-standard',temporary:true,manualManaged:true,standardId,standardVersion:1,category:'拖机',chapter:'09',title:'切换后标准拖机',reportExplanation:'标准拖机范围',standardHours:1.2,entries:[{personId:g.user.personId,role:'主做'}]},
    {clientId:'tow-new-unlisted',temporary:true,manualManaged:true,standardId:'',category:'拖机',chapter:'09',title:'同ATA下尚未收录的独立拖机',reportExplanation:'全新独立施工范围',standardHours:2.3,entries:[{personId:g.user.personId,role:'主做'}]}];
   const submitted=await request(submitUrl,{method:'PUT',cookie:g.cookie,body:{mode:'submit',items,draftVersion:0,revision:report.nonroutine.revision}});assert.equal(submitted.res.statusCode,200,JSON.stringify(submitted.payload));
@@ -5696,7 +5718,7 @@ test('partial-scope review is redacted read-only and cannot erase hidden partici
  const read=await request(base+'/review',{cookie});assert.equal(read.res.statusCode,200,JSON.stringify(read.payload));assert.equal(read.payload.review.canEditEntireTree,false);assert.equal(read.payload.review.defaults,undefined);assert.ok(!JSON.stringify(read.payload.review).includes(rootId));assert.equal(read.payload.review.tasks[0].assignments.length,1);assert.equal(read.payload.review.tasks[0].assignments[0].personId,reviewer.personId);assert.equal((await request(base+'/review',{cookie:outsideCookie})).res.statusCode,404);
  const tables=['maintenance_flights','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_sortie_results','maintenance_report_source_journal','maintenance_logs'],facts=()=>JSON.stringify(tables.map(table=>db.prepare(`select * from ${table} where ${table==='maintenance_flights'?'id':'flight_id'}=? order by id`).all(made.id))),before=facts(),payload=tree=>({mode:'confirm',expectedUpdatedAt:tree.flight.updatedAt,routineElectronicSigned:false,nonroutineElectronicSigned:false,tasks:tree.tasks.map(task=>({ownerType:task.ownerType,ownerId:task.ownerId,assignments:task.assignments.map(row=>({personId:row.personId,role:row.role}))}))});
  assert.ok([403,404].includes((await request(base+'/review',{method:'PUT',cookie,body:payload(read.payload.review)})).res.statusCode));assert.equal(facts(),before);
- db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(reviewer.id);const full=await request(base+'/review',{cookie});assert.equal(full.res.statusCode,200);assert.equal(full.payload.review.canEditEntireTree,true);assert.ok(Number(full.payload.review.defaults.towStandardHours)>0);assert.deepEqual(Object.keys(full.payload.review.defaults),['towStandardHours']);assert.equal((await request('/api/maintenance/rules',{cookie})).res.statusCode,403,'review authority does not grant global rule viewing');assert.equal(full.payload.review.tasks[0].assignments.length,2);assert.equal((await request(base+'/review',{method:'PUT',cookie,body:payload(full.payload.review)})).res.statusCode,200);assert.equal((await call(base)).flight.status,'已确认');assert.equal(Number(db.prepare('select sum(hours) n from maintenance_hour_results where flight_id=?').get(made.id).n),5);assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(made.id).n),1);
+ db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(reviewer.id);const full=await request(base+'/review',{cookie});assert.equal(full.res.statusCode,200);assert.equal(full.payload.review.canEditEntireTree,true);assert.deepEqual(full.payload.review.defaults,{});assert.equal((await request('/api/maintenance/rules',{cookie})).res.statusCode,403,'review authority does not grant global rule viewing');assert.equal(full.payload.review.tasks[0].assignments.length,2);assert.equal((await request(base+'/review',{method:'PUT',cookie,body:payload(full.payload.review)})).res.statusCode,200);assert.equal((await call(base)).flight.status,'已确认');assert.equal(Number(db.prepare('select sum(hours) n from maintenance_hour_results where flight_id=?').get(made.id).n),5);assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(made.id).n),1);
 });
 
 test('release sorties stay unit-independent while nonroutine totals combine normal and review-posted channels',async()=>{
@@ -6196,7 +6218,7 @@ test('legacy pre-batch confirmed rows stay readable and untouched by current flo
 test('eight nonroutine categories keep the legacy four inputs and never leak into dispatch roles',async()=>{
   const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}}),rootCookie=String(login.res.headers['Set-Cookie']).split(';')[0],template=db.prepare("select * from users where id='54002010'").get(),personId=login.payload.user.personId,stamp=new Date().toISOString();
   const {NONROUTINE_CATEGORY_STRATEGIES}=await import('../maintenance-standards.mjs');
-  assert.deepEqual(Object.keys(NONROUTINE_CATEGORY_STRATEGIES),['工卡指令','单项工作','拖机','三方附加','试车','其他','人工除冰','联合除冰']);
+  assert.deepEqual(Object.keys(NONROUTINE_CATEGORY_STRATEGIES),['工卡指令','单项工作','拖机','三方附加','试车','人工除冰','联合除冰','其他']);
   assert.equal(NONROUTINE_CATEGORY_STRATEGIES['三方附加'],'EQUAL');assert.equal(NONROUTINE_CATEGORY_STRATEGIES['试车'],'EQUAL');
   assert.equal(NONROUTINE_CATEGORY_STRATEGIES['人工除冰'],'UNDECIDED');assert.equal(NONROUTINE_CATEGORY_STRATEGIES['联合除冰'],'UNDECIDED');
   const worker=createMaintenanceTestAccount(template,{id:'category-compat-worker',name:'类别兼容验收工人'}),peer=createMaintenanceTestAccount(template,{id:'category-compat-peer',name:'类别兼容验收同伴'});
@@ -6273,7 +6295,7 @@ test('finalization compares real policy content across category changes with rol
     const caseB=await openCase(flightB,itemB);
     const sealedB=await seat(caseB.id);
     const frozenB=JSON.parse(caseB.policy_json);
-    assert.equal(frozenB.strategy,'EQUAL');assert.ok(frozenB.roleCombinationSnapshot?.combinations['主做+检验'],'tow snapshot must carry the full combination bank');
+    assert.equal(frozenB.strategy,'EQUAL');assert.ok(frozenB.categoryPolicies?.['工卡指令']?.combinations['主做+检验'],'tow snapshot must carry the full combination bank');
     const decisionB={revision:sealedB.revision,decision:{category:'单项工作',chapter:'982',title:'策略比对拖机项',workScope:'拖机转单项策略比对',recognizedHours:3},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'检验'}],reason:'类别与角色核实后调整',admissionDecision:'PENDING'};
     const rejected=await request(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,{method:'POST',cookie:finalizerCookie,body:{...decisionB,roleVerificationReason:'试图改写报工角色'}});
     assert.equal(rejected.res.statusCode,400);
@@ -6282,7 +6304,7 @@ test('finalization compares real policy content across category changes with rol
     const previewB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/preview`,'POST',{...decisionB},finalizerCookie)).preview;
     assert.equal(previewB.policyChanged,true,'category switch must surface a real policy identity change');
     assert.equal(previewB.policy.strategy,'ROLE_COMBINATION');assert.equal(previewB.policy.combination,'主做');
-    assert.equal(previewB.policy.ratios['主做'],frozenB.roleCombinationSnapshot.combinations['主做']['主做'],'ratios must come from the frozen bank, not current config');
+    assert.equal(previewB.policy.ratios['主做'],frozenB.categoryPolicies['工卡指令'].combinations['主做']['主做'],'ratios must come from the frozen bank, not current config');
     assert.equal(previewB.rolesChanged,false);assert.equal(previewB.allocation.available,true);
     const sumRatios=Object.values(previewB.policy.ratios).reduce((s,v)=>s+v,0);assert.ok(Math.abs(sumRatios-1)<1e-8);
     const finalB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,'POST',{...decisionB,expectedPolicyToken:previewB.policyToken},finalizerCookie)).finalization;
@@ -6734,13 +6756,13 @@ test('finalization preview surfaces read-only config version drift while allocat
     const sealed=(await call(url,undefined,undefined,finalizerCookie)).review;
     const frozenPolicy=JSON.parse(reviewCase.policy_json),frozenRatios=frozenPolicy.combinations?.['主做+检验']||frozenPolicy.ratios;
     const decision={revision:sealed.revision,decision:{category:'单项工作',chapter:'999',title:item.title,workScope:item.reportExplanation,recognizedHours:2},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'检验'}],reason:'',admissionDecision:'PENDING'};
-    const ruleRow=db.prepare("select value,updated_at from maintenance_hour_rules where name='主做+检验::主做'").get();
+    const ruleRow=db.prepare("select value,updated_at from maintenance_hour_rules where name='单项工作::主做+检验::主做'").get();
     try{
       const preview0=(await call(url+'/preview','POST',decision,finalizerCookie)).preview;
       assert.equal(preview0.configDrift,false,'no rule change yet → no drift');
       assert.ok(preview0.allocation.available);
       // 模拟后台有权调比发布新版本（直接改规则行，仅测试用）
-      db.prepare("update maintenance_hour_rules set value=? where name='主做+检验::主做'").run(String(Number(ruleRow.value)+0.05));
+      db.prepare("update maintenance_hour_rules set value=? where name='单项工作::主做+检验::主做'").run(String(Number(ruleRow.value)+0.05));
       const preview1=(await call(url+'/preview','POST',decision,finalizerCookie)).preview;
       assert.equal(preview1.configDrift,true,'independent rule change must surface read-only drift');
       assert.equal(preview1.policyChanged,false,'drift hint must not alter policyChanged semantics');
@@ -6753,7 +6775,7 @@ test('finalization preview surfaces read-only config version drift while allocat
       assert.equal(rows.length,2);
       for(const row of rows)assert.ok(Math.abs(Number(row.hours)-2*frozenRatios[row.role])<1e-9,'posted hours must use frozen ratios, not the drifted current rule');
     } finally {
-      db.prepare("update maintenance_hour_rules set value=?,updated_at=? where name='主做+检验::主做'").run(ruleRow.value,ruleRow.updated_at);
+      db.prepare("update maintenance_hour_rules set value=?,updated_at=? where name='单项工作::主做+检验::主做'").run(ruleRow.value,ruleRow.updated_at);
     }
   } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
 });
