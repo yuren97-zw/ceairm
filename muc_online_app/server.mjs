@@ -5259,6 +5259,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
       status,
       remark: payload.remark
     };
+    if(selected)owner._nonroutinePolicy={allowedRoles:currentNonroutineRoles(payload.category,submission?.standard?.allocationRole)};
     const normalized = normalizeMaintenanceAssignments("subtask", owner, Array.isArray(raw?.assignments) ? raw.assignments : []);
     if (!normalized.length) throw maintenanceReviewError(`新增非例行 ${index + 1}：请至少选择一名人员`);
     const testRun=normalizeTestRunInput(raw,payload.category,new Map(allPeople('maintenance').filter(person=>personnelAccess.allows(user,'maintenance',person.id)).map(person=>[person.id,person])),{workDate:db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date,required:testRunSortiesEnabled()&&payload.category==='试车'});
@@ -7645,8 +7646,10 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
     const entries = normalizeMaintenanceReportEntries(raw.entries, (assessment?json(assessment.policy_json,{}).allowedRoles:null)||currentNonroutineRoles(category,submission?.standard?.allocationRole||selection?.standard?.allocationRole||(assessment?.source_kind==="STANDARD"?JSON.parse(assessment.standard_json).allocationRole:null)), { ownerType: "subtask", ownerId: item.id, standardHours, peopleById, source: raw.temporary ? "临时非例行报工" : "非例行报工" });
     if (validateComplete && !entries.length && !allowEmptyEntries) throw maintenanceDispatchError(`${itemLabel}尚未选择实际参与人员`);
     if (validateComplete && !pending && !submission && !selection) {
+      // A confirmed source is validated using its frozen policy, not the old manual category default.
+      const allocationOwner={...item,category,_nonroutineAssessment:assessment};
       for (const role of new Set(entries.map(entry => entry.role))) {
-        if (maintenanceRatioRuleForOwner("subtask", { category }, role, entries) === null) throw maintenanceDispatchError(`${itemLabel}的${role}缺少有效工时比例`);
+        if (maintenanceRatioRuleForOwner("subtask", allocationOwner, role, entries) === null) throw maintenanceDispatchError(`${itemLabel}的${role}缺少有效工时比例`);
       }
     }
     const oldRun=testRunSorties().get(item.id);
