@@ -132,6 +132,13 @@ const state = {
   maintenanceTab: "dispatch",
   maintenanceLeftStatuses: new Set(["未派工"]),
   maintenanceRightStatuses: new Set(["已派工"]),
+  maintenanceRightStatusUser: "",
+  maintenanceTaskListRequest: 0,
+  maintenanceTaskListApplied: 0,
+  maintenanceTaskListBase: 0,
+  maintenanceTaskListBasePending: 0,
+  maintenanceTaskListSession: 0,
+  maintenanceSyncRetry: null,
   maintenanceLocations: [],
   maintenanceLocationFormBackup: null,
   maintenanceLeftLocations: new Set(),
@@ -344,6 +351,7 @@ function showLoginPage(message = "") {
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;state.maintenanceCorrectionControllerUser=null;
   document.querySelector('[data-correction-workbench]')?.remove();
   resetHomeAttendanceSession();
+  invalidateMaintenanceList();
   state.user = emptyUser();
   setAppMode("locked");
   $("#loginPage").hidden = false;
@@ -430,7 +438,8 @@ async function submitChangePassword() {
     const saved = savedLogin();
     if (saved.username === state.user.username) localStorage.removeItem(LOGIN_STORAGE_KEY);
     $("#changePasswordDialog").close();
-    state.user = emptyUser();
+    invalidateMaintenanceList();
+  state.user = emptyUser();
     showLoginPage("密码已修改，请使用新密码重新登录。");
     $("#rememberPassword").checked = false;
     setLoginBusy(false, "密码已修改，请使用新密码登录。");
@@ -470,7 +479,8 @@ async function performLogin() {
     prefetchAttendanceModules();
     await navigate(ROUTES.dashboard);
   } catch (error) {
-    state.user = emptyUser();
+    invalidateMaintenanceList();
+  state.user = emptyUser();
     setAppMode("locked");
     $("#loginPage").hidden = false;
     $("#pager").hidden = true;
@@ -548,6 +558,7 @@ function positionOpenMenu(wrap) {
 
 async function handleAuthExpired(message = "登录状态已失效，请重新登录。") {
   clearMaintenanceReportAccessState('',false,false);
+  invalidateMaintenanceList();
   state.user = emptyUser();
   state.loadedData = new Set();
   state.activeSubpage = "infoListSubpage";
@@ -1223,6 +1234,32 @@ function maintenanceDispatchLoadLocations() {
   return !left.size || !right.size ? [] : [...new Set([...left,...right])];
 }
 
+function invalidateMaintenanceList() {
+  state.maintenanceTaskListSession++;
+  state.maintenanceTaskListApplied = ++state.maintenanceTaskListRequest;
+  state.maintenanceTaskListBase = state.maintenanceTaskListApplied;
+  state.maintenanceTaskListBasePending = 0;
+  state.maintenanceSyncVersion = 0;
+  state.maintenanceRightStatusUser = "";
+  clearTimeout(state.maintenanceSyncRetry);
+  state.maintenanceSyncRetry = null;
+}
+function ensureMaintenanceDispatchStatusDefaults() {
+  const userId = state.user?.id || "";
+  if (state.maintenanceRightStatusUser === userId) return;
+  state.maintenanceRightStatusUser = userId;
+  state.maintenanceRightStatuses = new Set(["已派工"]);
+  if (userId && hasRbac("maintenance.review.view")) state.maintenanceRightStatuses.add("待复核");
+}
+function maintenanceAcceptTaskList(request, userId, query, currentQuery, responseVersion) {
+  if (state.user?.id !== userId || query !== currentQuery || request < state.maintenanceTaskListApplied) return false;
+  const version = Number(responseVersion || 0);
+  if (version && version < Number(state.maintenanceSyncVersion || 0)) return false;
+  state.maintenanceTaskListApplied = request;
+  if (version) state.maintenanceSyncVersion = version;
+  return true;
+}
+
 const maintenanceService = {
   taskListQuery(cursor = "") {
     const scope = state.maintenanceTab === "execute" ? "execute" : "dispatch";
@@ -1313,26 +1350,35 @@ const maintenanceService = {
       return;
     }
     const query = this.taskListQuery().toString();
+    const request = ++state.maintenanceTaskListRequest;
+    state.maintenanceTaskListBasePending = request;
+    const tab = state.maintenanceTab;
     const userId = state.user.id;
-    const tasksData = await apiRequest(`/maintenance/flights?${query}`);
-    if (state.user?.id !== userId || query !== this.taskListQuery().toString()) return;
-    state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
-    state.maintenanceFlights = tasksData.flights || [];
-    state.maintenanceNextCursor = tasksData.nextCursor || "";
-    state.maintenanceSyncVersion = Number(tasksData.version || state.maintenanceSyncVersion || 0);
-    state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+    try {
+      const tasksData = await apiRequest(`/maintenance/flights?${query}`);
+      if (state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
+      state.maintenanceTaskListBase = request;
+      state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
+      state.maintenanceFlights = tasksData.flights || [];
+      state.maintenanceNextCursor = tasksData.nextCursor || "";
+      state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+    } finally {
+      if (state.maintenanceTaskListBasePending === request) state.maintenanceTaskListBasePending = 0;
+    }
   },
   async loadMore() {
-    if (!state.maintenanceNextCursor || !["dispatch", "execute"].includes(state.maintenanceTab)) return;
+    if (state.maintenanceTaskListBasePending || !state.maintenanceNextCursor || !["dispatch", "execute"].includes(state.maintenanceTab)) return;
+    const base = state.maintenanceTaskListBase;
     const query = this.taskListQuery(state.maintenanceNextCursor).toString();
+    const request = ++state.maintenanceTaskListRequest;
+    const tab = state.maintenanceTab;
     const userId = state.user.id;
     const tasksData = await apiRequest(`/maintenance/flights?${query}`);
-    if (state.user?.id !== userId || query !== this.taskListQuery(state.maintenanceNextCursor).toString()) return;
+    if (state.maintenanceTaskListBasePending || state.maintenanceTab !== tab || base !== state.maintenanceTaskListBase || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery(state.maintenanceNextCursor).toString(), tasksData.version)) return;
     state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
     const existing = new Set(state.maintenanceFlights.map(item => item.id));
     state.maintenanceFlights.push(...(tasksData.flights || []).filter(item => !existing.has(item.id)));
     state.maintenanceNextCursor = tasksData.nextCursor || "";
-    state.maintenanceSyncVersion = Number(tasksData.version || state.maintenanceSyncVersion || 0);
   },
   async importRows(rows) {
     return await apiRequest("/maintenance/flights/import", { method: "POST", body: { rows } });
@@ -4353,6 +4399,7 @@ function renderMaintenanceDispatch() {
       .toLowerCase()
       .includes(search);
   });
+  ensureMaintenanceDispatchStatusDefaults();
   const renderColumn = (side, selectedStatuses) => {
     const sortValue = side === "left" ? state.maintenanceLeftSort : state.maintenanceRightSort;
     const selectedLocations = side === 'left' ? state.maintenanceLeftLocations : state.maintenanceRightLocations;
@@ -7634,7 +7681,7 @@ function maintenanceHasOpenEditor() {
   return Boolean(state.maintenanceDispatchDraft || state.maintenanceReviewDraft || state.maintenanceArchiveDeleteDraft || state.maintenanceWorkReportDraft || state.maintenanceReleaseConfirmSubmitting || ["maintenanceUnifiedImportDialog", "maintenanceTaskDialog", "maintenanceDispatchDialog", "maintenanceReviewDialog", "maintenanceArchiveDeleteDialog", "maintenanceWorkReportDialog", "maintenanceReleaseConfirmDialog"].some(id => $( `#${id}` )?.open));
 }
 
-async function refreshMaintenanceFromSync(version = 0) {
+async function refreshMaintenanceFromSync(version = 0, retry = 0) {
   const nextVersion = Number(version || 0);
   // Home has its own snapshot version; loading the execution list must not consume its update.
   if ((state.activePage === "homePage" || state.homeMaintenanceState)
@@ -7642,7 +7689,6 @@ async function refreshMaintenanceFromSync(version = 0) {
     homeDataService.loadMaintenance(true).catch(() => {});
   }
   if (nextVersion && nextVersion <= Number(state.maintenanceSyncVersion || 0)) return;
-  if (nextVersion) state.maintenanceSyncVersion = nextVersion;
   if (typeof handoverUi !== "undefined" && handoverActive() && ((handoverUi.view.mode === "detail" && handoverUi.detail?.handover?.id) || (handoverUi.view.mode === "list" && handoverUi.tab === "create" && handoverUi.editor && !handoverUi.editor.needsInit))) {
     refreshHandoverView();
   }
@@ -7657,16 +7703,37 @@ async function refreshMaintenanceFromSync(version = 0) {
     return;
   }
   state.maintenanceRefreshPending = false;
-  await refreshMaintenance();
+  const userId = state.user?.id;
+  const tab = state.maintenanceTab;
+  try {
+    await refreshMaintenance();
+    if (state.user?.id === userId && state.maintenanceTab === tab && !["dispatch", "execute"].includes(tab)) {
+      state.maintenanceSyncVersion = Math.max(nextVersion, state.maintenanceSyncVersion || 0);
+    }
+  } catch (error) {
+    state.maintenanceRefreshPending = true;
+    if (retry < 3 && !state.maintenanceSyncRetry) {
+      const session = state.maintenanceTaskListSession;
+      state.maintenanceSyncRetry = setTimeout(() => {
+        state.maintenanceSyncRetry = null;
+        if (state.maintenanceTaskListSession === session && state.user?.id === userId && state.activePage === "maintenancePage" && state.maintenanceTab === tab) {
+          refreshMaintenanceFromSync(nextVersion, retry + 1).catch(() => {});
+        }
+      }, 500 * (2 ** retry));
+    }
+    throw error;
+  }
 }
 
 function flushMaintenancePendingRefresh() {
   if (!state.maintenanceRefreshPending || maintenanceHasOpenEditor()) return;
   state.maintenanceRefreshPending = false;
-  refreshMaintenance().catch(() => {});
+  refreshMaintenance().catch(() => { state.maintenanceRefreshPending = true; });
 }
 
 function stopMaintenanceSync() {
+  clearTimeout(state.maintenanceSyncRetry);
+  state.maintenanceSyncRetry = null;
   if (state.maintenanceSyncTimer) clearInterval(state.maintenanceSyncTimer);
   state.maintenanceSyncTimer = null;
   if (state.maintenanceReconnectTimer) clearTimeout(state.maintenanceReconnectTimer);
@@ -9915,6 +9982,9 @@ document.addEventListener("click", async event => {
       if(state.maintenanceReviewController.hasUnsaved()&&!confirm('切换模块会放弃尚未提交的内容，是否继续？'))return;
     }
     if (maintenanceTab.dataset.maintTab !== state.maintenanceTab) {
+      state.maintenanceFlights = [];
+      state.maintenanceNextCursor = "";
+      state.maintenanceDispatchCounts = null;
       clearTimeout(state.maintenanceDispatchClickTimer);
       state.maintenanceDispatchClickTimer = null;
       state.maintenanceDispatchOpenFlightId = "";
@@ -9924,7 +9994,11 @@ document.addEventListener("click", async event => {
       state.maintenanceFeedbackOpenId = "";
     }
     state.maintenanceTab = maintenanceTab.dataset.maintTab;
-    refreshMaintenance();
+    if (state.maintenanceTab === "dispatch") {
+      ensureMaintenanceDispatchStatusDefaults();
+      renderMaintenance();
+    }
+    refreshMaintenance().catch(error => alert(`刷新维修页面失败：${error.message}`));
     return;
   }
   const maintenanceReportView = event.target.closest("[data-maint-report-view]");
@@ -10679,6 +10753,7 @@ async function performLogout() {
   stopMaintenanceSync();
   stopInfoSync();infoRealtime.cursor='';infoRealtime.newIds.clear();
   await authService.logout();
+  invalidateMaintenanceList();
   state.user = emptyUser();
   state.loadedData = new Set();
   await navigate(ROUTES.login, { replace: true });
