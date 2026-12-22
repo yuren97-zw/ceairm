@@ -5,13 +5,13 @@ import {publicationFixture} from './fixtures/maintenance-standard-publication.mj
 import {createNonroutineReview} from '../nonroutine-review.mjs';
 import {createNonroutineFinalization} from '../nonroutine-finalization.mjs';
 import {createWorkStandardIntake} from '../maintenance-work-standard-intake.mjs';
-function fixture(t){
-  const f=publicationFixture(t),rounds=createNonroutineReview(f.common),policy={strategy:'ROLE_COMBINATION',category:'单项工作',ratios:{主做:1},valid:true,version:'frozen-work-policy'},participants=[{personId:'actual-worker',role:'主做'}];
-  const id=rounds.create({flightId:'original-flight',subtaskId:'original-task',reportBatchId:'original-batch',applicationRevision:1,applicantId:f.admin.id,snapshot:{category:'单项工作',chapter:'29',title:'施工认定转标准',workScope:'原施工范围',requestedHours:2},participants,policySnapshot:policy});
+function fixture(t,allocationRole=null){
+  const f=publicationFixture(t),rounds=createNonroutineReview(f.common),policy=allocationRole?{strategy:'EQUAL',category:'拖机',allowedRoles:[allocationRole],version:'frozen-work-policy'}:{strategy:'ROLE_COMBINATION',category:'单项工作',ratios:{主做:1},valid:true,version:'frozen-work-policy'},participants=[{personId:'actual-worker',role:allocationRole||'主做'}];
+  const id=rounds.create({flightId:'original-flight',subtaskId:'original-task',reportBatchId:'original-batch',applicationRevision:1,applicantId:f.admin.id,snapshot:{category:policy.category,...(allocationRole?{allocationRole}:{}),chapter:'29',title:'施工认定转标准',workScope:'原施工范围',requestedHours:2},participants,policySnapshot:policy});
   f.db.prepare("insert into maintenance_nonroutine_review_channels(id,case_id,subtask_id,state,created_at,updated_at) values('original-channel',?,'original-task','WAITING_REVIEW','t','t')").run(id);
   for(const [index,user] of f.members.entries())rounds.submitOpinion(id,{revision:0,hours:0,basis:'PRIVATE-WORK-STANDARD-CANARY'},user);
   let posted=0;const finalization=createNonroutineFinalization({...f.common,capturePolicy:()=>policy,post(){posted++;return {state:'NEEDS_ATTENTION',detail:{code:'PERIOD_STATUS_UNKNOWN'}};}});
-  const final=finalization.finalize(id,{revision:2,decision:{category:'单项工作',chapter:'29',title:'施工认定转标准',workScope:'原施工范围',recognizedHours:0},participantsVerified:true,participants,reason:'独立零认定',roleVerificationReason:'',admissionDecision:'PENDING'},f.finalizer);
+  const final=finalization.finalize(id,{revision:2,decision:{category:policy.category,chapter:'29',title:'施工认定转标准',workScope:'原施工范围',recognizedHours:0},participantsVerified:true,participants,reason:'独立零认定',roleVerificationReason:'',admissionDecision:'PENDING'},f.finalizer);
   const intake=createWorkStandardIntake({...f.common,publicationView:(std,version,user)=>f.service.view(std,version,user)}),payload={finalId:final.id,clientId:'work-intake-client',reason:'明确施工认定作为新标准候选',aircraftCodes:['A320'],genericAircraft:false};
   const workTables=['maintenance_nonroutine_review_cases','maintenance_nonroutine_review_seats','maintenance_nonroutine_review_opinions','maintenance_nonroutine_review_opinion_history','maintenance_nonroutine_review_channels','maintenance_nonroutine_review_finals','maintenance_nonroutine_review_events','maintenance_nonroutine_review_outbox'];
   const facts=()=>workTables.map(table=>JSON.stringify(f.db.prepare(`select * from ${table}`).all()));
@@ -46,4 +46,17 @@ test('tampered original work final or changed candidate fields cannot be admitte
   const f=fixture(t),created=f.intake.intake(f.workId,f.payload,f.publisher),std=created.result.standard.id,version=created.result.version.id;
   f.db.prepare('update maintenance_standard_versions set standard_hours=1 where id=?').run(version);assert.throws(()=>f.service.view(std,version,f.publisher),{status:409});f.db.prepare('update maintenance_standard_versions set standard_hours=0 where id=?').run(version);
   f.db.prepare('update maintenance_nonroutine_review_finals set reason=? where id=?').run('外部改写',f.workFinal.id);assert.throws(()=>f.service.view(std,version,f.publisher),{status:409});
+});
+
+test('single-role work recognition locks the requested role through intake, publication and exact standard reference',t=>{
+ const f=fixture(t,'检验');
+ assert.equal(f.workFinal.decision.allocationRole,'检验');
+ const created=f.intake.intake(f.workId,f.payload,f.publisher),versionId=created.result.version.id,standardId=created.result.standard.id;
+ assert.equal(created.result.source.decision.allocationRole,'检验');
+ assert.equal(f.db.prepare('select allocation_role from maintenance_standard_versions where id=?').get(versionId).allocation_role,'检验');
+ const a=f.service.admit(standardId,{revision:1,versionId,decision:'INCLUDE',reason:'已核认定分配',clientId:'role-source-admit'},f.publisher);
+ const request={revision:2,versionId,admissionId:a.result.admission.id,effectiveAt:'IMMEDIATE',reason:'核对适用性',clientId:'role-source-publish'};
+ f.service.publish(standardId,request,f.publisher);
+ assert.equal(f.catalog.match({standardId,standardVersion:1},'A320').standard.allocationRole,'检验');
+ assert.equal(f.service.publish(standardId,request,f.publisher).replayed,true);
 });

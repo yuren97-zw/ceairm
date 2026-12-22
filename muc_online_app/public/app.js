@@ -4553,7 +4553,7 @@ function renderMaintenanceCategoryStrategies() {
   const strategies=state.maintenanceCategoryStrategies;
   if(!strategies||Object.keys(strategies).length!==8)return '<section class="status-line" role="status">新标准流程的类别策略尚未读取，请刷新核对；不自动补用默认策略。</section>';
   const labels={ROLE_COMBINATION:'角色组合分配',EQUAL:'有效参与人均分',UNDECIDED:'待业务确定'};
-  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>工卡指令、单项工作各用一套独立比例；工时平均分配只选一种工种，实际人员均分；试车辅助均分、试车架次另计。其余类别仅保留历史及已有在途。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'使用本类别独立的 7 个工种组合；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
+  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>工卡指令、单项工作各用一套独立比例；工时平均分配只选一种工种，实际人员均分；试车辅助均分、试车架次另计。其余类别仅保留历史及已有在途。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'使用本类别独立的 7 个工种组合；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?(category==='试车'?'试车辅助人员均分工时；实际试车人员独立记录架次，不参与辅助工时。':category==='拖机'?'仅选定一种工种，由实际参与人员均分有效标准或终审工时。':'保留历史及在途的有效参与人均分。'):'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
 }
 
 function renderMaintenanceHours() {
@@ -8047,7 +8047,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
                 if(!isCurrent())return false;
                 body.innerHTML=maintenanceSubtaskFormHtml(flight,{selectionId:selected.selectionId,cardNo:selected.chapter,
                   title:selected.title,category:selected.category,allocationRole:selected.allocationRole??selected.standard?.allocationRole,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
-                  selectedRequestedHours:selected.requestedHours},hours,true);
+                  selectedRequestedHours:selected.requestedHours},true);
                 return true;
               }
             });
@@ -8375,6 +8375,10 @@ function initializeMaintenanceWorkSelections(contexts) {
 async function openMaintenanceWorkReportDialog(flightId, reportType = "routine") {
   ensureMaintenanceDialogs();
   const { report } = await maintenanceService.getReports(flightId);
+  if (["nonroutine","nonroutine-create"].includes(reportType)&&["待复核","已确认"].includes(report.flight?.status)){
+    await refreshMaintenance().catch(()=>{});
+    throw new Error("该维修机会已进入复核或归档；遗漏的非例行工作请由有权复核人员补录。");
+  }
   if (!report.canSubmit || (reportType === "routine" && report.canRoutine === false)) throw new Error("当前账号不是该维修机会的可报工参与人");
   const contexts = [];
   if (reportType === "routine") {
@@ -8484,6 +8488,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   const current=state.maintenanceWorkReportDraft;
   const parent=$('#maintenanceWorkReportDialog');
   if(current?.report.nonroutine.sourceSelectionRequired&&add){
+    if(["待复核","已确认"].includes(current.report.flight?.status)){current.message="该维修机会已进入复核或归档，请由有权复核人员补录。";renderMaintenanceWorkReportDialog();return;}
     if(current.busy||!hasRbac('maintenance.standard.view')||!hasRbac('maintenance.nonroutine.create.own'))return;
     current.busy=true;
     current.loadingStandard=true;

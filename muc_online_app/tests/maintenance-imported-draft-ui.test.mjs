@@ -10,6 +10,7 @@ function renderer(raw, { standardView = true } = {}) {
   const context = vm.createContext({
     state, Map, Set, Date, Math, syncMaintenancePickerNames() {},
     $: () => body,
+    activeNonroutineCategories:["工卡指令","单项工作","拖机","试车"],
     subtaskCategories: ["工卡指令", "单项工作", "拖机", "其他"],
     maintenanceSubtaskRoles: () => ["主做", "检验", "辅助"],
     hasRbac: code => code !== 'maintenance.standard.view' || standardView,
@@ -93,10 +94,10 @@ test("enabled imported submission includes existing formal work but shared-draft
   assert.equal(saved.payload.version,3);
 });
 
-test('manual source editor preserves missing inputs, uses all eight categories and sends explicit source references',()=>{
+test('manual source editor preserves missing inputs, offers four active categories and preserves its existing reserved category and sends explicit source references',()=>{
   const h=renderer({clientId:'manual-case',manualManaged:true,sourceKind:'MANUAL',title:'<手工申请>',category:'三方附加',standardHours:''});
   h.context.state.maintenanceWorkReportDraft.report.nonroutine.manualDraftSubmissionReady=true;h.context.renderMaintenanceWorkReportDialog();
-  assert.match(h.html,/未收录 · 手工草稿/);assert.ok(!h.html.includes('Excel预录入'));assert.match(h.html,/data-maint-work-standard/);assert.match(h.html,/人工除冰/);assert.match(h.html,/&lt;手工申请>/);
+  assert.match(h.html,/未收录 · 手工草稿/);assert.ok(!h.html.includes('Excel预录入'));assert.match(h.html,/data-maint-work-standard/);assert.doesNotMatch(h.html,/人工除冰/);assert.match(h.html,/三方附加/);assert.match(h.html,/&lt;手工申请>/);
   const payload=h.context.maintenanceNonroutinePayload({preserveIncomplete:true})[0];assert.equal(payload.category,'三方附加');assert.equal(payload.standardHours,'');assert.equal(payload.manualManaged,true);assert.equal(payload.standardId,'');assert.equal(payload.standardVersion,null);
 });
 test('manual referenced standard zero is readonly and a disabled manual rollout cannot submit it as old legacy work',()=>{
