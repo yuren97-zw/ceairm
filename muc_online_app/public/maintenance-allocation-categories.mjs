@@ -24,3 +24,12 @@ export function nonroutineRolesForCategory(category,singleRole,{testRunSorties=f
  if(category===SINGLE_ROLE_CATEGORY)return [normalizeSingleRole(category,singleRole)];
  return NONROUTINE_ROLES;
 }
+
+export function assertManagedSingleRoleSource(category,{existingCategory=null,managed=false}={}){
+ if(normalizeNonroutineCategory(category)===SINGLE_ROLE_CATEGORY&&!managed&&normalizeNonroutineCategory(existingCategory)!==SINGLE_ROLE_CATEGORY)
+  throw Object.assign(Error('新均分工作请从标准库选择适用项目，或新增未收录工作进入评议；不能直接填写工时'),{status:409});
+}
+export function rejectRetiredTowAmount(rows){
+ if(rows.some(row=>String(row?.rule_type||row?.ruleType||'').trim()==='nonroutineCategoryHours'))
+  throw Object.assign(Error('旧默认金额入口已停用，请使用非例行工作库'),{status:409});
+}

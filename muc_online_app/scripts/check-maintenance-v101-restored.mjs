@@ -90,14 +90,18 @@ try{
     for(const row of auditBefore)assert.equal(auditById.get(row.id)?.value,row.value,'Fixture startup must preserve every original audit');
     const oldAuditIds=new Set(auditBefore.map(row=>row.id)),startupAudits=auditAfter.filter(row=>!oldAuditIds.has(row.id));
     for(const row of startupAudits){assert.equal(row.action,'coordinator_transition');const detail=JSON.parse(row.detail);assert.equal(detail.gateRuleVersion,'legacy-report-gates-v1');assert.equal(detail.actorQualification,null);assert.ok(detail.predicates.every(item=>typeof item.satisfied==='boolean'));}
-    const allowed=['maintenance_assignments','maintenance_flights','maintenance_subtasks','maintenance_hour_results','maintenance_report_draft_versions',...(startupAudits.length?['maintenance_logs']:[])];
+    const allowed=['maintenance_assignments','maintenance_flights','maintenance_subtasks','maintenance_hour_results','maintenance_report_draft_versions','maintenance_hour_rules',...(startupAudits.length?['maintenance_logs']:[])];
     assert.ok(changed.every(name=>allowed.includes(name)),'Unexpected fixture startup mutation');
     console.log(JSON.stringify({fixturePrepared:true,legacyCompatibilityTablesChanged:changed,v101FrozenFactsUnchanged:true,monetaryFactsUnchanged:true,originalAuditsUnchanged:true,startupCoordinatorAudits:startupAudits.length}));
   }else{
   assert.deepEqual(await postgresFingerprint(client,{businessOnly:true}),before,'Restored startup must preserve maintenance business facts');
   const towLogin=await request('/api/login',{username:'54002010',password:'muc2026'});assert.equal(towLogin.res.statusCode,200);const towCookie=String(towLogin.res.headers['Set-Cookie']||towLogin.res.headers['set-cookie']).split(';')[0];
-  const previousTow=process.env.MUC_TOW_STANDARD_ONLY_ENABLED;process.env.MUC_TOW_STANDARD_ONLY_ENABLED='1';
-  try{const rules=await request('/api/maintenance/rules',{},towCookie,'GET');assert.equal(rules.res.statusCode,200);assert.equal(rules.payload.towTransition.mode,'STANDARD_ONLY');const legacy=rules.payload.rules.find(row=>row.rule_type==='nonroutineCategoryHours'&&row.name==='拖机');assert.ok(legacy);const rejected=await request('/api/maintenance/rules',{rules:[legacy]},towCookie,'PUT');assert.equal(rejected.res.statusCode,409,JSON.stringify(rejected.payload));}finally{if(previousTow===undefined)delete process.env.MUC_TOW_STANDARD_ONLY_ENABLED;else process.env.MUC_TOW_STANDARD_ONLY_ENABLED=previousTow;}
+  const rules=await request('/api/maintenance/rules',{},towCookie,'GET');
+  assert.equal(rules.res.statusCode,200);assert.equal(rules.payload.towTransition,undefined);
+  assert.ok(!rules.payload.rules.some(row=>row.rule_type==='nonroutineCategoryHours'));
+  assert.equal(Number(db.prepare("select count(*) as n from maintenance_hour_rules where rule_type='nonroutineCategoryHours'").get().n),0);
+  const rejected=await request('/api/maintenance/rules',{rules:[{ruleType:'nonroutineCategoryHours',name:'拖机',value:3}]},towCookie,'PUT');
+  assert.equal(rejected.res.statusCode,409,JSON.stringify(rejected.payload));
   let extensionRegistrationsRetried=0;
   const registrations=db.prepare("select i.*,l.detail,u.username from maintenance_module_instances i join maintenance_logs l on l.owner_id=i.id and l.action='register_nonsettlement_module' join users u on u.id=l.user_id where i.module_code like 'extension_%'").all();
   assert.ok(registrations.length);

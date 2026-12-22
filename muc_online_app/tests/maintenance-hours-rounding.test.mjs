@@ -15,7 +15,7 @@ const context = vm.createContext({
   json: (value,fallback)=>value ? JSON.parse(value) : fallback,
   maintenanceNonroutineAssessment: ()=>null,
   maintenanceNonroutineEffectivePolicy: ()=>null,
-  maintenanceRatioRuleForOwner: (_type,owner,role)=>owner._nonroutinePolicy?.ratios?.[role] ?? null,
+  maintenanceRatioRuleForOwner: (_type,owner,role)=>owner._nonroutinePolicy?.ratios?.[role] ?? owner.ratios?.[role] ?? null,
 });
 const start = source.indexOf('function maintenanceCalculatedHours(');
 vm.runInContext(source.slice(start, source.indexOf('\n}\n', start) + 2), context);
@@ -81,6 +81,9 @@ test('new equal policy counts a person once across roles and leaves unknown or p
   }
   assert.equal(calculate(rows,{baseHours:null},'subtask').size,0);
   assert.equal(calculate(rows,{baseHours:2,_nonroutinePolicy:{strategy:'UNDECIDED'}},'subtask').size,0);
+  assert.equal(calculate(rows,{baseHours:2,_nonroutinePolicy:{allowedRoles:['主做']}},'subtask').size,0);
+  assert.equal(calculate(rows,{baseHours:2,ratios:{主做:0,检验:0}},'subtask').size,0);
+  assert.equal(calculate(rows,{baseHours:2,_nonroutinePolicy:{strategy:'EQUAL',allowedRoles:['检验']}},'subtask').size,0);
   assert.equal(calculate(rows,{baseHours:2,_nonroutinePolicy:{strategy:'ROLE_COMBINATION',valid:true,ratios:{主做:0.3,检验:null}}},'subtask').size,0);
 });
 

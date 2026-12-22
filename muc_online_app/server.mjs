@@ -19,7 +19,7 @@ import {readMaintenanceWorkflowAudit} from './maintenance-workflow-audit.mjs';
 import {createNonroutineReviewCancellation} from './nonroutine-source-cancellation.mjs';
 import {createMaintenanceExtensionModules} from './maintenance-extension-modules.mjs';
 import {resolveManualUnlistedSubmissionMatch} from './maintenance-manual-sources.mjs';
-import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
+import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,SINGLE_ROLE_CATEGORY,nonroutineRolesForCategory,normalizeNonroutineCategory,assertManagedSingleRoleSource,rejectRetiredTowAmount} from './public/maintenance-allocation-categories.mjs';
 import {readNonroutineSourceFacts,saveNonroutineSourceBaseline,snapshotNonroutineSourceFacts,recordNonroutineSourceFactsChanges,approvedNonroutineSourceFacts} from './nonroutine-source-facts.mjs';
 import {frozenNonroutineFinalPolicy} from './nonroutine-frozen-policy.mjs';
 import {createTestRunSorties, normalizeTestRunInput} from './maintenance-test-run-sorties.mjs';
@@ -1546,12 +1546,6 @@ function currentNonroutineRoles(category,singleRole){
  return nonroutineRolesForCategory(category,singleRole,{testRunSorties:process.env.MUC_TEST_RUN_SORTIES_ENABLED==="1"});
 }
 function maintenanceRulesEnvelope(){const rules=maintenanceRulesResponse();return {rules,ruleVersion:maintenanceRuleHistory().state(),aircraftHours:maintenanceAircraftConfig(),categoryStrategies:NONROUTINE_CATEGORY_STRATEGIES};}
-function assertMaintenanceLegacyTowCreation(category,{existingCategory=null,managed=false}={}){
- if(category===SINGLE_ROLE_CATEGORY&&!managed&&existingCategory!==SINGLE_ROLE_CATEGORY)throw maintenanceReviewError('新均分工作请从标准库选择适用项目，或新增未收录工作进入评议；不能直接填写工时',409);
-}
-function rejectRetiredTowRule(rows){
- if(rows.some(row=>String(row?.rule_type||row?.ruleType||'').trim()==='nonroutineCategoryHours'))throw maintenanceReviewError('旧默认金额入口已停用，请使用非例行工作库',409);
-}
 const maintenanceNonroutineRoleOrder = ["主做", "检验", "辅助"];
 const maintenanceNonroutineCombinations = [
   ["主做", "检验", "辅助"], ["主做", "检验"], ["主做", "辅助"],
@@ -5274,7 +5268,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
     if(seen.has(source.clientId))throw maintenanceReviewError('同一补录来源标识在本次请求中重复，请核对原项',409);seen.add(source.clientId);
     if(source.replayed)return {owner,payload,normalized,source,replayed:true};
     if(selected?.row.subtask_id)throw maintenanceReviewError('所选来源已用于其他补录',409);
-    assertMaintenanceLegacyTowCreation(payload.category,{managed:Boolean(selected)});
+    assertManagedSingleRoleSource(payload.category,{managed:Boolean(selected)});
     for (const item of selected ? [] : normalized) {
       if (maintenanceRatioRuleForOwner("subtask", owner, item.role, normalized) === null) throw maintenanceReviewError(`新增非例行 ${index + 1}：${item.role}缺少有效工时比例`);
     }
@@ -6879,7 +6873,7 @@ function registerReviewedBatch(flight,actor,{items,entryPoint,confirmedDuplicate
 }
 
 function insertMaintenanceSubtask(flightId, payload, user, selection = null, deferRefresh = false) {
-  assertMaintenanceLegacyTowCreation(payload.category,{managed:!!selection});
+  assertManagedSingleRoleSource(payload.category,{managed:!!selection});
   const flight = db.prepare("select * from maintenance_flights where id=?").get(flightId);
   if (!flight) return null;
   const id = randomId("mtns");
@@ -6896,7 +6890,7 @@ function insertMaintenanceSubtask(flightId, payload, user, selection = null, def
 function updateMaintenanceSubtask(id, payload, user) {
   const existing = db.prepare("select * from maintenance_subtasks where id=?").get(id);
   if (!existing) return null;
-  assertMaintenanceLegacyTowCreation(payload.category,{existingCategory:existing.category});
+  assertManagedSingleRoleSource(payload.category,{existingCategory:existing.category});
   if(existing.category===SINGLE_ROLE_CATEGORY && (payload.category!==existing.category||Number(payload.standardHours)!==Number(existing.standard_hours)))throw maintenanceReviewError("既有均分项目保留原类别与工时，不能通过旧入口改写",409);
   db.prepare(`update maintenance_subtasks set card_no=?,title=?,content=?,category=?,standard_hours=?,priority=?,status=?,remark=?,updated_by=?,updated_at=? where id=?`)
     .run(payload.cardNo, payload.title, payload.content, payload.category, payload.standardHours, payload.priority, existing.status, payload.remark ?? existing.remark, user.id, now(), id);
@@ -7130,7 +7124,7 @@ function prepareMaintenanceFlightImport(rows, manager, options = {}) {
       const invalid = maintenanceFlightValidationError(payload) || maintenanceFlightImportCompositionError(payload);
       if (invalid) throw new Error(invalid);
       const subPayload = maintenanceSubtaskPayload(raw);
-      if (subPayload.title || subPayload.cardNo || subPayload.content) assertMaintenanceLegacyTowCreation(subPayload.category);
+      if (subPayload.title || subPayload.cardNo || subPayload.content) assertManagedSingleRoleSource(subPayload.category);
       const arrival = flightImportLeg(payload.flightNo), departure = flightImportLeg(payload.departureFlightNo);
       const preflight = flightImportPreflight(payload.workKind);
       const scope = JSON.stringify([payload.date, payload.location.id]);
@@ -7633,7 +7627,7 @@ function normalizeNonroutineReportItems(flightId, rawItems, user, {
       const standard = JSON.parse(assessment.standard_json);
       if (category!==standard.category || chapter!==standard.chapter || title!==standard.title || reportExplanation!==standard.workScope || parsedStandardHours!==standard.standardHours) throw maintenanceReviewError("已提报的标准五项已锁定，不能在报工确认中改写",409);
     }
-    assertMaintenanceLegacyTowCreation(category,{existingCategory:item?.category,managed:Boolean(submission||assessment||selection)});
+    assertManagedSingleRoleSource(category,{existingCategory:item?.category,managed:Boolean(submission||assessment||selection)});
     if(item?.category===SINGLE_ROLE_CATEGORY&&!submission&&!assessment&&!selection&&(category!==item.category||Number(standardHours)!==Number(item.standard_hours)))throw maintenanceReviewError("既有均分项目不能用原报工入口重写工时或类别",409);
     if (!item) {
       if (!createTemporary || !raw.temporary) throw maintenanceDispatchError("非例行项目已变化，请刷新后重试");
@@ -11054,7 +11048,7 @@ async function routeRequestMain(req, res) {
       if (!hasRbac(manager, "maintenance.rules.manage")) return send(res, 403, { error: "当前账号没有工时规则维护权限" });
       const p = await bodyJson(req);
       const rows = Array.isArray(p.rules) ? p.rules : [];
-      rejectRetiredTowRule(rows);
+      rejectRetiredTowAmount(rows);
       if (rows.some(row => String(row.rule_type || row.ruleType || "").trim() === "workType")) {
         throw maintenanceDispatchError("旧标准工时已停止维护，请使用机型组配置。未保存任何修改。");
       }
@@ -13437,7 +13431,7 @@ async function routeRequestMaintenance(req, res) {
         if (!["普通", "重要", "紧急"].includes(priority)) throw maintenanceReviewError(`第 ${rowNumber} 行优先级无效`);
         const flight = maintenanceAdditionalWorkTarget({ date, flightNo, departureFlightNo, aircraftNo, workKind, location }, manager, rowNumber);
         const subtask = maintenanceSubtaskPayload({ ...raw, chapter, category, title, standardHours, priority, status: "未派工" });
-        assertMaintenanceLegacyTowCreation(subtask.category);
+        assertManagedSingleRoleSource(subtask.category);
         const key=JSON.stringify([flight.id,subtask.cardNo,subtask.title,subtask.category]);
         const existing=db.prepare('select standard_hours from maintenance_subtasks where flight_id=? and trim(card_no)=? and trim(title)=? and trim(category)=?').all(flight.id,subtask.cardNo,subtask.title,subtask.category);
         if(existing.some(item=>Math.abs(Number(item.standard_hours)-subtask.standardHours)>1e-8) || seen.has(key) && Math.abs(seen.get(key)-subtask.standardHours)>1e-8) {
@@ -13638,7 +13632,7 @@ async function routeRequestMaintenance(req, res) {
       const editInput=await bodyJson(req);
       const editPayload=maintenanceSubtaskPayload(editInput);
       if (editInput.remark === undefined && editInput["备注"] === undefined) delete editPayload.remark;
-      assertMaintenanceLegacyTowCreation(editPayload.category,{existingCategory:existing.category});
+      assertManagedSingleRoleSource(editPayload.category,{existingCategory:existing.category});
       const flight=maintenanceTransaction(()=>{
         const current=maintenanceCurrentMutationActor(manager,existing.flight_id),latest=db.prepare('select * from maintenance_subtasks where id=?').get(subtaskId);
         if(!latest||latest.flight_id!==existing.flight_id)throw maintenanceReviewError('原工作已变化，请刷新后重试',409);
@@ -13648,7 +13642,7 @@ async function routeRequestMaintenance(req, res) {
           assertMaintenanceLockedDefinition(editInput,latest);
           Object.assign(editPayload,{cardNo:latest.card_no,title:latest.title,category:latest.category,content:latest.content,standardHours:latest.standard_hours});
         }
-        assertMaintenanceLegacyTowCreation(editPayload.category,{existingCategory:latest.category});
+        assertManagedSingleRoleSource(editPayload.category,{existingCategory:latest.category});
         assertMaintenanceManagedContentUnlocked(existing.flight_id);
         invalidateMaintenanceReportCategory(existing.flight_id,'nonroutine',current,'修改非例行');
         return updateMaintenanceSubtask(subtaskId,editPayload,current);
@@ -13736,7 +13730,7 @@ async function routeRequestMaintenance(req, res) {
       if (!hasRbac(manager, "maintenance.rules.manage")) return send(res, 403, { error: "当前账号没有工时规则维护权限" });
       const p = await bodyJson(req);
       const rows = Array.isArray(p.rules) ? p.rules : [];
-      rejectRetiredTowRule(rows);
+      rejectRetiredTowAmount(rows);
       if (rows.some(row => String(row.rule_type || row.ruleType || "").trim() === "workType")) {
         throw maintenanceDispatchError("旧标准工时已停止维护，请使用机型组配置。未保存任何修改。");
       }
@@ -13750,7 +13744,7 @@ async function routeRequestMaintenance(req, res) {
       }
       maintenanceTransaction(() => {
         const current=maintenanceCurrentRulesManager(manager),journal=maintenanceRuleHistory(),before=journal.begin(p.ruleVersion);
-        rejectRetiredTowRule(rows);
+        rejectRetiredTowAmount(rows);
         if (p.aircraftHours) {
           const previous = maintenanceAircraftConfig();
           if (Number(p.aircraftHours.version) !== previous.version) throw maintenanceReviewError("工时机型组已被修改，请刷新后重试", 409);
