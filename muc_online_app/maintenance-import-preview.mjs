@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import { NONROUTINE_CATEGORY_STRATEGIES } from "./maintenance-standards.mjs";
 
 function invalid(message) {
@@ -16,7 +17,7 @@ function text(value, label, limit) {
 
 export function nonroutineImportText(raw) {
   const item = {
-    category: text(raw.category ?? raw["非例行类别"] ?? raw["类别"] ?? raw["工作类别"], "类别", 30),
+    category: normalizeNonroutineCategory(text(raw.category ?? raw["非例行类别"] ?? raw["类别"] ?? raw["工作类别"], "类别", 30)),
     chapter: text(raw.chapter ?? raw.cardNo ?? raw.card_no ?? raw["章节"], "ATA", 200),
     title: text(raw.title ?? raw.cardName ?? raw.card_name ?? raw["工作标题"] ?? raw["工卡名称"], "工作名称", 500),
     reportExplanation: text(raw.workScope ?? raw.reportExplanation ?? raw.content ?? raw["工作描述"] ?? raw["工作内容及范围"] ?? raw["报工说明"], "工作描述", 4000),

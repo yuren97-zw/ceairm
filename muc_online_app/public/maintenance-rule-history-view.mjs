@@ -1,4 +1,4 @@
-const labels={roleRatio:'旧角色比例',routineRatio:'例行比例',nonroutineCombinationRatio:'非例行角色组合比例',nonroutineCategoryHours:'拖机旧金额'};
+const labels={roleRatio:'旧角色比例',routineRatio:'例行比例',nonroutineCombinationRatio:'非例行角色组合比例'};
 const show=value=>value===null||value===undefined?'未设置':String(value);
 export function renderRuleHistory({items=[],nextCursor=null,busy=false,message='',loaded=false},escape){
  return `<p class="mw-hint">只记录实际观察到的配置变更，未记录的旧历史不补填。机型组沿用原独立版本。查看历史不会改动正在编辑的规则。</p><p role="status">${escape(message)}</p><button class="btn secondary" type="button" data-rule-history-query ${busy?'disabled':''}>${loaded?'刷新历史':'读取历史'}</button>

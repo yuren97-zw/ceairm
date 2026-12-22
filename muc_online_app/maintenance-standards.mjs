@@ -1,3 +1,5 @@
+import {NONROUTINE_CATEGORY_STRATEGIES,normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
+export {NONROUTINE_CATEGORY_STRATEGIES};
 import {aircraftScopeMatches, describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 export const MAINTENANCE_STANDARDS_SCHEMA = `create table if not exists maintenance_standards(
   id text primary key,
@@ -17,6 +19,7 @@ create table if not exists maintenance_standard_versions(
   work_scope text not null,
   standard_hours real not null check(standard_hours >= 0),
   aircraft_codes_json text not null,
+  allocation_role text,
   generic_aircraft integer not null default 0 check(generic_aircraft in (0,1)),
   status text not null default 'DRAFT' check(status in ('DRAFT','PUBLISHED','WITHDRAWN')),
   admission_decision text not null default 'PENDING' check(admission_decision in ('PENDING','INCLUDE','EXCLUDE')),
@@ -29,17 +32,6 @@ create table if not exists maintenance_standard_versions(
 );
 create index if not exists maintenance_standard_versions_lookup
   on maintenance_standard_versions(standard_id,status,version);`;
-
-export const NONROUTINE_CATEGORY_STRATEGIES = Object.freeze({
-  "工卡指令": "ROLE_COMBINATION",
-  "单项工作": "ROLE_COMBINATION",
-  "拖机": "EQUAL",
-  "三方附加": "EQUAL",
-  "试车": "EQUAL",
-  "其他": "UNDECIDED",
-  "人工除冰": "UNDECIDED",
-  "联合除冰": "UNDECIDED"
-});
 
 function normalizedText(value) {
   return String(value ?? "").normalize("NFKC").trim().replace(/\s+/g, " ").toUpperCase();
@@ -69,6 +61,7 @@ function standardView(row,aircraftEnabled) {
     versionId: row.id,
     version: Number(row.version),
     category: row.category,
+    ...(row.allocation_role?{allocationRole:normalizeSingleRole(row.category,row.allocation_role)}:{}),
     chapter: row.chapter,
     title: row.title,
     workScope: row.work_scope,
@@ -143,7 +136,7 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
       }
       return { status: "MATCHED", standard: selected, candidates: [selected], basis: "EXPLICIT_REFERENCE" };
     }
-    const category = normalizedText(input.category);
+    const category = normalizedText(normalizeNonroutineCategory(input.category));
     const chapter = normalizedText(input.chapter);
     const title = normalizedText(input.title);
     const scope = normalizedText(input.workScope ?? input.reportExplanation ?? input.content);

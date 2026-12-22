@@ -1,3 +1,4 @@
+import {NONROUTINE_CATEGORIES,NONROUTINE_COMBINATION_CATEGORIES,nonroutineCategoryLabel,nonroutineRolesForCategory} from './maintenance-allocation-categories.mjs';
 let pendingHomeDayTarget=null;
 let offsetUiImport=null;
 const offsetUi=()=>offsetUiImport||(offsetUiImport=import('./attendance-offset-ui.mjs'));
@@ -1285,7 +1286,7 @@ const maintenanceService = {
       state.maintenanceNextCursor = "";
       state.maintenancePersonalStats = null;
       const rulesData = await apiRequest("/maintenance/rules");
-      state.maintenanceTowTransition=rulesData.towTransition||null;state.maintenanceCategoryStrategies=rulesData.categoryStrategies||null;
+      state.maintenanceCategoryStrategies=rulesData.categoryStrategies||null;
       state.maintenanceRules = rulesData.rules || [];state.maintenanceRuleVersion=rulesData.ruleVersion||null;
       state.maintenanceAircraftHours = rulesData.aircraftHours || { version: 0, groups: [] };
       state.maintenanceAircraftHoursDraft = null;state.maintenanceRulesDirty=false;
@@ -3845,32 +3846,23 @@ const maintenanceSortOptions = [
   ["plannedDeparture:asc", "起飞 正序"],
   ["plannedDeparture:desc", "起飞 倒序"]
 ];
-const subtaskCategories = ["工卡指令", "单项工作", "拖机", "其他"];
+const subtaskCategories = NONROUTINE_CATEGORIES;
 const priorityOptions = ["普通", "重要", "紧急"];
 const maintenanceRoleOptions = ["放行", "接机", "送机", "勤务", "例行检查", "例行机内", "例行L/G", "例行发动机", "例行机外", "例行电子"];
 const maintenanceSubtaskRoleOptions = ["主做", "检验", "辅助"];
 const maintenanceRoleAliases = { "主作": "主做", "航后机内": "例行机内", "航后起落架": "例行L/G", "航后发动机": "例行发动机", "航后外部": "例行机外", "航后电子": "例行电子" };
 
-function maintenanceSubtaskRoles(category) {
-  return category === "拖机" ? ["主做"] : maintenanceSubtaskRoleOptions;
-}
-
-function maintenanceTowStandardOnly() {
-  return state.maintenanceTowTransition?.mode==='STANDARD_ONLY';
+function maintenanceSubtaskRoles(category, singleRole) {
+  return [...nonroutineRolesForCategory(category,singleRole,{testRunSorties:Boolean(state.maintenanceTestRunAuxOnly)})];
 }
 function maintenanceLegacyCategories(existingCategory='') {
-  return subtaskCategories.filter(category=>category!=='拖机'||!maintenanceTowStandardOnly()||existingCategory==='拖机');
-}
-
-function maintenanceTowDefaultHours() {
-  const rule = (state.maintenanceRules || []).find(item => item.rule_type === "nonroutineCategoryHours" && item.name === "拖机");
-  return Number(rule?.value || 3);
+  return subtaskCategories.filter(category=>category!=='拖机'||existingCategory==='拖机');
 }
 
 async function ensureMaintenanceRules() {
-  if (state.maintenanceRuleVersion && state.maintenanceTowTransition && (state.maintenanceRules || []).some(item => item.rule_type === "nonroutineCategoryHours" && item.name === "拖机")) return;
+  if (state.maintenanceRuleVersion) return;
   const data = await apiRequest("/maintenance/rules");
-  state.maintenanceTowTransition=data.towTransition||null;state.maintenanceCategoryStrategies=data.categoryStrategies||null;
+  state.maintenanceCategoryStrategies=data.categoryStrategies||null;
   state.maintenanceRules = data.rules || [];state.maintenanceRuleVersion=data.ruleVersion||null;
   state.maintenanceAircraftHours = data.aircraftHours || { version: 0, groups: [] };
 }
@@ -4135,7 +4127,7 @@ function maintenanceSubtaskCard(flight, item) {
 }
 
 function maintenanceDraftSubtaskCard(item) {
-  const roleOrder = maintenanceSubtaskRoles(item.category);
+  const roleOrder = maintenanceSubtaskRoles(item.category,item.standardSnapshot?.allocationRole||item.selectionStandard?.allocationRole||item.hourAssessment?.standard?.allocationRole||item.allocationRole);
   const groups = new Map(roleOrder.map(role => [role, []]));
   (item.entries || []).forEach(entry => {
     if (!groups.has(entry.role) || !entry.userName) return;
@@ -4557,7 +4549,7 @@ function renderMaintenanceCategoryStrategies() {
   const strategies=state.maintenanceCategoryStrategies;
   if(!strategies||Object.keys(strategies).length!==8)return '<section class="status-line" role="status">新标准流程的类别策略尚未读取，请刷新核对；不自动补用默认策略。</section>';
   const labels={ROLE_COMBINATION:'角色组合分配',EQUAL:'有效参与人均分',UNDECIDED:'待业务确定'};
-  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>新标准流程：八类非例行策略</strong></summary><p>类别只选择原分配算法，不提供另一套比例配置。原有历史及旧“其他”的合法核算保留。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(category)}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
+  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>按工作类别使用独立比例或均分。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
 }
 
 function renderMaintenanceHours() {
@@ -4568,10 +4560,9 @@ function renderMaintenanceHours() {
     ["主做", "检验", "辅助"], ["主做", "检验"], ["主做", "辅助"], ["检验", "辅助"],
     ["主做"], ["检验"], ["辅助"]
   ];
-  const towRules = [ruleByKey.get("nonroutineCategoryHours:拖机")].filter(Boolean);
   const unlistedRules=Object.keys(state.maintenanceCategoryStrategies||{}).map(name=>
     ruleByKey.get(`nonroutineUnlistedHours:${name}`)||{id:"",rule_type:"nonroutineUnlistedHours",name,value:""});
-  const fieldHtml = (rule, unit, step = "0.1") => `<label><span>${escapeHtml(rule.rule_type === "nonroutineCategoryHours" ? "默认总工时" : (rule.role || rule.name))}</span><span class="maintenance-rule-control"><input type="number" min="0" step="${step}" inputmode="decimal" data-maint-rule="${escapeHtml(rule.id)}" data-rule-type="${escapeHtml(rule.rule_type)}" data-rule-name="${escapeHtml(rule.name)}" ${rule.opportunity ? `data-rule-opportunity="${escapeHtml(rule.opportunity)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination ? `data-rule-combination="${escapeHtml(rule.combination)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination && rule.combination === rule.role ? "disabled" : ""} value="${escapeHtml(rule.value)}"><small>${escapeHtml(unit)}</small></span></label>`;
+  const fieldHtml = (rule, unit, step = "0.1") => `<label><span>${escapeHtml(rule.role || nonroutineCategoryLabel(rule.name))}</span><span class="maintenance-rule-control"><input type="number" min="0" step="${step}" inputmode="decimal" data-maint-rule="${escapeHtml(rule.id)}" data-rule-type="${escapeHtml(rule.rule_type)}" data-rule-category="${escapeHtml(rule.category||'')}" data-rule-name="${escapeHtml(rule.name)}" ${rule.opportunity ? `data-rule-opportunity="${escapeHtml(rule.opportunity)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination ? `data-rule-combination="${escapeHtml(rule.combination)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination && rule.combination === rule.role ? "disabled" : ""} value="${escapeHtml(rule.value)}"><small>${escapeHtml(unit)}</small></span></label>`;
   const simpleGroup = (key, title, groupRules, unit) => `<details class="maintenance-rule-group" data-maint-rule-group="${escapeHtml(key)}" ${state.maintenanceRuleGroupsOpen.has(key) ? "open" : ""}>
     <summary><span><strong>${escapeHtml(title)}</strong><small>${groupRules.length} 项</small></span></summary>
     <div class="maintenance-rule-fields">${groupRules.map(rule => fieldHtml(rule, unit)).join("") || '<div class="status-line">暂无可配置规则。</div>'}</div>
@@ -4591,20 +4582,20 @@ function renderMaintenanceHours() {
     <summary><span><strong>例行工种分配比例</strong><small>${routineCategories.length} 类</small></span></summary>
     <div class="maintenance-rule-category-list">${routineCategoryHtml}</div>
   </details>`;
-  const nonroutineCategories = nonroutineCombinations.map(roles => {
+  const nonroutineCategoriesFor = category => nonroutineCombinations.map(roles => {
     const combination = roles.join("+");
-    const groupRules = roles.map(role => ruleByKey.get(`nonroutineCombinationRatio:${combination}::${role}`)).filter(Boolean);
+    const groupRules = roles.map(role => ruleByKey.get(`nonroutineCombinationRatio:${category}::${combination}::${role}`)).filter(Boolean);
     const total = groupRules.reduce((sum, rule) => sum + Number(rule.value || 0), 0);
-    return `<details class="maintenance-rule-category" data-maint-rule-group="nonroutine:${escapeHtml(combination)}" ${state.maintenanceRuleGroupsOpen.has(`nonroutine:${combination}`) ? "open" : ""}>
+    return `<details class="maintenance-rule-category" data-maint-rule-group="nonroutine:${escapeHtml(category)}:${escapeHtml(combination)}" ${state.maintenanceRuleGroupsOpen.has(`nonroutine:${category}:${combination}`) ? "open" : ""}>
       <summary><span><strong>${escapeHtml(roles.join("＋"))}</strong><small>${roles.length} 项</small></span><span class="maintenance-rule-total">合计 ${maintenanceRatioLabel(total)}</span></summary>
       <div class="maintenance-rule-fields">${groupRules.map(rule => fieldHtml(rule, "比例", "0.01")).join("")}</div>
     </details>`;
   }).join("");
   const nonroutineGroup = `<details class="maintenance-rule-group" data-maint-rule-group="nonroutineRatio" ${state.maintenanceRuleGroupsOpen.has("nonroutineRatio") ? "open" : ""}>
-    <summary><span><strong>非例行工种分配比例</strong><small>7 种组合</small></span></summary>
-    <div class="maintenance-rule-category-list">${nonroutineCategories}</div>
+    <summary><span><strong>按类别设置非例行工种比例</strong><small>分开维护</small></span></summary>
+    <div class="maintenance-rule-category-list">${NONROUTINE_COMBINATION_CATEGORIES.map(category=>`<h4>${escapeHtml(category)}</h4>${nonroutineCategoriesFor(category)}`).join("")}</div>
   </details>`;
-  const groupHtml = `<details class="maintenance-rule-group" open><summary><strong>机型组 × 维修机会标准工时</strong></summary><p>同列机型共用标准工时；代码以空格、逗号或顿号分隔，精确匹配。空白表示未配置，不能提交例行工时。</p><div id="maintenanceAircraftMatrix">${renderMaintenanceAircraftHours()}</div></details>${routineGroup}${nonroutineGroup}${unlistedRules.length?simpleGroup("unlistedHours","未收录非例行工时规则（留空为未配置）",unlistedRules,"小时"):""}${maintenanceTowStandardOnly()?`<details class="maintenance-rule-group" data-maint-tow-history><summary><strong>拖机旧默认金额（历史）</strong></summary><p>旧默认 ${escapeHtml(towRules[0]?.value??'未配置')} 小时，仅保留追溯，已停止维护。</p><p>新拖机工作在执行页选择有效标准；未收录工作提交评议。个人分配仍由原工时规则计算。</p></details>`:simpleGroup("towHours", "拖机工时规则", towRules, "小时")}`;
+  const groupHtml = `<details class="maintenance-rule-group" open><summary><strong>机型组 × 维修机会标准工时</strong></summary><p>同列机型共用标准工时；代码以空格、逗号或顿号分隔，精确匹配。空白表示未配置，不能提交例行工时。</p><div id="maintenanceAircraftMatrix">${renderMaintenanceAircraftHours()}</div></details>${routineGroup}${nonroutineGroup}${unlistedRules.length?simpleGroup("unlistedHours","未收录非例行工时规则（留空为未配置）",unlistedRules,"小时"):""}`;
   return `<section class="data-panel maintenance-panel maintenance-rule-settings" data-maint-workspace data-maint-ui-v2="hours">
     <div class="panel-title"><div><strong>工时规则</strong><span>维护标准工时与人员分配比例。</span></div></div>
     <div class="maintenance-rule-groups">${groupHtml}${renderMaintenanceCategoryStrategies()}</div>
@@ -7756,7 +7747,7 @@ function openMaintenanceReleaseConfirm(assignmentId, flightId = "") {
 }
 
 function optionList(options, value = "") {
-  return options.map(item => `<option value="${escapeHtml(item)}" ${item === value ? "selected" : ""}>${escapeHtml(item)}</option>`).join("");
+  return options.map(item => `<option value="${escapeHtml(item)}" ${item === value ? "selected" : ""}>${escapeHtml(nonroutineCategoryLabel(item))}</option>`).join("");
 }
 
 function findMaintenanceFlight(id) {
@@ -7818,10 +7809,10 @@ function showMaintenanceLocationChoices({ open = true, all = false } = {}) {
   }
 }
 
-function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3, locked = false) {
+function maintenanceSubtaskFormHtml(flight, subtask = {}, locked = false) {
   const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "其他";
-  const defaultChapter = !subtask.id && category === "拖机" ? "09" : (subtask.cardNo || "");
-  const defaultHours = locked ? (subtask.standardHours ?? (!subtask.hourAssessment ? subtask.selectedRequestedHours : null) ?? "") : !subtask.id && category === "拖机" ? towDefaultHours : (subtask.standardHours || 0);
+  const defaultChapter = (subtask.cardNo || "");
+  const defaultHours = locked ? (subtask.standardHours ?? (!subtask.hourAssessment ? subtask.selectedRequestedHours : null) ?? "") : (subtask.standardHours || 0);
   return `<div class="dialog-head"><h2>${subtask.id ? "修改非例行" : "新增非例行"}</h2><button class="icon-btn" data-close="maintenanceTaskDialog" type="button" aria-label="关闭">×</button></div>
     <form id="maintenanceSubtaskForm" class="entry-grid nr-task-form">
       ${locked?'<input id="maintSubLocked" type="hidden" value="1">':''}
@@ -7831,7 +7822,7 @@ function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3, l
       <div class="status-line">继承维修机会：${escapeHtml(flight.date || "-")} · ${escapeHtml(maintenanceDisplayFlightNo(flight) || "-")} · ${escapeHtml(flight.aircraftNo || "-")}</div>
       <input id="maintSubPriority" type="hidden" value="${escapeHtml(subtask.priority || "普通")}">
       <input id="maintSubStatus" type="hidden" value="${escapeHtml(subtask.status || "未派工")}">
-      <label>工作类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>${maintenanceTowStandardOnly()?'<p class="status-line">新拖机工作请由作业人员在执行页选择标准或新增未收录申请。</p>':''}
+      <label>工作类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>
       <label>ATA章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
       <label>工作标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
       <label>工作描述<textarea id="maintSubExplanation" ${locked?"readonly":""} placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。">${escapeHtml(subtask.content || "")}</textarea></label>
@@ -7904,7 +7895,6 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
   dialog.nonroutineOpener = opener;
   const token=Symbol("nonroutine-options");dialog.nonroutineLoadToken=token;
   const isCurrent = () => dialog.open && dialog.nonroutineLoadToken === token;
-  delete dialog.dataset.towDefaultHours;
   function status(message,failed=false){
     body.innerHTML=`<div class="dialog-head"><h2>${subtask.id?"修改非例行":"新增非例行"}</h2><button class="icon-btn" type="button" data-close="maintenanceTaskDialog" aria-label="关闭">×</button></div><p class="status-line ${failed?"error":""}" role="${failed?"alert":"status"}"></p>${failed?'<button class="btn secondary" type="button" data-maint-subtask-retry>重试</button>':""}`;
     body.querySelector("p").textContent=message;
@@ -7915,9 +7905,6 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
     try{
       const options=await apiRequest("/maintenance/nonroutine-options");
       if(!isCurrent())return;
-      const hours=Number(options.towDefaultHours);
-      if(!Number.isFinite(hours)||hours<=0)throw Error("拖机默认工时配置无效");
-      dialog.dataset.towDefaultHours=String(hours);
       if((options.sourceSelectionRequired||subtask.selectionId)&&!subtask.id){
         status("请选择已评议标准或新增未收录工作");
         body.insertAdjacentHTML('beforeend',`<div class="form-actions">
@@ -7966,7 +7953,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           subtask=detail.subtasks.find(item=>item.id===subtask.id);
           if(!subtask)throw Error('原非例行工作已不存在，请刷新。');
         }
-        body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,hours,options.sourceSelectionRequired||!!subtask.selectionId);
+        body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,options.sourceSelectionRequired||!!subtask.selectionId);
       }
     }catch(error){if(isCurrent())status(`无法打开非例行表单：${error.message}`,true);}
   }
@@ -8243,7 +8230,7 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     manualManaged:raw.manualManaged===true||raw.sourceKind==='MANUAL',sourceKind:raw.sourceKind||'',
     standardSnapshot: raw.standardSnapshot || null,
     reportExplanation: String(raw.reportExplanation || raw.content || ""),
-    roles: maintenanceSubtaskRoles(raw.category),
+    roles: maintenanceSubtaskRoles(raw.category,raw.standardSnapshot?.allocationRole),
     entries: Array.isArray(raw.entries) ? raw.entries : [],
     standardHours: raw.standardHours ?? "",
     temporary: true
@@ -8320,7 +8307,7 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     hourAssessment: item.hourAssessment || null,
     standardSnapshot: item.hourAssessment?.standard || item.selectionStandard || null,
     reportExplanation: item.reportExplanation || "",
-    roles: maintenanceSubtaskRoles(item.category),
+    roles: maintenanceSubtaskRoles(item.category,item.standardSnapshot?.allocationRole||item.selectionStandard?.allocationRole||item.hourAssessment?.standard?.allocationRole||item.allocationRole),
     entries: item.entries || [],
     standardHours: item.standardHours ?? (!item.hourAssessment ? item.selectedRequestedHours : null) ?? "",
     temporary: false
@@ -8331,11 +8318,10 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
   }
   const { selections, selectionOrder, nextOrder } = initializeMaintenanceWorkSelections(contexts);
   const isCreateNonroutine = reportType === "nonroutine-create";
-  state.maintenanceTowTransition=report.defaults?.towTransition||state.maintenanceTowTransition||null;
+  state.maintenanceTestRunAuxOnly=report.nonroutine?.testRunAuxOnly===true;
   state.maintenanceWorkReportDraft = {
     report,
     reportType,
-    towDefaultHours: Number(report.defaults?.towStandardHours) > 0 ? Number(report.defaults.towStandardHours) : 3,
     people: normalizePeople(report.people || []),
     contexts,
     selections,
@@ -8388,7 +8374,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
       const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261220-scope');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
-        flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.map(item=>item.standardSnapshot?.id).filter(Boolean),
+        flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:[],
         focusFallback:()=>parent.querySelector('[data-maint-select-new-nonroutine]'),onRegistered(value){
           if(!isCurrent())return false;
           const projects=Array.isArray(value)?value:[value];
@@ -8419,7 +8405,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
         const result=await apiRequest(`/maintenance/flights/${encodeURIComponent(draft.report.flight.id)}/standards/match`,{method:'POST',body:{standardId:selected.id,standardVersion:selected.version}});
         if(result.status!=='MATCHED')throw new Error('该标准已失效或不适用于原维修机会机型；筛选不代表适用性审批，请核对或新增未收录申请。');
         if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
-        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category);Object.assign(context,{standardSnapshot:standard,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
+        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category,standard.allocationRole),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category);Object.assign(context,{standardSnapshot:standard,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
       },onUnlisted(){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
         if(context.sourceFingerprint&&!context.manualManaged){context.standardSnapshot=null;draft.message='继续完善当前原导入草稿；正式提报时重新匹配，仍有标准候选时须先核对选择。';renderMaintenanceWorkReportDialog();return true;}
         const empty=!context.label&&!context.chapter&&!context.reportExplanation&&!context.standardSnapshot&&!maintenanceWorkReportEntries(context).length;
@@ -8438,10 +8424,6 @@ function setMaintenanceWorkContextCategory(context, category) {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || !context || context.category === category) return false;
   context.category = category;
-  if (category === "拖机") {
-    context.chapter = "09";
-    if(!context.sourceFingerprint&&!context.manualManaged)context.standardHours = draft.towDefaultHours;
-  }
   const roles = maintenanceSubtaskRoles(category);
   for (const role of context.roles || []) {
     if (roles.includes(role)) continue;
@@ -8901,12 +8883,6 @@ function maintenanceArchivedSubtaskDraft(tasks = []) {
 function setMaintenanceReviewSubtaskCategory(task, category) {
   if (!task || task.category === category) return false;
   task.category = category;
-  if (category === "拖机") {
-    task.chapter = "09";
-    const defaultHours = Number(state.maintenanceReviewDraft?.review.defaults?.towStandardHours);
-    task.standardHours = Number.isFinite(defaultHours) && defaultHours > 0 ? defaultHours : "";
-    task.baseHours = Number(task.standardHours || 0);
-  }
   const roleNames = maintenanceSubtaskRoles(category);
   const templates = maintenanceArchiveRoleTemplates(state.maintenanceReviewDraft?.tasks || []).filter(item => roleNames.includes(item.role));
   task.roles = templates;
@@ -10394,12 +10370,6 @@ document.addEventListener("click", async event => {
         throw new Error("工时和分配比例不能为负数。");
       }
       const routineInputs = inputs.filter(input => input.dataset.ruleType === "routineRatio");
-      const towInput = inputs.find(input => input.dataset.ruleType === "nonroutineCategoryHours" && input.dataset.ruleName === "拖机");
-      if (!maintenanceTowStandardOnly() && (!towInput || !(Number(towInput.value) > 0) || Math.abs(Number(towInput.value) * 10 - Math.round(Number(towInput.value) * 10)) > 1e-8)) {
-        $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === "towHours")?.setAttribute("open", "");
-        towInput?.focus();
-        throw new Error("拖机默认总工时必须大于0且以0.1小时为单位。");
-      }
       const invalidPrecision = routineInputs.find(input => Math.abs(Number(input.value) * 1000 - Math.round(Number(input.value) * 1000)) > 1e-8);
       if (invalidPrecision) {
         invalidPrecision.closest("details")?.setAttribute("open", "");
@@ -10419,14 +10389,14 @@ document.addEventListener("click", async event => {
       }
       const combinationInputs = inputs.filter(input => input.dataset.ruleType === "nonroutineCombinationRatio");
       const combinationNames = ["主做+检验+辅助", "主做+检验", "主做+辅助", "检验+辅助", "主做", "检验", "辅助"];
-      for (const combination of combinationNames) {
+      for (const category of NONROUTINE_COMBINATION_CATEGORIES) for (const combination of combinationNames) {
         const roles = combination.split("+");
-        const fields = combinationInputs.filter(input => input.dataset.ruleCombination === combination);
+        const fields = combinationInputs.filter(input => input.dataset.ruleCombination === combination && input.dataset.ruleCategory === category);
         const total = fields.reduce((sum, input) => sum + Number(input.value || 0), 0);
         const invalid = fields.find(input => !Number.isFinite(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > 1
           || Math.abs(Number(input.value) * 100 - Math.round(Number(input.value) * 100)) > 1e-8);
         if (fields.length !== roles.length || invalid || Math.abs(total - 1) > 1e-8) {
-          const group = $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === `nonroutine:${combination}`);
+          const group = $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === `nonroutine:${category}:${combination}`);
           group?.setAttribute("open", "");
           group?.closest(".maintenance-rule-group")?.setAttribute("open", "");
           (invalid || fields[0])?.focus();
@@ -10438,6 +10408,7 @@ document.addEventListener("click", async event => {
         rule_type: input.dataset.ruleType,
         name: input.dataset.ruleName,
         opportunity: input.dataset.ruleOpportunity || undefined,
+        category: input.dataset.ruleCategory || undefined,
         combination: input.dataset.ruleCombination || undefined,
         role: input.dataset.ruleRole || undefined,
         value: input.dataset.ruleType==="nonroutineUnlistedHours" && input.value==="" ? "" : Number(input.value || 0)
@@ -11680,15 +11651,6 @@ document.addEventListener("change", async event => {
     state.personnelPage = 1;
     await refreshPersonnel();
     renderPersonnelPage();
-    return;
-  }
-  if (event.target.id === "maintSubCategory") {
-    if (event.target.value === "拖机") {
-      const chapter = $("#maintSubChapter");
-      const hours = $("#maintSubHours");
-      if (chapter) chapter.value = "09";
-      if (hours) hours.value = $("#maintenanceTaskDialog").dataset.towDefaultHours;
-    }
     return;
   }
   const signature = event.target.closest("[data-review-signature]");

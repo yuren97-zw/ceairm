@@ -146,10 +146,10 @@ export function createApprovedStandardBatches({db,transaction,can,clock,randomId
    else db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'PUBLISHED',1,?,?,?)").run(standardId,user.id,stamp,stamp);
    const version=Number(db.prepare('select coalesce(max(version),0) as latest from maintenance_standard_versions where standard_id=?').get(standardId).latest)+1;
    const versionId=randomId('msv'),d=item.definition;
-   db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,
+   db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,allocation_role,aircraft_codes_json,
     generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at)
-    values(?,?,?,?,?,?,?,?,?,?,'PUBLISHED','INCLUDE',?,?,?,?)`)
-    .run(versionId,standardId,version,d.category,d.chapter,d.title,d.workScope,d.standardHours,JSON.stringify(d.aircraftCodes),Number(d.genericAircraft),stamp,user.id,stamp,stamp);
+    values(?,?,?,?,?,?,?,?,?,?,?,'PUBLISHED','INCLUDE',?,?,?,?)`)
+    .run(versionId,standardId,version,d.category,d.chapter,d.title,d.workScope,d.standardHours,d.allocationRole??null,JSON.stringify(d.aircraftCodes),Number(d.genericAircraft),stamp,user.id,stamp,stamp);
    return {rowNumber:item.rowNumber,action:item.action,standardId,versionId,version,title:d.title,previous:target,definition:d};
   });
   const insert=db.prepare('insert into maintenance_approved_standard_batch_items(batch_id,row_number,standard_id,version_id,previous_version_id,action) values(?,?,?,?,?,?)');

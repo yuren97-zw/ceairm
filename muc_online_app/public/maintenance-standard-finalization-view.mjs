@@ -1,7 +1,7 @@
+import {NONROUTINE_CATEGORIES as categories,nonroutineCategoryLabel} from './maintenance-allocation-categories.mjs';
 import {renderHourSummary} from './nonroutine-finalization-view.mjs?v=20261217-hours';
 import {workspaceFacts} from './maintenance-workspace-ui.mjs?v=20261204-workspace-r3';
 const labels={category:'类别',chapter:'ATA',title:'工作名称',workScope:'工作范围',recognizedHours:'认定工时'};
-const categories=['工卡指令','单项工作','拖机','三方附加','试车','其他','人工除冰','联合除冰'];
 export function initialStandardFinalDraft(review){return {decision:{category:review.application.category,chapter:review.application.chapter,title:review.application.title,workScope:review.application.workScope,recognizedHours:''},reason:'',admissionDecision:''};}
 export function standardFinalizationStatus(finalization){return finalization?.published?'标准已发布':finalization?.archived?'未纳入 · 已归档':finalization?'标准认定已锁定，尚未发布':'尚未认定';}
 export function renderStandardSource(review,escape,finalization=null){

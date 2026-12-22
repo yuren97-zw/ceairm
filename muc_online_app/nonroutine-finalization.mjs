@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import { createHash } from 'node:crypto';
 import { NONROUTINE_CATEGORY_STRATEGIES } from './maintenance-standards.mjs';
 import { roundStatistics } from './nonroutine-review.mjs';
@@ -63,7 +64,7 @@ export function createNonroutineFinalization({db,transaction,can,qualifiedAccoun
   }
   function normalize(payload,item,lockedDecision=null) {
     const raw=payload?.decision || {};
-    const decision={category:String(raw.category || '').trim(),chapter:String(raw.chapter || '').trim(),title:String(raw.title || '').trim(),
+    const decision={category:normalizeNonroutineCategory(raw.category),chapter:String(raw.chapter || '').trim(),title:String(raw.title || '').trim(),
       workScope:String(raw.workScope || '').trim(),recognizedHours:raw.recognizedHours};
     if(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,decision.category) || !decision.chapter || decision.chapter.length>200 || !decision.title || decision.title.length>500 || !decision.workScope || decision.workScope.length>4000)throw fail('终审类别、ATA、名称、范围必须完整且在长度限制内');
     const application=JSON.parse(item.application_json);
@@ -94,7 +95,7 @@ export function createNonroutineFinalization({db,transaction,can,qualifiedAccoun
     if(!lockedDecision && Object.hasOwn(payload,'participants') && (!Array.isArray(payload.participants) ||
       pairs(pick(payload.participants))!==pairs(participants)))throw fail('终审不能修改原提报人员或角色，请核实报工记录');
     if(new Set(participants.map(p=>JSON.stringify(p))).size!==participants.length)throw fail('原报工角色重复，请核对来源',409);
-    if(decision.category==='拖机' && participants.some(p=>p.role!=='主做'))throw fail('原报工角色与拖机类别不符，请核对工作类别和报工记录');
+    if(decision.category==="拖机"&&!JSON.parse(item.policy_json||"{}").categoryPolicies&&participants.some(p=>p.role!=="主做"))throw fail("历史均分项目仅支持原主做工种",409);
     participants.sort((left,right)=>left.personId.localeCompare(right.personId)||roles.indexOf(left.role)-roles.indexOf(right.role));
     const reason=String(payload.reason || '').trim(),roleReason=lockedDecision?String(payload.roleVerificationReason || '').trim():'';
     if(reason.length>4000 || roleReason.length>2000)throw fail('终审依据或角色核实说明过长');

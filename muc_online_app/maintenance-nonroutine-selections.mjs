@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import {NONROUTINE_CATEGORY_STRATEGIES} from './maintenance-standards.mjs';
 
 export const NONROUTINE_SELECTION_SCHEMA=`create table if not exists maintenance_nonroutine_selections (
@@ -25,7 +26,7 @@ function definitionFrom(input) {
       throw fail('提报工时须大于0且不超过10000，以0.1小时为单位',400);
   }
   const definition={
-    category:String(input.category??'').trim(),chapter:String(input.chapter??'').trim(),
+    category:normalizeNonroutineCategory(input.category),chapter:String(input.chapter??'').trim(),
     title:String(input.title??'').trim(),workScope:String(input.workScope??'').trim(),
     requestedHours,ruleBasedHours:false
   };

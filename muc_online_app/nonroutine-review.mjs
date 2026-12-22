@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import { NONROUTINE_CATEGORY_STRATEGIES } from "./maintenance-standards.mjs";
 import {reviewStorage} from './review-storage.mjs';
 
@@ -162,7 +163,7 @@ export function createNonroutineReview({ db:database, libraryEnabled=false, tran
     if(purpose!=='WORK')throw fail('标准版本评议须从独立的标准来源申请入口建立');
     if (!input.flightId || !input.subtaskId || !input.reportBatchId || !Number.isInteger(input.applicationRevision) || input.applicationRevision < 1) throw fail('评议来源身份不完整');
     const raw = input.snapshot || {};
-    const snapshot = { category: String(raw.category || ''), chapter: String(raw.chapter || '').trim(), title: String(raw.title || '').trim(), workScope: String(raw.workScope || '').trim(), requestedHours: raw.ruleBasedHours && raw.requestedHours == null ? null : hours(raw.requestedHours), ...(raw.ruleBasedHours ? {ruleBasedHours:true,hourRule:raw.hourRule ?? null} : {}), ...(raw.aircraftGroupId ? {aircraftGroupId:raw.aircraftGroupId,aircraftGroupName:raw.aircraftGroupName,aircraftGroupCodes:raw.aircraftGroupCodes} : {}) };
+    const snapshot = { category: normalizeNonroutineCategory(raw.category), chapter: String(raw.chapter || '').trim(), title: String(raw.title || '').trim(), workScope: String(raw.workScope || '').trim(), requestedHours: raw.ruleBasedHours && raw.requestedHours == null ? null : hours(raw.requestedHours), ...(raw.ruleBasedHours ? {ruleBasedHours:true,hourRule:raw.hourRule ?? null} : {}), ...(raw.aircraftGroupId ? {aircraftGroupId:raw.aircraftGroupId,aircraftGroupName:raw.aircraftGroupName,aircraftGroupCodes:raw.aircraftGroupCodes} : {}) };
     if (!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES, snapshot.category) || !snapshot.chapter || !snapshot.title || !snapshot.workScope || snapshot.chapter.length > 200 || snapshot.title.length > 500 || snapshot.workScope.length > 4000) throw fail('申请类别、ATA、名称及工作范围必须完整且在长度限制内');
     if (!snapshot.ruleBasedHours && !(hours(snapshot.requestedHours) > 0)) throw fail('申请工时须大于0');
     if (!input.applicantId || !Array.isArray(input.participants) || !input.participants.length || input.participants.some(person => !person?.personId || !['主做','检验','辅助'].includes(person.role))) throw fail('缺少实际参与人员快照');

@@ -114,8 +114,8 @@ export function createStandardReview(options){
     const finalId=randomId('std-final'),stamp=clock();
     db.prepare('insert into maintenance_standard_review_finals(id,case_id,version_id,input_digest,decision_json,aircraft_json,opinion_versions_json,statistics_json,admission_decision,reason,finalized_by,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(finalId,id,item.version_id,digest,JSON.stringify(decision),item.aircraft_json,JSON.stringify(opinions.map(row=>({personId:row.person_id,accountId:row.account_id,revision:Number(row.revision)}))),JSON.stringify(statistics),admissionDecision,reason,user.id,stamp);
-    db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,admission_decision=?,review_final_id=? where id=?')
-      .run(values.category,values.chapter,values.title,values.workScope,values.standardHours,admissionDecision,finalId,item.version_id);
+    db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,allocation_role=case when ?=category then allocation_role else null end,admission_decision=?,review_final_id=? where id=?')
+      .run(values.category,values.chapter,values.title,values.workScope,values.standardHours,values.category,admissionDecision,finalId,item.version_id);
     db.prepare('update maintenance_standards set revision=revision+1,updated_at=? where id=?').run(stamp,item.standard_id);
     db.prepare("update maintenance_standard_review_cases set state='FINALIZED',revision=revision+1,updated_at=? where id=?").run(stamp,id);
     db.prepare("update maintenance_standard_review_outbox set state='CANCELLED' where case_id=? and state='PENDING'").run(id);

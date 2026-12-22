@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
 import {standardPublicationApplicability} from './maintenance-standard-publication-authority.mjs';
 import {aircraftScopeMatches, scopeCode, resolveStandardScope, describeAircraftScope, storedScopeGroups} from './maintenance-nonroutine-aircraft.mjs';
 import {standardUsage} from './maintenance-standard-references.mjs';
@@ -23,16 +24,18 @@ const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const text=(value,label,max)=>{if(typeof value!=='string'||!value.trim()||value.trim().length>max)throw fail(`${label}须填写且不能超过${max}字`);return value.trim();};
 export function normalizeMaintenanceStandardDefinition(input,{allowUnspecifiedAircraft=false}={}){
   if(!input||typeof input!=='object'||Array.isArray(input))throw fail('标准定义须为对象');
-  const allowed=['category','chapter','title','workScope','standardHours','aircraftCodes','genericAircraft'];
+  const allowed=['category','chapter','title','workScope','standardHours','aircraftCodes','genericAircraft','allocationRole'];
   if(Object.keys(input).some(key=>!allowed.includes(key)))throw fail('标准草稿包含不允许修改的字段');
-  if(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,input.category))throw fail('请选择有效类别');
+  const category=normalizeNonroutineCategory(input.category);
+  if(!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,category))throw fail('请选择有效类别');
   const hours=input.standardHours;
   if((typeof hours!=='number'&&typeof hours!=='string')||String(hours).trim()===''||!Number.isFinite(Number(hours))||Number(hours)<0||Number(hours)>10000||Math.abs(Number(hours)*10-Math.round(Number(hours)*10))>1e-8)throw fail('标准工时须为0至10000小时且最多一位小数');
   if(typeof input.genericAircraft!=='boolean'||!Array.isArray(input.aircraftCodes)||input.aircraftCodes.length>100)throw fail('须明确通用适用性及机型代码列表');
   const codes=[...new Set(input.aircraftCodes.map(scopeCode))].sort();
   if(input.genericAircraft&&codes.length)throw fail('通用标准与指定机型不可同时设置');
   if(!input.genericAircraft&&!codes.length&&!allowUnspecifiedAircraft)throw fail('非通用标准须明确至少一个适用机型代码');
-  return {category:input.category,chapter:text(input.chapter,'ATA',200),title:text(input.title,'工作名称',500),workScope:text(input.workScope,'工作描述',4000),standardHours:Number(hours),aircraftCodes:codes,genericAircraft:input.genericAircraft};
+  let allocationRole;try{allocationRole=normalizeSingleRole(category,input.allocationRole);}catch(e){throw fail(e.message);}
+  return {category,...(allocationRole?{allocationRole}:{}),chapter:text(input.chapter,'ATA',200),title:text(input.title,'工作名称',500),workScope:text(input.workScope,'工作描述',4000),standardHours:Number(hours),aircraftCodes:codes,genericAircraft:input.genericAircraft};
 }
 export function createStandardManagement({db,aircraftConfig,transaction,can,clock,randomId,versionUnderReview=()=>null,reviewEnabled=()=>false,referenceSnapshot=()=>null,direct=false,aircraftEnabled=true}){
   const authorize=(user,action)=>{if(!can(user,`maintenance.standard.${action}`))throw fail('当前账户没有全维修范围的标准管理权限',403);};
@@ -43,7 +46,7 @@ export function createStandardManagement({db,aircraftConfig,transaction,can,cloc
       return {...row,references:usage,withdrawBlockReason:!draft?'只有未关联评议认定的未发布草稿可撤回':!usage.available?'引用量未核实，暂不能修改或撤回':usage.workItems?'已有工作引用，不能修改或撤回':null,lifecycle:lifecycle.get(row.id),aircraftCodes:JSON.parse(aircraft_codes_json),...(aircraftConfig?{aircraftScopeLabel:describeAircraftScope({aircraftCodes:JSON.parse(aircraft_codes_json),genericAircraft:Number(row.generic_aircraft)===1},aircraftConfig()),aircraftGroupIds:storedScopeGroups(JSON.parse(aircraft_codes_json))}:{}),reviewCaseId:review?.id||null,capabilities:{viewReview:Boolean(review&&reviewEnabled()),update:draft&&usage.available&&usage.workItems===0,withdraw:draft&&usage.available&&usage.workItems===0,requestReview:reviewEnabled()&&draft&&usage.available&&usage.workItems===0&&(standard.status!=='PUBLISHED'||can(user,'maintenance.nonroutine.review.finalize')),disable:standard.status==='PUBLISHED'&&row.status==='PUBLISHED',revise:Boolean(standard.status==='PUBLISHED'&&row.status==='PUBLISHED'&&!versions.some(item=>item.status==='DRAFT')&&can(user,'maintenance.nonroutine.review.finalize'))}};}),history:db.prepare('select revision,action,actor_id,reason,snapshot_json,created_at from maintenance_standard_management_events where standard_id=? order by revision desc').all(id).map(({snapshot_json,...row})=>({...row,snapshot:JSON.parse(snapshot_json)}))};}
   function list(query,user){
     authorize(user,'manage');query=query||{};if(Object.keys(query).some(key=>!['search','cursor','category','chapter','aircraftCode','lifecycle','references','scopeStatus'].includes(key)))throw fail('标准筛选字段无效');
-    const fields=Object.fromEntries(['search','cursor','category','chapter','aircraftCode','lifecycle','references','scopeStatus'].map(key=>[key,String(query[key]||'').trim()]));fields.aircraftCode=aircraftEnabled?standardAircraftCode(fields.aircraftCode):"";
+    const fields=Object.fromEntries(['search','cursor','category','chapter','aircraftCode','lifecycle','references','scopeStatus'].map(key=>[key,String(query[key]||'').trim()]));fields.category=normalizeNonroutineCategory(fields.category);fields.aircraftCode=aircraftEnabled?standardAircraftCode(fields.aircraftCode):"";
     if(fields.search.length>100||fields.cursor.length>128||fields.chapter.length>200||fields.aircraftCode.length>40||fields.aircraftCode&&!/^[A-Z0-9_-]+$/.test(fields.aircraftCode)||fields.category&&!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES,fields.category)||fields.lifecycle&&!['DRAFT','EFFECTIVE','SCHEDULED','SUPERSEDED','WITHDRAWN','DISABLED','UNAVAILABLE'].includes(fields.lifecycle)||fields.references&&!['HAS_WORK','NO_WORK','UNKNOWN'].includes(fields.references)||fields.scopeStatus&&!['UNSPECIFIED'].includes(fields.scopeStatus))throw fail('标准筛选值无效');
     const references=referenceSnapshot(),at=clock(),groups=new Map();
     for(const row of db.prepare(`select v.*,s.status as parent_status,s.revision as parent_revision,s.created_by as parent_created_by,s.created_at as parent_created_at,s.updated_at as parent_updated_at from maintenance_standard_versions v join maintenance_standards s on s.id=v.standard_id where s.id>? order by s.id,v.version desc`).all(fields.cursor)){
@@ -111,8 +114,8 @@ export function createStandardManagement({db,aircraftConfig,transaction,can,cloc
         }else{
           if(versionUnderReview(version.id)||version.status!=='DRAFT'||version.review_final_id||version.admission_decision!=='PENDING'||version.published_at)throw fail('只允许修改或撤回尚未关联评议认定的未发布草稿',409);
           const usage=standardUsage(referenceSnapshot(),'byVersion',version.id);if(!usage.available||usage.workItems>0)throw fail(usage.available?'已有工作引用，不能修改或撤回此草稿':'引用量未核实，暂不能修改或撤回',409);
-          if(action==='UPDATED'&&!aircraftEnabled)db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=? where id=?').run(values.category,values.chapter,values.title,values.workScope,values.standardHours,version.id);
-          else if(action==='UPDATED')db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,aircraft_codes_json=?,generic_aircraft=? where id=?').run(values.category,values.chapter,values.title,values.workScope,values.standardHours,JSON.stringify(values.aircraftCodes),values.genericAircraft?1:0,version.id);
+          if(action==='UPDATED'&&!aircraftEnabled)db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,allocation_role=? where id=?').run(values.category,values.chapter,values.title,values.workScope,values.standardHours,values.allocationRole??null,version.id);
+          else if(action==='UPDATED')db.prepare('update maintenance_standard_versions set category=?,chapter=?,title=?,work_scope=?,standard_hours=?,allocation_role=?,aircraft_codes_json=?,generic_aircraft=? where id=?').run(values.category,values.chapter,values.title,values.workScope,values.standardHours,values.allocationRole??null,JSON.stringify(values.aircraftCodes),values.genericAircraft?1:0,version.id);
           else if(action==='WITHDRAWN'){
             db.prepare("update maintenance_standard_versions set status='WITHDRAWN' where id=?").run(version.id);
             if(standard.status==='DRAFT')db.prepare("update maintenance_standards set status='DISABLED' where id=?").run(id);
@@ -124,6 +127,6 @@ export function createStandardManagement({db,aircraftConfig,transaction,can,cloc
     const after={standard,version};db.prepare('insert into maintenance_standard_management_events(id,standard_id,version_id,revision,action,actor_id,client_id,request_hash,reason,snapshot_json,created_at) values(?,?,?,?,?,?,?,?,?,?,?)').run(randomId('msme'),id,version.id,standard.revision,action,user.id,clientId,hash,reason,JSON.stringify({before,after,request}),stamp);
     return {...view(id,user),operation:{revision:Number(standard.revision),replayed:false}};
   });}
-  function insertVersion(id,standardId,version,values,stamp){db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,created_at) values(?,?,?,?,?,?,?,?,?,?,'DRAFT','PENDING',?)`).run(id,standardId,version,values.category,values.chapter,values.title,values.workScope,values.standardHours,JSON.stringify(values.aircraftCodes),values.genericAircraft?1:0,stamp);}
+  function insertVersion(id,standardId,version,values,stamp){db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,allocation_role,aircraft_codes_json,generic_aircraft,status,admission_decision,created_at) values(?,?,?,?,?,?,?,?,?,?,?,'DRAFT','PENDING',?)`).run(id,standardId,version,values.category,values.chapter,values.title,values.workScope,values.standardHours,values.allocationRole??null,JSON.stringify(values.aircraftCodes),values.genericAircraft?1:0,stamp);}
   return {list,view,create:(payload,user)=>mutate(null,'CREATED',payload,user),update:(id,payload,user)=>mutate(id,'UPDATED',payload,user),withdraw:(id,payload,user)=>mutate(id,'WITHDRAWN',payload,user),disable:(id,payload,user)=>mutate(id,'DISABLED',payload,user),revise:(id,payload,user)=>mutate(id,'VERSION_DRAFT',payload,user)};
 }

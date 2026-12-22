@@ -26,7 +26,7 @@ create table if not exists maintenance_standard_import_attempts(
 const fail=(message,status=400)=>Object.assign(new Error(message),{status});
 const hash=value=>createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const key=value=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase();
-const columns={category:['类别','非例行类别','工作类别'],chapter:['ATA','章节'],title:['标题','工作名称','名称'],workScope:['工作描述','工作范围','工作内容及范围','内容范围'],standardHours:['草稿工时','标准工时','参考工时','认定工时'],aircraftCodes:['适用机型','机型代码'],genericAircraft:['通用适用','通用机型'],aircraftGroupIds:['适用机型组ID','机型组ID'],standardId:['标准ID'],standardVersion:['标准版本']};
+const columns={category:['类别','非例行类别','工作类别'],chapter:['ATA','章节'],title:['标题','工作名称','名称'],workScope:['工作描述','工作范围','工作内容及范围','内容范围'],standardHours:['草稿工时','标准工时','参考工时','认定工时'],aircraftCodes:['适用机型','机型代码'],genericAircraft:['通用适用','通用机型'],aircraftGroupIds:['适用机型组ID','机型组ID'],standardId:['标准ID'],standardVersion:['标准版本'],allocationRole:['分配工种','均分工种']};
 export async function parseStandardImportFile(payload,{approved=false,aircraftEnabled=true}={}){
  const fields=approved?{action:['操作','操作类型'],...columns}:columns;
  const {grid,...meta}=await parseMaintenanceImportGrid(payload),headers=grid[0].cells.map(value=>String(value??'').trim().replace(/\s/g,''));
@@ -56,7 +56,7 @@ export function importedStandardDefinition(raw,{aircraftEnabled=true,retainedSco
  const groups=String(raw.aircraftGroupIds??'').split(/[,，、;；]+/).map(value=>value.trim()).filter(Boolean);
  if(groups.length&&!aircraftConfig)throw fail('当前未提供机型组配置');
  const resolved=groups.length?resolveStandardScope({...aircraft,aircraftGroupIds:groups},aircraftConfig()):aircraft;
- const definition=normalizeMaintenanceStandardDefinition({category:raw.category,chapter:raw.chapter,title:raw.title,workScope:raw.workScope,standardHours:raw.standardHours,...resolved},{allowUnspecifiedAircraft:!aircraftEnabled});
+ const definition=normalizeMaintenanceStandardDefinition({category:raw.category,allocationRole:raw.allocationRole,chapter:raw.chapter,title:raw.title,workScope:raw.workScope,standardHours:raw.standardHours,...resolved},{allowUnspecifiedAircraft:!aircraftEnabled});
  if(!aircraftEnabled){delete definition.aircraftCodes;delete definition.genericAircraft;}
  return definition;
 }
