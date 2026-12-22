@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { singleRoleFields } from "./public/maintenance-allocation-categories.mjs";
 import { nonroutineImportText } from "./maintenance-import-preview.mjs";
 
 export const NONROUTINE_IMPORT_SCHEMA = `-- Technical import provenance. No report, assignment or effective hours are created.
@@ -243,6 +244,7 @@ export function createNonroutineImportBatches({ db, transaction, preview, matchS
             const standard = row.match.status === "MATCHED" ? row.match.standard : null;
             return {
               clientId: randomId("mtnrditem"), category: standard?.category ?? row.item.category,
+              ...singleRoleFields(standard?.category ?? row.item.category, standard ? standard.allocationRole : row.item.allocationRole),
               chapter: standard?.chapter ?? row.item.chapter, title: standard?.title ?? row.item.title,
               reportExplanation: standard?.workScope ?? row.item.reportExplanation,
               standardHours: standard ? standard.standardHours : "", entries: [],

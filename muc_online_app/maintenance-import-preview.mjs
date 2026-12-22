@@ -1,4 +1,4 @@
-import {normalizeNonroutineCategory,assertActiveNonroutineCategory,singleRoleFields} from './public/maintenance-allocation-categories.mjs';
+import {normalizeNonroutineCategory,assertActiveNonroutineCategory,isActiveNonroutineCategory,singleRoleFields} from './public/maintenance-allocation-categories.mjs';
 import { NONROUTINE_CATEGORY_STRATEGIES } from "./maintenance-standards.mjs";
 
 function invalid(message) {
@@ -72,7 +72,10 @@ export function previewNonroutineImport({ rows, resolveFlight, existingWork, mat
       if (raw.rowNumber !== undefined && (!Number.isInteger(raw.rowNumber) || raw.rowNumber <= 0)) throw invalid("原始行号无效");
       const item = nonroutineImportText(raw);
       const flight = resolveFlight(raw, rowNumber);
-      const match = matchStandard(item, flight.aircraft_type);
+      const matched = matchStandard(item, flight.aircraft_type);
+      const match = { ...matched, candidates: (matched.candidates ?? []).filter(candidate => isActiveNonroutineCategory(candidate.category)) };
+      if (match.status === "NEEDS_SELECTION" && !match.candidates.length) throw invalid("没有可用于新增报工的有效标准");
+      if (match.standard) assertActiveNonroutineCategory(match.standard.category);
       if(requireDefinition&&match.status==='UNLISTED'&&(!item.category||!item.chapter||!item.title||!item.reportExplanation))
         throw invalid('未收录工作须填写类别、ATA、标题及工作描述');
       const existing = existingWork(flight.id);

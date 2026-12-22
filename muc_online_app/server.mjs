@@ -3744,7 +3744,7 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
     const selectionStandard=json(selectionSource?.standard_snapshot_json,null);
     const selectionDefinition=json(selectionSource?.definition_json,null);
     if(category)assertActiveNonroutineCategory(category,{previousCategory:previous.find(item=>item.clientId===raw.clientId)?.category??selectionDefinition?.category});
-    const allocation=safeSingleRoleFields(category,snapshot?.allocationRole??selectionStandard?.allocationRole??selectionDefinition?.allocationRole??raw.allocationRole);
+    const allocation=safeSingleRoleFields(category,snapshot?.allocationRole??selectionStandard?.allocationRole??selectionDefinition?.allocationRole??raw.allocationRole??previous.find(item=>item.clientId===raw.clientId)?.allocationRole);
     const allowedRoles = new Set(currentNonroutineRoles(category,allocation.allocationRole));
     if(allocation.allocationRole&&(raw.entries||[]).some(row=>!allowedRoles.has(normalizeMaintenanceSubtaskRole(row.role))))throw maintenanceReviewError("参与人员必须使用该项目冻结的单一工种",400);
     return {
