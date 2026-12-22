@@ -1,5 +1,5 @@
 const endpoint='/maintenance/approved-standard-batches';
-const template='操作,类别,ATA,标题,工作描述,标准工时,适用机型,通用适用,标准ID\r\n新增,试车,71,更换为审定标题,更换为审定描述,1.5,"A320,A321",否,\r\n';
+const template='操作,类别,ATA,标题,工作描述,标准工时,适用机型,通用适用,标准ID,分配工种\r\n新增,试车,71,更换为审定标题,更换为审定描述,1.5,"A320,A321",否,,\r\n';
 const pageSize=25;
 
 function confirmationIssues(items, selected) {

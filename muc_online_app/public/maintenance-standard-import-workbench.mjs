@@ -1,5 +1,5 @@
 const labels={READY:'可保存草稿',NEEDS_REVIEW:'同名项待核对',BLOCKED:'异常，不能保存',ALREADY_IMPORTED:'该来源已导入',SUCCESS:'已保存草稿',CONFLICT:'内容已变化',FAILED:'保存失败'};
-const template='类别,ATA,工作名称,工作范围,草稿工时,适用机型,通用适用,适用机型组ID,标准ID,标准版本\r\n单项工作,29,示例标准（请替换）,明确工作内容与范围,0,A320,否,,,\r\n';
+const template='类别,ATA,工作名称,工作范围,草稿工时,适用机型,通用适用,适用机型组ID,标准ID,标准版本,分配工种\r\n单项工作,29,示例标准（请替换）,明确工作内容与范围,0,A320,否,,,,\r\n';
 const protect=value=>/^[\s]*[=+\-@]/.test(String(value??''))?`'${value}`:String(value??'');
 const csv=rows=>'\uFEFF'+rows.map(row=>row.map(value=>'"'+protect(value).replaceAll('"','""')+'"').join(',')).join('\r\n');
 function download(text,filename){const url=URL.createObjectURL(new Blob([text],{type:'text/csv;charset=utf-8'})),link=document.createElement('a');link.href=url;link.download=filename;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
@@ -19,7 +19,7 @@ export function createStandardImportWorkbench({root,api,escapeHtml:escape,storag
  };
  async function refresh(explicit=false){if(disposed||busy)return;if(unsaved()&&(!explicit||!globalThis.confirm('重新核对会清除当前行选择和不同标准依据，是否继续？'))){status('未提交的标准导入内容已保留。');return;}if(!batch&&!saved)return;busy=true;render();try{const current=await api(path());if(disposed)return;batch=current;reason='';resetSelection();message='已按当前标准与引用状态重新核对。';}catch(error){message=`${error.message}；原批次和输入已保留。`;}finally{busy=false;render();}}
  const click=async event=>{const button=event.target.closest('button');if(!button||busy)return;
-  if(button.hasAttribute('data-si-template')){download('\uFEFF'+(aircraftEnabled?template:template.replace('适用机型,通用适用,','').replace('0,A320,否,,,','0,,')),'标准库草稿模板.csv');return;}
+  if(button.hasAttribute('data-si-template')){download('\uFEFF'+(aircraftEnabled?template:template.replace('适用机型,通用适用,','').replace('0,A320,否,,,,','0,,,,')),'标准库草稿模板.csv');return;}
   if(button.hasAttribute('data-si-refresh')||button.hasAttribute('data-si-resume'))return refresh(true);
   if(button.hasAttribute('data-si-prev')||button.hasAttribute('data-si-next')){page+=button.hasAttribute('data-si-next')?1:-1;render();return;}
   if(button.hasAttribute('data-si-export')){download(csv([['来源行','结果','说明','名称','标准ID','版本ID'],...(batch?.items||[]).map(row=>{const result=receipt?.results.find(item=>item.rowNumber===row.rowNumber);return [row.rowNumber,labels[result?.status||row.status],result?.reason||row.reason||'',row.title,result?.standardId||row.receipt?.standardId||row.target?.standardId||'',result?.versionId||row.receipt?.versionId||row.target?.versionId||''];})]),'标准库导入结果.csv');return;}
