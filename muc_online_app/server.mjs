@@ -2360,6 +2360,7 @@ function maintenanceRolesForOwner(ownerType, owner) {
   if (ownerType === "subtask") {
     const policy=owner?._nonroutinePolicy||maintenanceNonroutineEffectivePolicy(owner);
     if(policy?.allowedRoles)return policy.allowedRoles;
+    if(owner?._selectionAllowedRoles)return owner._selectionAllowedRoles;
     if(owner?.category===SINGLE_ROLE_CATEGORY||owner?.category==="试车"){
       const selected=owner?.id?db.prepare("select standard_snapshot_json from maintenance_nonroutine_selections where subtask_id=?").get(owner.id):null;
       if(selected||owner?.category===SINGLE_ROLE_CATEGORY)return currentNonroutineRoles(owner.category,json(selected?.standard_snapshot_json,null)?.allocationRole);
@@ -4844,7 +4845,7 @@ function maintenanceCalculatedHours(ownerType, owner, assignments) {
   const baseHours = maintenanceBaseHours(ownerType, owner);
   if (baseHours === null) return new Map();
   const policy = ownerType === "subtask" ? owner?._nonroutinePolicy || maintenanceNonroutineEffectivePolicy(owner) : null;
-  if (policy && (policy.strategy === "UNDECIDED" || policy.strategy === "ROLE_COMBINATION" && !policy.valid)) return new Map();
+  if (policy && (!["EQUAL","ROLE_COMBINATION"].includes(policy.strategy) || policy.strategy === "ROLE_COMBINATION" && !policy.valid || policy.allowedRoles && assignments.some(entry=>!policy.allowedRoles.includes(normalizeMaintenanceSubtaskRole(entry.role))))) return new Map();
   if (policy?.strategy === "ROLE_COMBINATION") {
     const roles = [...new Set(assignments.map(item=>normalizeMaintenanceSubtaskRole(item.role)))];
     const ratios = roles.map(role=>maintenanceRatioRuleForOwner(ownerType,owner,role,assignments));
@@ -4864,7 +4865,9 @@ function maintenanceCalculatedHours(ownerType, owner, assignments) {
     const totalCents = Math.round(baseHours * 100);
     const roles = maintenanceNonroutineRoleOrder.filter(role => assignments.some(item => normalizeMaintenanceSubtaskRole(item.role) === role));
     if (!roles.length) return new Map();
-    const raw = roles.map(role => totalCents * maintenanceRatioForOwner(ownerType, owner, role, assignments));
+    const ratios=roles.map(role=>maintenanceRatioRuleForOwner(ownerType,owner,role,assignments));
+    if(ratios.some(value=>typeof value!=="number"||!Number.isFinite(value)||value<0||value>1)||Math.abs(ratios.reduce((sum,value)=>sum+value,0)-1)>1e-8)return new Map();
+    const raw = ratios.map(value=>totalCents*value);
     const roleCents = raw.map(Math.floor);
     const order = raw.map((value, index) => ({ index, fraction: value - roleCents[index] }))
       .sort((left, right) => right.fraction - left.fraction || left.index - right.index);
@@ -5263,7 +5266,7 @@ function maintenanceArchivedNewSubtasks(flightId, input, status = "已确认", u
       status,
       remark: payload.remark
     };
-    if(selected)owner._nonroutinePolicy={allowedRoles:currentNonroutineRoles(payload.category,submission?.standard?.allocationRole)};
+    if(selected)owner._selectionAllowedRoles=currentNonroutineRoles(payload.category,submission?.standard?.allocationRole);
     const normalized = normalizeMaintenanceAssignments("subtask", owner, Array.isArray(raw?.assignments) ? raw.assignments : []);
     if (!normalized.length) throw maintenanceReviewError(`新增非例行 ${index + 1}：请至少选择一名人员`);
     const testRun=normalizeTestRunInput(raw,payload.category,new Map(allPeople('maintenance').filter(person=>personnelAccess.allows(user,'maintenance',person.id)).map(person=>[person.id,person])),{workDate:db.prepare('select date from maintenance_flights where id=?').get(flightId)?.date,required:testRunSortiesEnabled()&&payload.category==='试车'});
@@ -5393,7 +5396,7 @@ function rebuildMaintenanceReviewResults(row, manager, mode) {
   if (pending && existingHours.size) throw maintenanceReviewError("待审申请存在有效工时，请核对来源",409);
   if (row.ownerType === "flight" && assignments.some(item => item.role !== "放行")) captureMaintenanceAircraftHours(row.owner, manager);
   const calculatedHours = maintenanceCalculatedHours(row.ownerType, row.owner, assignments.filter(item => item.role !== "放行"));
-  if (!pending && row.ownerType === "subtask" && maintenanceNonroutineAssessment(row.owner) && assignments.some(item=>item.role!=="放行" && !calculatedHours.has(item.id))) throw maintenanceReviewError("当前非例行分配输入或冻结规则无法核算，请核对",409);
+  if (!pending && row.ownerType === "subtask" && assignments.some(item=>item.role!=="放行" && !calculatedHours.has(item.id))) throw maintenanceReviewError("当前非例行分配输入或冻结规则无法核算，请核对",409);
   db.prepare("delete from maintenance_hour_results where owner_type=? and owner_id=?").run(row.ownerType, row.ownerId);
   db.prepare("delete from maintenance_sortie_results where owner_type=? and owner_id=?").run(row.ownerType, row.ownerId);
   if(expanded&&!pending){
