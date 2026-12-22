@@ -7,7 +7,7 @@ export function createPerformanceWorkbench({root,api,escapeHtml:e,onRead}){
   const url=()=>'/maintenance/performance/'+month;
   const rows=(items,allowTransfer=false)=>items.map(r=>{
     const a=r.after||r.before;
-    return `<details class="perf-line"><summary>${e(a.name)} · ${e(a.role)}　${e(a.title)}　<b>${r.amount>0?'+':''}${hours(r.amount)}</b>　${e(r.work_month)} → ${e(r.settlement_month)}</summary>
+    return `<details class="perf-line mw-subsection"><summary>${e(a.name)} · ${e(a.role)}　${e(a.title)}　<b>${r.amount>0?'+':''}${hours(r.amount)}</b>　${e(r.work_month)} → ${e(r.settlement_month)}</summary>
       <p>${e([a.date,a.number,a.aircraft,a.team,a.source].filter(Boolean).join(' · '))}</p>
       <p>工时 ${hours(r.before?.amount||0)} → ${hours(r.after?.amount||0)}　${e(r.actor)} · ${time(r.stamp)}　${e(a.correctionReason||r.reason)}</p>
       <p>机会 ${e(a.flight)} · 工时 ${e(a.id)}${a.batch?' · 报工 '+e(a.batch):''}${a.review?' · 评议 '+e(a.review):''}${a.correction?' · 更正 '+e(a.correction):''}</p>
@@ -27,27 +27,27 @@ export function createPerformanceWorkbench({root,api,escapeHtml:e,onRead}){
     const issues=[...d.issues.waiting,...d.issues.changes];
     const alerts=d.notices.map(n=>`<details><summary>${e(n.kind)}　${e(n.month)}　${hours(n.delta)} · ${time(n.stamp)}</summary>${e(n.reason)}${n.kind==='跨期调整'?rows(d.cross.filter(r=>r.event_no===n.seq)):''}</details>`).join('');
     root.innerHTML=`<div class="perf-panel">
-      <div class="perf-tools"><strong>绩效管理</strong><div style="display:flex;gap:4px;align-items:center;max-width:100%"><button type="button" class="chip" data-month="${adjacent(-1)}" ${month==='1900-01'?'disabled':''}>上月</button><input type="month" data-settlement-month placeholder="YYYY-MM" min="1900-01" style="min-width:0;flex:1" value="${month}" max="${months()}" aria-label="结算月份"><button type="button" class="chip" data-month="${adjacent(1)}" ${month>=months()?'disabled':''}>下月</button></div><button class="chip" data-op="reload">刷新</button><button class="chip" data-op="export">导出 Excel</button></div>
+      <header class="mw-workbench-heading"><div><h3>工时账期</h3><p>按结算月核对绩效账、跨期补记与封账记录。</p></div></header><div class="perf-tools mw-filter"><div class="perf-month-control"><button type="button" class="chip" data-month="${adjacent(-1)}" ${month==='1900-01'?'disabled':''}>上月</button><input type="month" data-settlement-month placeholder="YYYY-MM" min="1900-01" value="${month}" max="${months()}" aria-label="结算月份"><button type="button" class="chip" data-month="${adjacent(1)}" ${month>=months()?'disabled':''}>下月</button></div><button class="chip" data-op="reload">刷新</button><button class="chip" data-op="export">导出 Excel</button></div>
       ${alerts?`<details class="perf-notices"><summary>绩效通知 · ${d.notices.length} 条未读</summary>${alerts}<button class="chip" data-op="read">以上标记已读</button></details>`:''}
-      <nav class="maintenance-tabs">${['月度账期','跨期补记','操作记录'].map(name=>`<button class="chip ${name===tab?'active':''}" data-tab="${name}">${name}</button>`).join('')}</nav>
+      <nav class="maintenance-tabs" aria-label="工时账期视图">${['月度账期','跨期补记','操作记录'].map(name=>`<button class="chip ${name===tab?'active':''}" data-tab="${name}" aria-pressed="${name===tab}">${name}</button>`).join('')}</nav>
       <div role="status"></div>
       ${tab==='跨期补记'?`<p>原作业月或结算月为 ${month} · 共 ${cross.length} 笔</p>
-        <input type="search" placeholder="人员、工种、工作、月份或航班" aria-label="查询跨期补记"><div data-cross>${rows(cross,true)}</div>`:
-      tab==='操作记录'?d.history.map(h=>`<details class="perf-line"><summary>${e(h.kind)} · 版本 ${h.seq} · ${time(h.stamp)} · ${hours(h.totals.total)}</summary>
+        <div class="mw-filter mw-subfilter"><label>查询跨期补记<input type="search" placeholder="人员、工种、工作、月份或航班" aria-label="查询跨期补记"></label></div><div data-cross>${rows(cross,true)}</div>`:
+      tab==='操作记录'?d.history.map(h=>`<details class="perf-line mw-subsection"><summary>${e(h.kind)} · 版本 ${h.seq} · ${time(h.stamp)} · ${hours(h.totals.total)}</summary>
         <p>${e(h.actor)}　${e(h.reason)}　净变化 ${hours(h.delta??0)}</p><button class="chip" data-op="export" data-version="${h.seq}">导出该版本</button>${rows(h.rows)}</details>`).join('')+
         d.legacy.map(h=>`<p>历史记录 · ${time(h.created_at)} · ${e(h.actor_id)} · ${e(h.reason)}</p>`).join('')||'<p>暂无操作记录</p>':
-      `${d.active?`<div class="perf-total"><strong>${month} · ${closed?'已封账':'开放'}</strong><b>${hours(t.total)}</b></div>
-        <p>例行 ${hours(t.routine)}　非例行 ${hours(t.nonroutine)}　跨期净额 ${hours(t.cross)}</p>
-        <details><summary>结算明细 · ${d.rows.length} 笔</summary>${rows(d.rows)}</details>
+      `${d.active?`<div class="perf-total"><div><strong>${month}</strong> <span class="mw-badge ${closed?'is-closed':'is-open'}">${closed?'已封账':'开放'}</span></div><div class="mw-metric"><small>结算合计</small><b>${hours(t.total)}</b></div></div>
+        <p class="perf-totals-note">例行 ${hours(t.routine)}　非例行 ${hours(t.nonroutine)}　跨期净额 ${hours(t.cross)}</p>
+        <details class="mw-section"><summary>结算明细 · ${d.rows.length} 笔</summary>${rows(d.rows)}</details>
         ${prev?`<details><summary>上次封账 ${hours(prev.totals.total)} · 本次变化 ${hours(t.total-prev.totals.total)} · ${new Set(since.map(r=>r.person_id)).size} 人</summary><p>${time(prev.stamp)}　${e(prev.actor)}</p>${rows(since)}</details>`:''}
-        <details><summary>未完成事项 · ${d.review.length} 项</summary>${d.review.map(r=>`<p>${e(r.date)} · ${e(r.flight_no)} · ${e(states[r.status]||r.status)} · ${e(r.item)}</p>`).join('')}</details>
+        <details class="mw-section"><summary>未完成事项 · ${d.review.length} 项</summary>${d.review.map(r=>`<p>${e(r.date)} · ${e(r.flight_no)} · ${e(states[r.status]||r.status)} · ${e(r.item)}</p>`).join('')}</details>
         ${d.issues.error?'<p role="alert">'+e(d.issues.error)+'</p>':''}
-        ${issues.length?`<details open><summary>需处理 · ${issues.length} 条</summary>${issues.map(x=>`<p>${e((x.after||x.before).name)}　${e(x.work)} · ${hours(x.delta)} · ${x.target?'尚未同步':'暂无开放月份'}</p>`).join('')}</details>`:''}
+        ${issues.length?`<details class="mw-section" open><summary>需处理 · ${issues.length} 条</summary>${issues.map(x=>`<p>${e((x.after||x.before).name)}　${e(x.work)} · ${hours(x.delta)} · ${x.target?'尚未同步':'暂无开放月份'}</p>`).join('')}</details>`:''}
         ${cross.length?`<details><summary>关联跨期记录 · ${cross.length} 笔</summary>${rows(cross)}</details>`:''}`:
         `<strong>首次启用前核对全部历史月份</strong><p>共 ${d.initial.length} 条已确认工时。请先导出，与线下已结算记录逐笔核对。历史封账月将保留，其他月份默认开放。若有差异请先更正，切勿重复启用。</p>
         <p>历史封账月　${e(d.oldPeriods.filter(p=>p.state==='CLOSED').map(p=>p.month).join('、')||'无')}</p>`}
-        ${can?`<textarea aria-label="操作依据" maxlength="2000" placeholder="操作依据（${op==='close'?'选填':'必填'}）"></textarea><button class="chip active" data-op="${op}" ${op==='close'&&(d.issues.error||d.issues.changes.length)?'disabled':''}>${label}</button>`:''}
-        <details><summary>年度账期 · ${month.slice(0,4)}</summary>${Array.from({length:12},(_,i)=>month.slice(0,5)+String(i+1).padStart(2,'0')).filter(m=>m<=months()).map(m=>`<button class="chip" data-month="${m}">${m} · ${d.periods.some(p=>p.month===m&&p.state==='CLOSED')?'已封账':'开放'}</button>`).join('')}</details>`}
+        ${can?`<div class="mw-action-row perf-period-action"><textarea aria-label="操作依据" maxlength="2000" placeholder="操作依据（${op==='close'?'选填':'必填'}）"></textarea><button class="chip active" data-op="${op}" ${op==='close'&&(d.issues.error||d.issues.changes.length)?'disabled':''}>${label}</button></div>`:''}
+        <details class="mw-subsection"><summary>年度账期 · ${month.slice(0,4)}</summary><div class="mw-month-grid">${Array.from({length:12},(_,i)=>month.slice(0,5)+String(i+1).padStart(2,'0')).filter(m=>m<=months()).map(m=>`<button class="chip" data-month="${m}">${m} · ${d.periods.some(p=>p.month===m&&p.state==='CLOSED')?'已封账':'开放'}</button>`).join('')}</div></details>`}
     </div>`;
     dirty=false;
   }

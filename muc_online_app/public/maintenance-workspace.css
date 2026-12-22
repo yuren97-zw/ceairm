@@ -212,3 +212,151 @@
 .nr-decisions small {grid-column:2}
 .nr-decisions input {accent-color:#106780}
 [data-maint-workspace] .nr-changed,[data-zero-note] {background:#fff5e5;color:#79460a}
+
+/* Unified controls for the five maintenance workspaces only. */
+#maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) {
+  --mu-control:36px;
+  --mu-radius:7px;
+  --mu-space:8px;
+  --mu-font:14px;
+}
+#maintenancePanel [data-maint-ui-tabs] {gap:var(--mu-space);padding-block:3px 5px}
+#maintenancePanel [data-maint-ui-v2] {padding:14px;min-width:0;border-radius:10px}
+#maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) :is(button:not(.mw-item):not(.icon-btn),input:not([type=checkbox],[type=radio],[type=range],[type=hidden]),select) {
+  box-sizing:border-box;min-height:var(--mu-control);font-size:var(--mu-font);line-height:1.25;border-radius:var(--mu-radius);
+}
+#maintenancePanel [data-maint-ui-tabs] .chip,
+#maintenancePanel [data-maint-ui-v2] button:not(.mw-item):not(.icon-btn) {
+  display:inline-flex;align-items:center;justify-content:center;min-width:0;padding:6px 11px;white-space:normal;
+}
+#maintenancePanel [data-maint-ui-tabs] .chip {flex:none;white-space:nowrap}
+#maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio],[type=range],[type=hidden]),select) {padding-block:5px}
+#maintenancePanel [data-maint-ui-v2] textarea {min-height:4.5em;border-radius:var(--mu-radius)}
+#maintenancePanel [data-maint-ui-v2] .mw-filter {gap:var(--mu-space);background:#f4f7fa}
+#maintenancePanel [data-maint-ui-v2] .mw-filter label {overflow-wrap:normal}
+#maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio]),select,textarea):focus {
+  outline:2px solid var(--brand,#0f5f7a);outline-offset:1px;
+}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-heading,.mw-workbench-heading) h3 {font-size:19px;line-height:1.3}
+#maintenancePanel [data-maint-ui-v2] .mw-actions {gap:var(--mu-space)}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-control input {
+  border:0;outline:0;margin:0;border-radius:0;background:transparent;
+}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-group {border-radius:var(--mu-radius)}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-group>summary {min-height:var(--mu-control)}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-group>p {padding:8px 11px 0;color:var(--muted)}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row {
+  display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,2.2fr);gap:8px;padding:8px 10px;align-items:center;
+}
+#maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row p {margin:0}
+#maintenancePanel [data-maint-ui-v2="reviews"] .mw-grid:has(.mw-detail:empty) {grid-template-columns:minmax(0,1fr)}
+#maintenancePanel [data-maint-ui-v2="standards"] .nr-library {max-width:none;width:100%}
+#maintenancePanel [data-maint-ui-v2="standards"] .nr-search {display:grid;grid-template-columns:minmax(0,1fr) auto;gap:var(--mu-space);align-items:center}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-list {border:1px solid var(--line);border-radius:var(--mu-radius);overflow:hidden;margin-block:8px}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row {
+  display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr) minmax(0,.75fr) minmax(0,1fr) auto;
+  gap:var(--mu-space);align-items:center;padding:8px 10px;border-bottom:1px solid var(--line);
+}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row:last-child {border-bottom:0}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-columns {background:#f4f7fa;color:var(--muted);font-size:12px;font-weight:600}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row small {display:block;color:var(--muted);font-size:12px}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row .mw-library-mobile-label {display:none}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-tools {margin:12px 0 0}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-panel {padding:0}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-tools input {width:145px;max-width:100%}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-tools {gap:var(--mu-space)}
+#maintenancePanel [data-maint-ui-v2] .mw-workbench-heading {display:flex;flex-wrap:wrap;align-items:center;gap:var(--mu-space);justify-content:space-between}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-metric,.mw-section) {padding:10px;border:1px solid var(--line);border-radius:var(--mu-radius);min-width:0}
+#maintenancePanel [data-maint-ui-v2] .mw-metric {background:#f4f7fa}
+#maintenancePanel [data-maint-ui-v2] .mw-action-row {display:flex;gap:var(--mu-space);flex-wrap:wrap;align-items:center}
+#maintenancePanel [data-maint-ui-v2] .mw-badge {color:var(--brand,#0f5f7a);background:#e8f4f7;border-radius:5px;padding:2px 6px}
+@media(max-width:680px) {
+  #maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) {--mu-control:44px}
+  #maintenancePanel [data-maint-ui-v2] {padding:9px}
+  /* Prevent focus auto-zoom without disabling the device's pinch zoom. */
+  #maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio]),select,textarea) {font-size:16px}
+  #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row {grid-template-columns:minmax(0,1fr);gap:4px}
+  #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row>div:first-child {grid-column:1/-1}
+  #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-columns {display:none}
+  #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row .mw-library-mobile-label {display:block}
+}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-month-control {display:flex;gap:6px;align-items:center;max-width:100%}
+#maintenancePanel [data-maint-ui-v2="corrections"] .hc-record-status {display:flex;flex-wrap:wrap;gap:6px 12px}
+#maintenancePanel [data-maint-ui-v2] .mw-badge.is-closed {background:#e4f3e9;color:#255842}
+#maintenancePanel [data-maint-ui-v2] .mw-badge.is-open {background:#e8f3f7;color:#23566c}
+#maintenancePanel [data-maint-ui-v2="hours"] {--mu-matrix-head:132px}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-aircraft-labels {padding-top:var(--mu-matrix-head)}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-aircraft-group-head {height:var(--mu-matrix-head);display:grid;gap:4px;align-content:start}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-aircraft-group-actions {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-aircraft-group-actions label {display:inline-flex;align-items:center;gap:6px;margin:0}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-matrix-empty {padding:10px 12px}
+#maintenancePanel [data-maint-ui-v2="corrections"] .hc-filter {grid-template-columns:minmax(0,1fr) auto;align-items:end}
+#maintenancePanel [data-maint-ui-v2="corrections"] .hc-filter button {margin:0;white-space:nowrap}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-tools {display:flex}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-month-control {flex:0 1 auto}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-month-control .chip {flex:none;white-space:nowrap}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-tools input {flex:0 1 145px;width:145px;min-width:113px}
+#maintenancePanel [data-maint-ui-v2="periods"] .mw-metric {display:grid;gap:2px}
+@media(max-width:680px) {
+  #maintenancePanel [data-maint-ui-v2="hours"] {--mu-matrix-head:144px}
+  #maintenancePanel [data-maint-ui-v2="corrections"] .hc-filter button {padding-inline:7px}
+}
+@media(max-width:680px) {
+  #maintenancePanel [data-maint-ui-v2="periods"] .perf-tools {display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #maintenancePanel [data-maint-ui-v2="periods"] .perf-month-control {grid-column:1/-1;display:grid;grid-template-columns:auto minmax(0,1fr) auto}
+  #maintenancePanel [data-maint-ui-v2="periods"] .perf-tools input {width:100%;min-width:0}
+  #maintenancePanel [data-maint-ui-v2] details>summary {min-height:var(--mu-control);align-content:center}
+}
+
+/* Detail, settings and confirmation surfaces for the same five workspaces. */
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subhead,.mw-subhead-row) {font-weight:650;color:var(--ink)}
+#maintenancePanel [data-maint-ui-v2] .mw-subhead {font-size:15px;line-height:1.45;margin:0 0 7px}
+#maintenancePanel [data-maint-ui-v2] .mw-subhead-row {
+  display:flex;align-items:center;justify-content:space-between;gap:var(--mu-space);flex-wrap:wrap;
+}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subsection,.mw-subform,.mw-library-detail .nr-review-card,[data-rule-history-workbench],.nr-work-final,.mw-standard-detail>.sm-card,[data-sm-import-root],.hc-card) {
+  box-sizing:border-box;min-width:0;max-width:100%;border:1px solid var(--line);
+  border-radius:var(--mu-radius);padding:10px 12px;margin-block:8px;background:var(--panel,#fff);overflow-wrap:anywhere;
+}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final)>fieldset {padding:0;margin:0;border:0}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final) legend {font-size:15px;color:var(--ink);font-weight:650}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subsection,[data-mw-disclosure^="preview-"],[data-mw-disclosure^="suggestion-"],.mw-standard-detail>details)>summary {
+  min-height:var(--mu-control);align-content:center;color:var(--brand,#0f5f7a);font-weight:600;
+  padding-block:3px;overflow-wrap:anywhere;
+}
+#maintenancePanel [data-maint-ui-v2] details.mw-subsection[open]>summary {border-bottom:1px solid var(--line);margin-bottom:8px}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-form-actions,.mw-month-grid) {display:flex;flex-wrap:wrap;align-items:center;gap:var(--mu-space)}
+#maintenancePanel [data-maint-ui-v2] .mw-form-actions {justify-content:flex-end;margin-top:10px}
+#maintenancePanel [data-maint-ui-v2] .mw-form-actions button {width:auto;max-width:100%}
+#maintenancePanel [data-maint-ui-v2] .mw-month-grid {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(142px,100%),1fr))}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subgrid,.nr-library-facts) {gap:var(--mu-space);min-width:0}
+#maintenancePanel [data-maint-ui-v2] .mw-subgrid>p {margin:0;border:1px solid var(--line);border-radius:var(--mu-radius);padding:8px}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.mw-standard-detail,[data-sm-import-root]) label {color:var(--muted);overflow-wrap:anywhere}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.mw-standard-detail,[data-sm-import-root]) :is(input:not([type=checkbox],[type=radio]),select,textarea) {color:var(--ink)}
+#maintenancePanel [data-maint-ui-v2] :is([data-sm-import-root],.sm-workbench,.si-workbench) input[type=file]::file-selector-button {
+  min-height:calc(var(--mu-control) - 10px);border:1px solid var(--line);border-radius:var(--mu-radius);
+  padding-inline:8px;margin-inline-end:8px;background:var(--brand-soft,#e8f4f7);color:var(--brand,#0f5f7a);
+}
+#maintenancePanel [data-maint-ui-v2="hours"] [data-rule-history-workbench] > p[role=status]:empty {display:none}
+#maintenancePanel [data-maint-ui-v2="periods"] .mw-subfilter {grid-template-columns:minmax(0,1fr)}
+#maintenancePanel [data-maint-ui-v2="periods"] .perf-line.mw-subsection {border:1px solid var(--line)}
+#maintenancePanel [data-maint-ui-v2="standards"] .mw-library-detail .nr-library-facts b {overflow-wrap:anywhere}
+body:has(#maintenancePage.active [data-maint-ui-v2="hours"]) :is(#appInputDialog,#appConfirmDialog) {
+  --mu-control:36px;width:min(94vw,520px);max-width:100%;border-radius:10px;
+}
+body:has(#maintenancePage.active [data-maint-ui-v2="hours"]) :is(#appInputDialog,#appConfirmDialog) :is(input,button:not(.icon-btn)) {min-height:var(--mu-control);border-radius:7px}
+body:has(#maintenancePage.active [data-maint-ui-v2="hours"]) :is(#appInputDialog,#appConfirmDialog) .form-actions {display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap}
+@media(max-width:680px) {
+  #maintenancePanel [data-maint-ui-v2] :is(.mw-subsection,.mw-subform,.mw-library-detail .nr-review-card,[data-rule-history-workbench],.nr-work-final,.mw-standard-detail>.sm-card,[data-sm-import-root],.hc-card) {padding:8px}
+  #maintenancePanel [data-maint-ui-v2] .nr-final-inputs {grid-template-columns:minmax(0,1fr)}
+  #maintenancePanel [data-maint-ui-v2] .mw-form-actions {justify-content:flex-start}
+  #maintenancePanel [data-maint-ui-v2] .mw-library-detail .nr-library-facts {grid-template-columns:repeat(2,minmax(0,1fr))}
+  #maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final) :is(input:not([type=checkbox],[type=radio]),select,textarea) {font-size:16px}
+  body:has(#maintenancePage.active [data-maint-ui-v2="hours"]) :is(#appInputDialog,#appConfirmDialog) {--mu-control:44px}
+  body:has(#maintenancePage.active [data-maint-ui-v2="hours"]) #appInputDialogValue {font-size:16px}
+}
+@media(max-width:680px) {
+  #maintenancePanel [data-maint-ui-v2="standards"] :is(.si-workbench,.sm-workbench) input[type=file] {font-size:16px}
+  #maintenancePanel [data-maint-ui-v2="standards"] :is(.si-workbench,.sm-workbench) input[type=file]::file-selector-button {font:inherit}
+}
