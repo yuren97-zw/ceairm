@@ -4943,29 +4943,81 @@ function maintenanceReportPagination(pagination = {}) {
   return `<div class="maintenance-report-pagination"><span>共 ${escapeHtml(pagination.total)} 条 · 第 ${escapeHtml(pagination.page)} / ${escapeHtml(pagination.pages)} 页</span><div><button class="btn secondary" type="button" data-maint-report-page="${Math.max(1, Number(pagination.page || 1) - 1)}" ${Number(pagination.page || 1) <= 1 ? "disabled" : ""}>上一页</button><button class="btn secondary" type="button" data-maint-report-page="${Math.min(Number(pagination.pages || 1), Number(pagination.page || 1) + 1)}" ${Number(pagination.page || 1) >= Number(pagination.pages || 1) ? "disabled" : ""}>下一页</button></div></div>`;
 }
 
+
+const testRunReportStates=new Map();
+function testRunReportSessionKey(){
+  if(!state.user?.id)return '';
+  return JSON.stringify([state.user.id,state.user.personId,state.user.rbacPermissions||[],state.user.dataScopes||[]]);
+}
+function clearTestRunReportStates(){
+ testRunReportStates.clear();
+ for(const output of document.querySelectorAll('[data-test-run-output]'))output.replaceChildren();
+}
+function testRunReportState(which){
+ const session=testRunReportSessionKey(),existing=testRunReportStates.get(which);
+ if(existing?.session===session)return existing;
+ const current=new Date(Date.now()+8*60*60*1000).toISOString().slice(0,7);
+ const month=which==='own'&&/^\d{4}-\d{2}$/.test(state.maintenanceMonth||'')?state.maintenanceMonth:current;
+ const initial={session,month,nonce:0,data:null,loading:false,error:'',notice:''};
+ testRunReportStates.set(which,initial);return initial;
+}
+function testRunReportDataHtml(which,target){
+ if(target.loading)return '<p>查询中…</p>';
+ if(target.error)return `<p role="status">${escapeHtml(target.error)}</p>`;
+ const data=target.data;
+ if(!data)return '';
+ return `<p>已确认 <strong>${Number(data.confirmedSorties)||0}</strong> 架次；待确认 <strong>${Number(data.pendingSorties)||0}</strong> 架次</p><div class="table-scroll"><table><thead><tr><th>试车人</th><th>班组</th><th>已确认</th><th>待确认</th></tr></thead><tbody>${data.people.map(row=>`<tr><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.team)}</td><td>${Number(row.confirmedSorties)}</td><td>${Number(row.pendingSorties)}</td></tr>`).join('')}</tbody></table></div><details><summary>试车架次明细（${data.rows.length} 条）</summary><div class="table-scroll"><table><thead><tr><th>日期</th><th>机号</th><th>工作</th><th>试车人</th><th>架次</th><th>状态</th></tr></thead><tbody>${data.rows.map(row=>`<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.aircraftNo)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.name)}</td><td>${Number(row.sorties)}</td><td>${row.status==='CONFIRMED'?'已确认':'待确认'} ${which==='manage'&&row.status==='CONFIRMED'&&hasRbac('maintenance.archive.modify')?`<button class="btn secondary" type="button" data-test-run-correct="${escapeHtml(row.subtaskId)}">更正 / 履历</button>`:''}</td></tr>`).join('')}</tbody></table></div></details><div data-test-run-correction>${target.notice?escapeHtml(target.notice):''}</div>`;
+}
 function testRunReportPanel(manage=false){
  const which=manage?'manage':'own';
- const baseMonth=state.maintenanceMonth||new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Shanghai'}).slice(0,7);
- const month=/^\d{4}-\d{2}$/.test(baseMonth)?baseMonth:new Date().toISOString().slice(0,7);
- return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(month)}"></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite"></div></section>`;
+ const saved=testRunReportState(which);
+ return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(saved.month)}"></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite">${testRunReportDataHtml(which,saved)}</div></section>`;
 }
-function testRunReportParams(panel){
- const month=panel.querySelector('[data-test-run-month]').value;
- if(!/^\d{4}-\d{2}$/.test(month))throw Error('请选择统计月份');
- const [y,m]=month.split('-').map(Number), days=new Date(Date.UTC(y,m,0)).getUTCDate();
- return new URLSearchParams({scope:panel.dataset.testRunPanel,dateFrom:month+'-01',dateTo:month+'-'+days});
+function testRunReportParams(which,month){
+ if(!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month))throw Error('请选择有效统计月份');
+ const [y,m]=month.split('-').map(Number),days=new Date(Date.UTC(y,m,0)).getUTCDate();
+ return new URLSearchParams({scope:which,dateFrom:month+'-01',dateTo:month+'-'+days});
 }
-async function fetchTestRunReport(panel){
- const output=panel.querySelector('[data-test-run-output]');
- output.textContent='查询中…';
+function paintTestRunReport(which,saved){
+ if(testRunReportStates.get(which)!==saved||saved.session!==testRunReportSessionKey())return;
+ for(const panel of document.querySelectorAll('[data-test-run-panel]')){
+  if(panel.dataset.testRunPanel!==which)continue;
+  const input=panel.querySelector('[data-test-run-month]');
+  if(input&&input.value!==saved.month)input.value=saved.month;
+  const output=panel.querySelector('[data-test-run-output]');
+  if(output)output.innerHTML=testRunReportDataHtml(which,saved);
+ }
+}
+async function fetchTestRunReport(which,month,{notice=''}={}){
+ const saved=testRunReportState(which),nonce=++saved.nonce;
+ if(!saved.session)return;
+ saved.month=month;saved.data=null;saved.loading=true;saved.error='';saved.notice='';
+ paintTestRunReport(which,saved);
+ const current=()=>testRunReportStates.get(which)===saved&&saved.session===testRunReportSessionKey()&&saved.nonce===nonce;
  try{
-  const data=await apiRequest('/maintenance/test-run-sorties?'+testRunReportParams(panel));
-  if(!panel.isConnected)return;
-  output.innerHTML=`<p>已确认 <strong>${Number(data.confirmedSorties)||0}</strong> 架次；待确认 <strong>${Number(data.pendingSorties)||0}</strong> 架次</p><div class="table-scroll"><table><thead><tr><th>试车人</th><th>班组</th><th>已确认</th><th>待确认</th></tr></thead><tbody>${data.people.map(row=>`<tr><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.team)}</td><td>${Number(row.confirmedSorties)}</td><td>${Number(row.pendingSorties)}</td></tr>`).join('')}</tbody></table></div><details><summary>试车架次明细（${data.rows.length} 条）</summary><div class="table-scroll"><table><thead><tr><th>日期</th><th>机号</th><th>工作</th><th>试车人</th><th>架次</th><th>状态</th></tr></thead><tbody>${data.rows.map(row=>`<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.aircraftNo)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.name)}</td><td>${Number(row.sorties)}</td><td>${row.status==='CONFIRMED'?'已确认':'待确认'} ${panel.dataset.testRunPanel==='manage'&&row.status==='CONFIRMED'&&hasRbac('maintenance.archive.modify')?`<button class="btn secondary" type="button" data-test-run-correct="${escapeHtml(row.subtaskId)}">更正 / 履历</button>`:''}</td></tr>`).join('')}</tbody></table></div></details><div data-test-run-correction></div>`;
- }catch(error){if(panel.isConnected)output.textContent=error.message;}
+  const data=await apiRequest('/maintenance/test-run-sorties?'+testRunReportParams(which,month));
+  if(!current())return;
+  saved.data=data;saved.notice=notice;
+ }catch(error){
+  if(!current())return;
+  saved.error=error.message||'试车架次查询未完成';
+  if(error.status===401){clearTestRunReportStates();await handleAuthExpired();return;}
+ }finally{
+  if(current()){saved.loading=false;paintTestRunReport(which,saved);}
+ }
 }
+document.addEventListener('change',event=>{
+ const input=event.target;if(!input?.matches?.('[data-test-run-month]'))return;
+ const panel=input.closest('[data-test-run-panel]');if(!panel)return;
+ const which=panel.dataset.testRunPanel,saved=testRunReportState(which);
+ if(saved.month===input.value)return;
+ saved.month=input.value;saved.nonce++;saved.loading=false;saved.data=null;saved.error='';saved.notice='';
+ paintTestRunReport(which,saved);
+});
 async function openTestRunCorrection(panel,id){
  const target=panel.querySelector('[data-test-run-correction]');
+ if(!target)return;
+ const session=testRunReportSessionKey(),which=panel.dataset.testRunPanel;
  target.textContent='加载试车架次履历…';
  try{
   const info=await apiRequest('/maintenance/test-run-sorties/'+encodeURIComponent(id)+'/corrections');
@@ -4981,7 +5033,7 @@ async function openTestRunCorrection(panel,id){
    const raw=new FormData(form),body={action,revision:record.revision,reason:raw.get('reason'),testRunPersonIds:[raw.get('test-run-0'),raw.get('test-run-1')].filter(Boolean),testRunWorkDate:raw.get('test-run-date')};
    const key=JSON.stringify(body);if(!requestByContent.has(key))requestByContent.set(key,'run_'+(globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+'_'+Math.random().toString(36).slice(2)));
    for(const button of form.querySelectorAll('button'))button.disabled=true;
-   try{await apiRequest('/maintenance/test-run-sorties/'+encodeURIComponent(id)+'/corrections',{method:'POST',body:{...body,requestId:requestByContent.get(key)}});await fetchTestRunReport(panel);const result=panel.querySelector('[data-test-run-correction]');if(result)result.textContent='试车架次更正已记录。';}
+   try{await apiRequest('/maintenance/test-run-sorties/'+encodeURIComponent(id)+'/corrections',{method:'POST',body:{...body,requestId:requestByContent.get(key)}});if(testRunReportSessionKey()===session)await fetchTestRunReport(which,testRunReportState(which).month,{notice:'试车架次更正已记录。'});}
    catch(error){form.querySelector('[role=status]').textContent=error.message;for(const button of form.querySelectorAll('button'))button.disabled=false;}
   });
  }catch(error){target.textContent=error.message;}
@@ -4989,10 +5041,11 @@ async function openTestRunCorrection(panel,id){
 document.addEventListener('click',event=>{
  const btn=event.target.closest?.('[data-test-run-load],[data-test-run-export],[data-test-run-correct]');if(!btn)return;
  const panel=btn.closest('[data-test-run-panel]');if(!panel)return;
- if(btn.hasAttribute('data-test-run-load'))fetchTestRunReport(panel);
+ const which=panel.dataset.testRunPanel,month=panel.querySelector('[data-test-run-month]').value;
+ if(btn.hasAttribute('data-test-run-load'))fetchTestRunReport(which,month);
  if(btn.hasAttribute('data-test-run-correct'))openTestRunCorrection(panel,btn.dataset.testRunCorrect);
  if(btn.hasAttribute('data-test-run-export')){
-  try{window.location.assign('/api/maintenance/test-run-sorties/export.xlsx?'+testRunReportParams(panel));}catch(error){panel.querySelector('[data-test-run-output]').textContent=error.message;}
+  try{window.location.assign('/api/maintenance/test-run-sorties/export.xlsx?'+testRunReportParams(which,month));}catch(error){panel.querySelector('[data-test-run-output]').textContent=error.message;}
  }
 });
 
@@ -5025,6 +5078,7 @@ function clearMaintenanceReportAccessState(message='',loading=false,render=true)
   state.maintenanceReport=null;state.maintenanceReportOptions={people:[],teams:[]};
   state.maintenanceReportNonroutineDetails.clear();state.maintenanceReportOpportunityDetails.clear();
   state.maintenanceReportLoading=loading;state.maintenanceReportError=message;
+  if((!render&&!loading)||(/资格已变化|访问被撤销/.test(message)))clearTestRunReportStates();
   for(const id of ['maintenanceDataDetailDialog','maintenanceReportExportDialog']){const dialog=document.querySelector('#'+id);if(dialog?.open)dialog.close();}
   const body=document.querySelector('#maintenanceDataDetailDialogBody');if(body)body.textContent='';
   if(render)renderMaintenanceReportAccessState();else document.querySelector('.maintenance-report-panel')?.remove();
