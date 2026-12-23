@@ -74,7 +74,7 @@ test("enabled imported submission includes existing formal work but shared-draft
   Object.assign(context,{
     maintenanceService:{async getReports(){return {report};},async saveNonroutineDraft(id,payload){saved={id,payload};return {draft:{version:4}};}},
     ensureMaintenanceDialogs(){},normalizePeople:people=>people,syncMaintenanceWorkReportViewport(){},renderMaintenanceWorkReportDialog(){},
-    closeDialog(){},async refreshMaintenance(){}
+    maintenanceWorkReportRequest:0,showMaintenanceWorkNotice(text){context.lastWorkNotice=text;},closeDialog(){},async refreshMaintenance(){}
   });
   for(const name of ['initializeMaintenanceWorkSelections','openMaintenanceWorkReportDialog','saveMaintenanceNonroutineDraft']) {
     const start=app.indexOf(`${name==='initializeMaintenanceWorkSelections'?'':'async '}function ${name}(`);
@@ -92,6 +92,7 @@ test("enabled imported submission includes existing formal work but shared-draft
   assert.equal(saved.payload.items.length,1);
   assert.equal(saved.payload.items[0].clientId,'imported-one');
   assert.equal(saved.payload.version,3);
+  assert.equal(context.lastWorkNotice,'共享草稿已保存，尚未正式提报。');
 });
 
 test('manual source editor preserves missing inputs, offers four active categories and preserves its existing reserved category and sends explicit source references',()=>{

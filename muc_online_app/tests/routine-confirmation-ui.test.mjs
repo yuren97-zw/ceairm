@@ -13,7 +13,7 @@ function harness(accept = true) {
   const draft = { reportType: 'routine', busy: false, people: [{id:'person', name:'测试人员'}], contexts: [{ownerType:'flight', entries:[{id:'existing',role:'接机',personId:'person'}]}], feedback: '原文', releasePersonId: 'release', draftVersion: 1, report: { flight: { id: 'flight' }, progress: { batches: {} } } };
   const context = vm.createContext({ state: { maintenanceWorkReportDraft: draft }, window: { confirm: text => { calls.push(['confirm', text]); return accept; } }, $: () => null,
     maintenanceWorkReleaseUserId: () => 'release', maintenanceWorkReportEntries: () => [{ role: '接机', personId: 'person' }],
-    renderMaintenanceWorkReportDialog: () => calls.push(['render']), closeDialog: () => calls.push(['close']), refreshMaintenance: async () => calls.push(['refresh']),
+    renderMaintenanceWorkReportDialog: () => calls.push(['render']), showMaintenanceWorkNotice: text => calls.push(['notice',text]), closeDialog: () => calls.push(['close']), refreshMaintenance: async () => calls.push(['refresh']),
     maintenanceService: { submitReport: async (...args) => calls.push(['submit', ...args]) } });
   vm.runInContext(submitSource, context);
   return { context, calls, draft };
@@ -27,6 +27,7 @@ test('routine confirmation submits once and busy guards repeated clicks', async 
   const h = harness(); await h.context.submitMaintenanceWorkReport(); await h.context.submitMaintenanceWorkReport();
   assert.equal(h.calls.filter(call => call[0] === 'confirm').length, 1);
   assert.equal(h.calls.filter(call => call[0] === 'submit').length, 1);
+  assert.deepEqual(h.calls.filter(call=>call[0]==='notice'),[['notice','例行已提报。']]);
   assert.deepEqual(JSON.parse(JSON.stringify(h.calls.find(call=>call[0]==='submit')[3].assignmentChanges)),{added:[],removedAssignmentIds:[]});
 });
 test('failed submission retains input and allows retry', async () => {

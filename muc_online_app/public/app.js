@@ -341,6 +341,7 @@ async function navigate(path, options = {}) {
 }
 
 function showLoginPage(message = "") {
+  $("#maintenanceWorkNotice")?.remove();
   clearMaintenanceReportAccessState('',false,false);
   clearTimeout(state.maintenanceReportSearchTimer);state.maintenanceReportSearch='';state.maintenanceReportTeam='';state.maintenanceReportUserId='';state.maintenanceReportSearchComposing=false;
   state.maintenanceReportOpenNonroutineIds.clear();state.maintenanceReportOpenOpportunityIds.clear();
@@ -5628,7 +5629,7 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261222-category-closure-r3').then(m=>{
+      import('./nonroutine-library.mjs?v=20261222-category-closure-p3').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
@@ -5638,7 +5639,7 @@ function renderMaintenance() {
         const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
-      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-r3'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-r3');
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-p3'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-p3');
       load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
         root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
         importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
@@ -8142,7 +8143,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           openingPicker=true;
           reviewed.disabled=unlisted.disabled=true;
           try {
-            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
             if(!isCurrent())return;
             await openExecutionStandardPicker({
               parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
@@ -8481,9 +8482,15 @@ function initializeMaintenanceWorkSelections(contexts) {
   return { selections, selectionOrder, nextOrder };
 }
 
+let maintenanceWorkReportRequest=0;
 async function openMaintenanceWorkReportDialog(flightId, reportType = "routine") {
   ensureMaintenanceDialogs();
-  const { report } = await maintenanceService.getReports(flightId);
+  const request=++maintenanceWorkReportRequest, user=state.user, page=state.activePage, tab=state.maintenanceTab;
+  const current=()=>request===maintenanceWorkReportRequest&&user?.id===state.user?.id&&page===state.activePage&&tab===state.maintenanceTab;
+  let report;
+  try{({report}=await maintenanceService.getReports(flightId));}
+  catch(error){if(!current())return;throw error;}
+  if(!current())return;
   if (["nonroutine","nonroutine-create"].includes(reportType)&&["待复核","已确认"].includes(report.flight?.status)){
     await refreshMaintenance().catch(()=>{});
     throw new Error("该维修机会已进入复核或归档；遗漏的非例行工作请由有权复核人员补录。");
@@ -8603,7 +8610,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
         flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.filter(item=>item.category!=="试车").map(item=>item.standardSnapshot?.id).filter(Boolean),
@@ -8619,7 +8626,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
             for(const role of item.roles){current.selections.set(`${item.key}|${role}`,new Set());current.selectionOrder.set(`${item.key}|${role}`,new Map());}
             current.activeContextKey=item.key;current.activeRole=item.roles[0]||'';
           }
-          current.message=projects[0].standard?`已选用 ${projects.length} 项标准工作。`:'已登记并选用，正式报工后进入评议。';
+          current.message=projects[0].standard?`已选用 ${projects.length} 项标准工作。尚未保存或提报。`:'已登记并选用，正式报工后进入评议。';
           renderMaintenanceWorkReportDialog();return true;
         }});
     }catch(error){current.message=error.message;}
@@ -8630,7 +8637,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
@@ -8824,7 +8831,7 @@ function renderMaintenanceWorkReportDialog() {
       <div class="maintenance-work-role-groups">${maintenanceWorkReportRoleGroups() || '<div class="status-line">当前没有需要选择人员的工种。</div>'}</div>
       ${context ? `<div class="maintenance-picker-tools"><select id="maintWorkReportTeam" aria-label="人员分类">${categoryOptions}</select><span class="maintenance-selected-count">已选 ${total} 人次</span><input id="maintWorkReportSearch" class="search" type="search" value="${escapeHtml(draft.search)}" placeholder="姓名 / 工号" aria-label="搜索姓名或工号" autocomplete="off"></div><div id="maintenanceWorkReportPicker" class="maintenance-people-picker">${renderMaintenanceWorkReportPicker()}</div>` : ""}
       ${isCreateNonroutine && context?.ownerType === "subtask" ? "" : activeFeedback}
-      <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
+      <div class="maintenance-review-message ${draft.message ? "show" : ""}" role="status" aria-live="polite">${escapeHtml(draft.message)}</div>
 <div class="form-actions maintenance-work-report-actions">${isCreateNonroutine && Number(draft.draftVersion || 0) > 0 && hasRbac("maintenance.nonroutine.delete.own") ? `<button class="btn danger secondary" type="button" data-maint-work-delete-draft ${draft.busy ? "disabled" : ""}>删除草稿</button>` : ""}<button class="btn secondary" type="button" data-close="maintenanceWorkReportDialog">取消</button>${isCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-work-save-draft ${draft.busy ? "disabled" : ""}>${nrChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "routine" ? `<button class="btn secondary" type="button" data-maint-work-save-routine ${draft.busy || (draft.report.routine.locked && !rosterChanged) ? "disabled" : ""}>${rosterChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "nonroutine" ? `<button class="btn secondary" type="button" data-maint-work-save-nonroutine ${draft.busy ? "disabled" : ""}>${nrChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "finalize" ? `<button class="btn secondary" type="button" data-maint-work-save-confirmation ${draft.busy ? "disabled" : ""}>保存</button>` : ""}<button class="btn" type="button" data-maint-work-submit ${draft.busy || importedSubmissionPending || (draft.reportType === "routine" && draft.report.routine.locked) ? "disabled" : ""}>${importedSubmissionPending ? "正式报工（待开放）" : draft.reportType === "finalize" ? "确认并提交复核" : draft.reportType === "routine" ? "提交" : "提交并锁定"}</button></div>
     </form>`;
   if (maintenanceWorkUsesPicker(draft)) {
@@ -8929,12 +8936,28 @@ function nonroutineRosterRequest(draft) {
     deletedSubtaskIds:[...draft.deletedSubtaskIds]};
 }
 
+function showMaintenanceWorkNotice(message) {
+  const panel=$("#maintenancePanel");
+  if(!panel)return;
+  let notice=$("#maintenanceWorkNotice");
+  if(!notice){
+    notice=document.createElement("p");
+    notice.id="maintenanceWorkNotice";
+    notice.className="status-line maintenance-work-notice";
+    notice.setAttribute("role","status");
+    notice.setAttribute("aria-live","polite");
+    notice.setAttribute("aria-atomic","true");
+    panel.before(notice);
+  }
+  notice.textContent=message;
+}
+
 async function saveMaintenanceNonroutineDraft() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.reportType !== "nonroutine-create" || draft.busy) return;
   if (!confirmNonroutineRoster(draft)) return;
   draft.busy = true;
-  draft.message = "正在保存共享草稿...";
+  draft.message = "正在保存共享草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
     const items = maintenanceNonroutinePayload({preserveIncomplete:true});
@@ -8947,7 +8970,7 @@ async function saveMaintenanceNonroutineDraft() {
       : await maintenanceService.saveNonroutineDraft(draft.report.flight.id,{
           ...changes,items:items.filter(item=>item.temporary),version:draft.draftVersion
         });
-    if (result.needsRoutineDispatch) alert("人员已更新，请联系管理端补派例行报工人员。");
+    showMaintenanceWorkNotice(result.needsRoutineDispatch?"草稿已保存。人员已更新，请联系管理端补派例行报工人员。":"共享草稿已保存，尚未正式提报。");
     draft.draftVersion = result.draft?.version ?? draft.draftVersion;
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
@@ -8983,7 +9006,7 @@ async function saveMaintenanceRoutineDraft() {
   const assignmentChanges = maintenanceRoutineAssignmentChanges();
   if (!confirmMaintenanceRoutineAssignments(assignmentChanges, false)) return;
   draft.busy = true;
-  draft.message = "正在保存例行草稿...";
+  draft.message = "正在保存例行草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
     await maintenanceService.saveRoutineDraft(draft.report.flight.id, {
@@ -8993,6 +9016,7 @@ async function saveMaintenanceRoutineDraft() {
       feedback: draft.feedback,
       version: draft.draftVersion
     });
+    showMaintenanceWorkNotice("例行草稿已保存，尚未正式提报。");
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -9007,7 +9031,7 @@ async function saveMaintenanceNonroutineReport() {
   if (!draft || draft.reportType !== "nonroutine" || draft.busy) return;
   if (!confirmNonroutineRoster(draft)) return;
   draft.busy = true;
-  draft.message = "正在保存非例行工作和报工草稿...";
+  draft.message = "正在保存非例行草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
     const result = await maintenanceService.submitReport(draft.report.flight.id, "nonroutine", {
@@ -9016,7 +9040,7 @@ async function saveMaintenanceNonroutineReport() {
       items: maintenanceNonroutinePayload({ preserveIncomplete: true }),
       draftVersion:draft.draftVersion
     });
-    if (result.needsRoutineDispatch) alert("人员已更新，请联系管理端补派例行报工人员。");
+    showMaintenanceWorkNotice(result.needsRoutineDispatch?"草稿已保存。人员已更新，请联系管理端补派例行报工人员。":"非例行草稿已保存，尚未正式提报。");
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -9038,9 +9062,10 @@ async function submitMaintenanceWorkReport() {
   if (assignmentChanges && !confirmMaintenanceRoutineAssignments(assignmentChanges, true)) return;
   draft.releasePersonId = maintenanceWorkReleaseUserId() || draft.releasePersonId;
   draft.busy = true;
-  draft.message = draft.reportType === "finalize" ? "正在校验并提交待复核数据..." : "正在提交并锁定报工...";
+  draft.message = draft.reportType === "finalize" ? "正在提交复核，请勿重复点击。" : "正在提交报工，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
+    let notice="例行已提报。";
     if (draft.reportType === "routine") await maintenanceService.submitReport(draft.report.flight.id, "routine", {
       assignmentChanges,
       feedback: draft.feedback,
@@ -9055,8 +9080,11 @@ async function submitMaintenanceWorkReport() {
         version: draft.report.progress?.batches?.nonroutine?.version ?? null,
         draftVersion: draft.draftVersion
       });
-      if (result.needsRoutineDispatch) alert("人员已更新，请联系管理端补派例行报工人员。");
-    } else await maintenanceService.finalizeReports(draft.report.flight.id, { routineEntries: draft.contexts.find(item => item.ownerType === "flight") ? maintenanceWorkReportEntries(draft.contexts.find(item => item.ownerType === "flight")) : [], nonroutineItems: maintenanceNonroutinePayload(), deletedSubtaskIds: [...draft.deletedSubtaskIds], feedback: draft.feedback });
+      notice=result.needsRoutineDispatch?"非例行已提报。人员已更新，请联系管理端补派例行报工人员。":"非例行已提报。";
+    } else {const {flight}=await maintenanceService.finalizeReports(draft.report.flight.id, { routineEntries: draft.contexts.find(item => item.ownerType === "flight") ? maintenanceWorkReportEntries(draft.contexts.find(item => item.ownerType === "flight")) : [], nonroutineItems: maintenanceNonroutinePayload(), deletedSubtaskIds: [...draft.deletedSubtaskIds], feedback: draft.feedback });
+      notice=flight?.status==="待复核"?"已提交，待复核。":flight?.status==="已确认"?"任务已确认，绩效结算以工时账期为准。":"报工确认已提交，请在任务列表核对状态。";
+    }
+    showMaintenanceWorkNotice(notice);
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -9288,7 +9316,7 @@ function renderMaintenanceReviewDialog() {
       <div class="maintenance-review-roles">${task.testRunPeople?.length?`<p class="status-line">试车架次 · ${escapeHtml(task.testRunWorkDate||'')} · ${task.testRunPeople.map(row=>escapeHtml(row.name)+' '+(Number(row.halfUnits)/2)+' 架次').join(' / ')} · ${task.testRunSortieStatus==='CONFIRMED'?'已确认':task.testRunSortieStatus==='VOID'?'已冲销':'待确认'}</p>`:''}${task.roles.map(role => maintenanceReviewRoleHtml(task, role, peopleById)).join("")}</div>
     </article>`).join("")}${draft.newSubtasks.map((task, index) => maintenanceArchivedNewSubtaskHtml(task, peopleById, index)).join("")}</div>
     ${flight.requiresChangeReason || draft.newSubtasks.length ? `<label class="maintenance-review-reason"><strong>${flight.requiresChangeReason ? "修改原因" : "补录原因（已完成工作漏报）"}</strong><textarea data-maint-review-reason rows="2" placeholder="请填写本次${flight.requiresChangeReason ? "修改" : "补录"}原因" ${!draft.canEdit || draft.busy ? "disabled" : ""}>${escapeHtml(draft.reason || "")}</textarea></label>` : ""}
-    <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
+    <div class="maintenance-review-message ${draft.message ? "show" : ""}" role="status" aria-live="polite">${escapeHtml(draft.message)}</div>
     ${signaturesHtml}
     <div class="form-actions maintenance-review-actions ${flight.requiresChangeReason ? "archive-mode" : ""}"><button class="btn secondary" type="button" data-close="maintenanceReviewDialog">取消</button>${draft.canEdit ? `<button class="btn" type="button" data-maint-review-save ${draft.busy ? "disabled" : ""}>${flight.requiresChangeReason ? "保存归档修改" : "保存"}</button>${flight.requiresChangeReason ? "" : `<button class="btn" type="button" data-maint-review-confirm ${draft.busy ? "disabled" : ""}>确认整棵任务树</button>`}` : ""}</div>`;
   const tree = body.querySelector(".maintenance-review-tree");
@@ -9358,11 +9386,12 @@ async function submitMaintenanceReview(mode) {
     }
   }
   draft.busy = true;
-  draft.message = mode === "confirm" ? "正在校验并确认整棵任务树..." : "正在保存人员和工时...";
+  draft.message = mode === "confirm" ? "正在复核确认，请勿重复点击。" : "正在保存，请勿重复点击。";
   renderMaintenanceReviewDialog();
   try {
     const { review } = await maintenanceService.saveReview(draft.review.flight.id, mode, maintenanceReviewPayload(), draft.reason || "", maintenanceReviewNewSubtaskPayload(), { routineElectronicSigned: draft.routineElectronicSigned, nonroutineElectronicSigned: draft.nonroutineElectronicSigned });
     if (mode === "confirm") {
+      showMaintenanceWorkNotice(review.flight.status==="已确认"?"任务已确认，绩效结算以工时账期为准。":"复核已提交，请在任务列表核对状态。");
       closeDialog($("#maintenanceReviewDialog"));
       await refreshMaintenance();
       return;
@@ -10472,7 +10501,7 @@ document.addEventListener("click", async event => {
     if(draft.review.sourceSelectionRequired){
       const parent=$("#maintenanceReviewDialog");
       try{
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-r3');
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
         await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
           entryPoint:'review',existingIds:draft.newSubtasks.filter(task=>task.category!=="试车").map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
       }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}
@@ -12244,7 +12273,7 @@ async function init() {
     return;
   }
   try {
-    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure-r3");
+    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure-p3");
     subtaskCategories=maintenanceAllocationCategories.NONROUTINE_CATEGORIES;
     activeNonroutineCategories=maintenanceAllocationCategories.ACTIVE_NONROUTINE_CATEGORIES;
     NONROUTINE_COMBINATION_CATEGORIES=maintenanceAllocationCategories.NONROUTINE_COMBINATION_CATEGORIES;

@@ -2073,11 +2073,11 @@ function ensureSuperAccount() {
 
 function ensureSuperAccountRbac() {
  const role=db.prepare("select id from rbac_roles where code='system_admin'").get();
- // 8788 验收使用单独授予的绩效职责。只保留已有授权，不由管理员身份推导或补授。
- if(isLocalDevelopment && process.env.MUC_LOCAL_DEVELOPMENT_PROFILE==='maintenance-personnel' && process.env.PORT==='8788'){
-   db.prepare(`delete from rbac_user_roles where user_id=? and role_id not in
-     (select id from rbac_roles where code in ('addon_performance_close','addon_performance_reopen'))`).run(SUPER_ACCOUNT_ID);
- }else db.prepare("delete from rbac_user_roles where user_id=?").run(SUPER_ACCOUNT_ID);
+ // These two duties are explicit account grants, not privileges inferred from
+ // system_admin. Preserve existing rows across startup in every environment;
+ // a missing/revoked duty must stay absent. Other add-ons keep the existing reset behavior.
+ db.prepare(`delete from rbac_user_roles where user_id=? and role_id not in
+   (select id from rbac_roles where code in ('addon_performance_close','addon_performance_reopen'))`).run(SUPER_ACCOUNT_ID);
  db.prepare("insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)").run(SUPER_ACCOUNT_ID,role.id,now());
  db.prepare("delete from rbac_user_scopes where user_id=?").run(SUPER_ACCOUNT_ID);
  for(const module of SCOPE_MODULES) insertUserScope({id:randomId("scope"),userId:SUPER_ACCOUNT_ID,module,resource:"",scopeType:"all",scopeId:"",validFrom:"",validTo:"",createdAt:now(),updatedAt:now()});

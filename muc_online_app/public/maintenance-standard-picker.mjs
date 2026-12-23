@@ -249,9 +249,46 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     }
   });
   panel.showModal();
+  return panel;
 }
 
-export async function openExecutionStandardPicker({parent,api,flightId,original,escapeHtml:escape,onSelect,onUnlisted,unlistedLabel,entryPoint,onRegistered,onBatchCreated,existingIds=[],onDismiss,isCurrent=()=>parent.open,opener=document.activeElement,focusFallback,startUnlisted=false}){
+const executionPickerSessions=new WeakMap();
+
+// The parent opens the picker automatically in some flows. A queued second
+// action must not open another child or apply a delayed response to a new draft.
+export async function openExecutionStandardPicker(options){
+  const {parent}=options;
+  const requested=options.isCurrent||(()=>parent.open);
+  if(!parent.isConnected||!parent.open||!requested())return null;
+  const prior=executionPickerSessions.get(parent);
+  if(prior?.current()&&(!prior.picker||prior.picker.dialog.open))return prior.picker||null;
+  prior?.release();
+  if(prior?.picker?.dialog.open)prior.picker.dialog.close();
+  const session={picker:null,current:()=>executionPickerSessions.get(parent)===session&&parent.isConnected&&parent.open&&requested(),release(){
+    if(executionPickerSessions.get(parent)===session)executionPickerSessions.delete(parent);
+    parent.removeEventListener('close',parentClosed);
+  }};
+  // close events run asynchronously: don't clear a new session if the same
+  // parent element has already been reopened for another work item.
+  const parentClosed=()=>{if(!session.current()){session.release();if(session.picker?.dialog.open)session.picker.dialog.close();}};
+  executionPickerSessions.set(parent,session);
+  parent.addEventListener('close',parentClosed);
+  try{
+    const picker=await openExecutionStandardPickerSession({...options,isCurrent:session.current});
+    if(!picker){session.release();return null;}
+    session.picker=picker;
+    picker.dialog.addEventListener('close',session.release,{once:true});
+    if(!session.current()||!picker.dialog.open){if(picker.dialog.open)picker.dialog.close();session.release();return null;}
+    return picker;
+  }catch(error){
+    const current=session.current();
+    session.release();
+    if(!current)return null;
+    throw error;
+  }
+}
+
+async function openExecutionStandardPickerSession({parent,api,flightId,original,escapeHtml:escape,onSelect,onUnlisted,unlistedLabel,entryPoint,onRegistered,onBatchCreated,existingIds=[],onDismiss,isCurrent=()=>parent.open,opener=document.activeElement,focusFallback,startUnlisted=false}){
   const base=`/maintenance/flights/${encodeURIComponent(flightId)}/standards`,initial=await api(entryPoint?`${base}?projectPicker=1`:base);
   if(!parent.isConnected||!parent.open||!isCurrent())return null;
   const requests=new Map();
@@ -300,8 +337,13 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
   };
   showScope(initial);
   if(entryPoint)bindReviewedSearch(dialog,picker,initial.items.filter(item=>isActiveNonroutineCategory(item.category)),showScope);
-  const registerUnlisted=()=>openUnlistedRegistration({parent:dialog,categories:ACTIVE_NONROUTINE_CATEGORIES,groups:initial.aircraftGroups,suggestedGroupId:initial.suggestedAircraftGroupId,escape,
-    onSave:async input=>onRegistered(await register(input)),onSaved:picker.accept});
+  let unlisted=null;
+  const registerUnlisted=()=>{
+    if(!isCurrent()||!dialog.open||unlisted?.open)return;
+    unlisted=openUnlistedRegistration({parent:dialog,categories:ACTIVE_NONROUTINE_CATEGORIES,groups:initial.aircraftGroups,suggestedGroupId:initial.suggestedAircraftGroupId,escape,
+      onSave:async input=>{if(!isCurrent()||!dialog.open)return false;const project=await register(input);if(!isCurrent()||!dialog.open)return false;return onRegistered(project);},onSaved:picker.accept});
+  };
+  dialog.addEventListener('close',()=>{if(unlisted?.open)unlisted.close();},{once:true});
   let loading=false;
   dialog.addEventListener('click',async event=>{
     if(event.target.closest('[data-standard-unlisted]')){
@@ -310,14 +352,14 @@ export async function openExecutionStandardPicker({parent,api,flightId,original,
         return;
       }
       try{if(await onUnlisted()!==false)picker.accept();}catch(error){dialog.querySelector('[data-standard-picker-message]').textContent=error.message;}return;}
-    if(entryPoint||!event.target.closest('[data-standard-query]')||loading)return;
+    if(entryPoint||!event.target.closest('[data-standard-query]')||loading||!isCurrent()||!dialog.open)return;
     const search=dialog.querySelector('[data-standard-search]').value,aircraftCode=dialog.querySelector('[data-standard-aircraft]')?.value;
     const chapter=dialog.querySelector('[data-standard-ata]')?.value ?? '';
     loading=true;picker.setCandidates([]);notice().textContent='正在查询…';
-    try{const result=await api(`${base}?${new URLSearchParams({search,...(aircraftCode===undefined?{}:{aircraftCode}),...(entryPoint?{projectPicker:"1",chapter}:{})})}`);if(!dialog.isConnected)return;
+    try{const result=await api(`${base}?${new URLSearchParams({search,...(aircraftCode===undefined?{}:{aircraftCode}),...(entryPoint?{projectPicker:"1",chapter}:{})})}`);if(!dialog.isConnected||!dialog.open||!isCurrent())return;
       if(dialog.querySelector('[data-standard-search]').value!==search||dialog.querySelector('[data-standard-aircraft]')?.value!==aircraftCode||(dialog.querySelector('[data-standard-ata]')?.value ?? '')!==chapter){notice().textContent='筛选已变化，请重新查询。';return;}
       const items=result.items.filter(item=>isActiveNonroutineCategory(item.category));picker.setCandidates(items);showScope({...result,items},Boolean(search.trim()||chapter.trim()));
-    }catch(error){if(dialog.isConnected)notice().textContent=`${error.message}；原工作内容已保留。`;}finally{loading=false;}
+    }catch(error){if(dialog.isConnected&&dialog.open&&isCurrent())notice().textContent=`${error.message}；原工作内容已保留。`;}finally{loading=false;}
   });
   if(startUnlisted&&entryPoint)registerUnlisted();
   return picker;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { filterReviewedStandards, bindReviewedSearch, standardCandidatePickerHtml, openStandardCandidatePicker } from '../public/maintenance-standard-picker.mjs';
+import { filterReviewedStandards, bindReviewedSearch, standardCandidatePickerHtml, openStandardCandidatePicker, openExecutionStandardPicker } from '../public/maintenance-standard-picker.mjs';
 const escape = value => String(value ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');
 const original = { title:'<原工作>',category:'单项工作',chapter:'29',reportExplanation:'原范围\n完整文本' };
 const candidates = [{id:'std-one',version:3,title:'<候选>',category:'单项工作',chapter:'29',workScope:'候选范围\n全部显示',aircraftCodes:['A320'],standardHours:1.2}];
@@ -87,4 +87,28 @@ test('search waits for composition, cancels stale changes and resets the previou
   category.value='';category.dispatchEvent(new Event('change'));assert.deepEqual(results.at(-1),candidates);
   search.value='无结果';search.dispatchEvent(new Event('input'));dialog.dispatchEvent(new Event('close'));
   t.mock.timers.tick(400);assert.equal(results.length,3);
+});
+
+const delayed=()=>{let resolve,reject;const promise=new Promise((a,b)=>{resolve=a;reject=b;});return {promise,resolve,reject};};
+function fixtureParent(){const parent=new EventTarget();parent.open=true;parent.isConnected=true;return parent;}
+test('concurrent open for the same parent makes one lookup and stale close cannot apply its response',async()=>{
+  const parent=fixtureParent(),gate=delayed();let count=0;
+  const options={parent,flightId:'f1',entryPoint:'execute',opener:{},api:()=>{count++;return gate.promise;}};
+  const first=openExecutionStandardPicker(options);
+  assert.equal(await openExecutionStandardPicker(options),null);
+  assert.equal(count,1);
+  parent.open=false;parent.dispatchEvent(new Event('close'));gate.resolve({});
+  assert.equal(await first,null);
+});
+test('failed lookup releases the guard; superseded reply does not overwrite the new opportunity',async()=>{
+  const parent=fixtureParent();let current='old';
+  const old=delayed(),latest=delayed();let calls=0;
+  const opts=(flightId,gate)=>({parent,entryPoint:'execute',flightId,opener:{},isCurrent:()=>current===flightId,api:()=>{calls++;return gate.promise;}});
+  const cancelled=openExecutionStandardPicker(opts('old',old));
+  current='new';const next=openExecutionStandardPicker(opts('new',latest));
+  old.reject(new Error('outdated'));assert.equal(await cancelled,null);
+  latest.reject(new Error('network'));await assert.rejects(next,/network/);
+  const another=delayed(),retry=openExecutionStandardPicker(opts('new',another));assert.equal(calls,3);
+  parent.open=false;parent.dispatchEvent(new Event('close'));another.resolve({});
+  assert.equal(await retry,null);
 });
