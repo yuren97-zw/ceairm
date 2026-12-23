@@ -39,11 +39,24 @@ for script in \
   health-check.sh \
   migrate.sh \
   release-poller.sh \
-  rollback.sh; do
+  rollback.sh \
+  startup-gate.sh \
+  health-watchdog.sh; do
   install -m 0750 "$SCRIPT_DIR/$script" "$APP_ROOT/scripts/$script"
 done
+# Keep plaintext deployment snapshots separate from encrypted offsite backups.
+[[ ! -L "$APP_ROOT/deploy-guard/backups" ]] || exit 1
+if [[ -e "$APP_ROOT/deploy-guard/backups" ]]; then
+  [[ ! -L "$APP_ROOT/deploy-guard/backups" && "$(stat -c '%u:%a' "$APP_ROOT/deploy-guard/backups")" == '0:700' ]] || exit 1
+else
+  install -d -m 0700 "$APP_ROOT/deploy-guard/backups"
+fi
 install -m 0750 "$SCRIPT_DIR/backup-airline-operations-center.sh" "$APP_ROOT/scripts/backup.sh"
 install -d -m 0755 "$SYSTEMD_DIR"
+# Stage the drop-in alongside trusted scripts. Do not change the live business
+# service or the existing watchdog unit automatically: the production runbook
+# requires a separately authorized maintenance window and effective-unit review.
+install -m 0644 "$SCRIPT_DIR/90-deploy-guard.conf" "$APP_ROOT/scripts/90-deploy-guard.conf"
 install -m 0644 "$SCRIPT_DIR/airline-operations-center-deploy.service" "$SYSTEMD_DIR/airline-operations-center-deploy.service"
 install -m 0644 "$SCRIPT_DIR/airline-operations-center-deploy.timer" "$SYSTEMD_DIR/airline-operations-center-deploy.timer"
 
@@ -65,6 +78,6 @@ if [[ -z "$repository" || -z "$token" || "$token" == replace-with-* ]]; then
   exit 0
 fi
 
-echo "Review/install the safety guard and explicitly enable the timer in an approved maintenance window."
+echo "Review effective service and watchdog units, install the staged drop-in in an approved maintenance window, and explicitly authorize timer activation separately."
 # Never start a poller as a side effect of installing safety scripts.
 systemctl list-timers airline-operations-center-deploy.timer --no-pager

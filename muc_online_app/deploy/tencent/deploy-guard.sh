@@ -58,6 +58,7 @@ enter_hold(){
 guard_exit(){
   local rc="$1"
   trap - EXIT
+  rm -f -- /run/ceairm-deploy-guard/start.once
   if ((rc)); then
     systemctl stop "$SERVICE" || echo 'CRITICAL: stop failed; keep network ingress held and contact operations.' >&2
     record 'failed-manual-handoff' || true
@@ -66,7 +67,23 @@ guard_exit(){
   exit "$rc"
 }
 complete_release(){
+  local dir=/run/ceairm-deploy-guard now
+  # No permit until the version, migration manifest and live watermark have been checked.
+  [[ "$(readlink -f "$APP_ROOT/app/current")" == "$APP_ROOT/releases/$VERSION" ]] || guard_fail 'Unexpected current pointer.'
+  require_exact_migrations "$APP_ROOT/releases/$VERSION"
+  [[ "$(watermark)" == "$AFTER" ]] || guard_fail 'Unexpected startup watermark.'
+  systemctl reset-failed "$SERVICE"
+  record 'startup-authorized'
+  [[ ! -L "$dir" ]] || guard_fail 'Unsafe runtime permit directory.'
+  install -d -m 0700 "$dir"
+  secure_metadata "$dir" 700
+  now=$(date +%s)
+  printf 'boot=%s\nissued=%s\nexpires=%s\nversion=%s\nowner=%s\nwatermark=%s\nhold_sha=%s\n' \
+    "$(cat /proc/sys/kernel/random/boot_id)" "$now" "$((now+30))" "$VERSION" "$$" "$AFTER" "$(sha256sum "$HOLD" | cut -d' ' -f1)" > "$dir/.permit.$$"
+  mv -T -- "$dir/.permit.$$" "$dir/start.once"
   systemctl start "$SERVICE"
+  rm -f -- "$dir/start.once"
+  [[ "$(systemctl show "$SERVICE" --property=ActiveState --value)" == active ]] || guard_fail 'Startup gate did not permit an active service.' 
   "$APP_ROOT/scripts/health-check.sh" "$VERSION"
   record 'health-ok-manual-validation'
 }

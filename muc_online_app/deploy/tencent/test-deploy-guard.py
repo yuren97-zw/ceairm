@@ -5,13 +5,18 @@ v='production-'+'a'*40
 old='production-'+'b'*40
 def scenario(case):
  with tempfile.TemporaryDirectory() as temp:
-  p=pathlib.Path(temp)
+  p=pathlib.Path(temp).resolve()
   for f in ('scripts','bin','releases','app','shared','deploy-guard','payload/node_modules'):(p/f).mkdir(parents=True)
   g=p/'deploy-guard';g.chmod(0o700);p.chmod(0o755);(p/'scripts').chmod(0o750);(p/'shared').chmod(0o750);(p/'app').chmod(0o755);(p/'releases').chmod(0o755)
   (p/'payload/migrations').mkdir();(p/'payload/migrations/001_base.sql').touch();(p/'payload/migrations/002_new.sql').touch()
   def script(path,data):
    q=p/path;q.write_text('#!/bin/bash\nset -eu\n'+data+'\n');q.chmod(0o700)
   for f in ('deploy.sh','deploy-guard.sh','rollback.sh','release-poller.sh'):shutil.copy(src/f,p/'scripts'/f)
+  # Redirect only the fixture copy's runtime permit and boot-ID paths; never touch host /run.
+  helper=p/'scripts/deploy-guard.sh'
+  helper.write_text(helper.read_text().replace('/run/ceairm-deploy-guard',str(p/'permit')).replace('/proc/sys/kernel/random/boot_id',str(p/'boot-id')))
+  (p/'boot-id').write_text('synthetic-boot-id\n')
+  script('bin/mv','if [[ "$1" == -T && "$(uname)" == Darwin ]]; then shift; fi; exec /bin/mv "$@"')
   (p/'shared/.env').write_text('touch '+str(p/'unsafe-env-executed')+'\n'); (g/'runtime.env').write_text('DATABASE_URL=postgresql://qa:dummy@127.0.0.1/synthetic\n'); (g/'runtime.env').chmod(0o600); (p/'scripts/deploy-guard.sh').chmod(0o750)
   (p/'mark').write_text('db:1:old\n')
   (p/'payload/.release-version').write_text(v+'\n')
@@ -27,7 +32,7 @@ def scenario(case):
   if case!='no-receipt':receipt(v,'deploy','db:1:bad' if case=='wrong-db' else 'db:1:old','db:1:bad' if case=='bad-after' else 'db:1:new')
   script('bin/psql','[[ "$PGDATABASE" == synthetic && "$*" != *synthetic* && -z "${DATABASE_URL:-}" ]]; if [[ "$*" == *"select version from schema_migrations;"* ]]; then echo 001_base.sql; if grep -q :new "$APP_ROOT/mark";then echo 002_new.sql;fi; else cat "$APP_ROOT/mark";fi')
   script('bin/chown','exit 0')
-  script('bin/stat','case "$CASE:${!#}" in legacy-layout:*/scripts|legacy-release-paths:*/app|legacy-release-paths:*/releases) echo "987654 750";; *) exec /usr/bin/stat "$@";; esac')
+  script('bin/stat','case "$CASE:${!#}" in legacy-layout:*/scripts|legacy-release-paths:*/app|legacy-release-paths:*/releases) echo "987654 750";; *) if [[ "$(uname)" == Darwin && "$1" == -c ]]; then shift; format="$1"; shift; format="${format//%a/%Lp}"; exec /usr/bin/stat -f "$format" "$@"; fi; exec /usr/bin/stat "$@";; esac')
 
   script('bin/flock','python3 -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX|fcntl.LOCK_NB)"')
   script('bin/sed','if [[ "$(uname)" == Darwin && "$1" == -i ]]; then shift; exec /usr/bin/sed -i "" "$@"; fi; exec /usr/bin/sed "$@"')
@@ -71,21 +76,25 @@ def scenario(case):
   else:
    assert x.returncode and 'failed-manual-handoff' in (g/'HOLD').read_text(),x.stderr
    assert not (p/'running').exists() and events().count('stop')>=2
-   assert events().count('start')==int(case in ('start','health'))
+   assert events().count('start')==int(case in ('start','health')),(x.stderr,events())
    assert execute('release-poller.sh').returncode==0 and 'network' not in events()
    assert execute('deploy.sh',archive,v).returncode!=0
   assert not (p/'unsafe-env-executed').exists()
+  assert not (p/'permit/start.once').exists()
+  if 'start ' in events(): assert 0 <= events().find('reset-failed ') < events().find('start ')
   print('PASS',case)
 for c in ('no-receipt','wrong-db','existing','concurrent','bad-checksum','unsafe-receipt','unsafe-guard','legacy-layout','legacy-release-paths','backup','migration','bad-after','start','health','outside-link','success','no-previous','rollback'):scenario(c)
 
 def installer(case):
  with tempfile.TemporaryDirectory() as t:
-  p=pathlib.Path(t)
+  p=pathlib.Path(t).resolve()
   for name in ('bin','systemd'):(p/name).mkdir()
   env={**os.environ,'APP_ROOT':str(p),'SYSTEMD_DIR':str(p/'systemd'),'DEPLOY_AGENT_ENV':str(p/'agent.env'),'PATH':str(p/'bin')+':'+os.environ['PATH'],'CASE':case}
+  if case=='backup-symlink':
+   (p/'deploy-guard').mkdir(mode=0o700); (p/'deploy-guard/backups').symlink_to(p/'nonexistent')
   (p/'agent.env').write_text('GITHUB_REPOSITORY=local/mock\nGITHUB_TOKEN=synthetic\n')
   bins={
-   'stat': 'case "$*" in *scripts) echo 0:750;; *deploy-guard) echo 0:700;; *) echo 0:755;; esac',
+   'stat': 'case "$*" in *scripts) echo 0:750;; *deploy-guard|*deploy-guard/backups) echo 0:700;; *) echo 0:755;; esac',
    'systemctl': """echo "$*" >> "$APP_ROOT/commands"
 case "$1" in
 show)
@@ -109,8 +118,11 @@ esac""",
    assert x.returncode==0,x.stderr
    assert cmds.count('disable --now')==(2 if case=='present' else 1),cmds
    assert cmds.count('UnitFileState')==(2 if case=='present' else 1),cmds
+   assert all((p/'scripts'/x).is_file() for x in ('startup-gate.sh','health-watchdog.sh','90-deploy-guard.conf'))
+   assert (p/'deploy-guard/backups').stat().st_mode & 0o777 == 0o700
+   assert not (p/'systemd'/'airline-operations-center.service.d').exists()
   else:
    assert x.returncode!=0
    assert not (p/'systemd'/'airline-operations-center-deploy.timer').exists()
   print('PASS installer-'+case)
-for c in ('present','fresh','disable-fail','falsely-enabled','active'):installer(c)
+for c in ('present','fresh','disable-fail','falsely-enabled','active','backup-symlink'):installer(c)
