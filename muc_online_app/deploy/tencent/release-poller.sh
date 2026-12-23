@@ -3,6 +3,16 @@ set -euo pipefail
 umask 077
 
 APP_ROOT="${APP_ROOT:-/opt/airline-operations-center}"
+# Refuse to source helpers across a business-writable deployment path.
+for trusted_dir in "$APP_ROOT" "$APP_ROOT/scripts"; do
+  [[ ! -L "$trusted_dir" ]] || exit 1
+  read -r trusted_owner trusted_mode < <(stat -c '%u %a' "$trusted_dir" 2>/dev/null || stat -f '%u %Lp' "$trusted_dir")
+  [[ "$trusted_owner" == "$(id -u)" && "$trusted_mode" =~ ^7[05]0$|^755$ ]] || { echo 'Untrusted release tooling directory.' >&2; exit 1; }
+done
+[[ ! -e "$APP_ROOT/deploy-guard/HOLD" ]] || exit 0
+GUARD="$APP_ROOT/deploy-guard"
+[[ -d "$GUARD" && ! -L "$GUARD" ]] || exit 1
+[[ "$(stat -c '%u:%a' "$GUARD")" == "$(id -u):700" ]] || exit 1
 ENV_FILE="${DEPLOY_AGENT_ENV:-/etc/airline-operations-center-deploy.env}"
 [[ -f "$ENV_FILE" ]] || { echo "Missing deployment agent environment: $ENV_FILE" >&2; exit 1; }
 set -a
@@ -12,7 +22,7 @@ set +a
 : "${GITHUB_TOKEN:?GITHUB_TOKEN is required}"
 [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || exit 1
 
-exec 9>"$APP_ROOT/deploy-agent.lock"
+exec 9>"$GUARD/poller.lock"
 flock -n 9 || exit 0
 
 API="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/latest"
@@ -26,6 +36,7 @@ RELEASE_JSON="$(curl --fail --silent --show-error --location "${BOUNDED[@]}" "${
 VERSION="$(jq -r '.tag_name // empty' <<<"$RELEASE_JSON")"
 [[ -n "$VERSION" ]] || { echo "Latest approved release has no tag" >&2; exit 1; }
 [[ "$VERSION" =~ ^production-[0-9a-f]{40}$ ]] || { echo "Latest release is not an approved production release" >&2; exit 1; }
+[[ -f "$APP_ROOT/deploy-guard/$VERSION.deploy.approved" ]] || exit 0
 CURRENT="$(basename "$(readlink -f "$APP_ROOT/app/current" 2>/dev/null || true)")"
 [[ "$CURRENT" == "$VERSION" ]] && exit 0
 
@@ -41,7 +52,7 @@ digest="$(jq -r '.digest // ""' <<<"$archive")"
 [[ "$archive_url" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$archive_id" && "$checksum_url" == "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$checksum_id" ]] || { echo 'Unexpected asset origin' >&2; exit 1; }
 [[ -z "$digest" || "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
 
-WORK="$APP_ROOT/cache/approved-releases/$VERSION"
+WORK="$GUARD/cache/$VERSION"
 mkdir -p "$WORK"
 chmod 0700 "$WORK"
 identity="$archive_id:$size:$digest:$checksum_id"
