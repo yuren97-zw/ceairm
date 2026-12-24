@@ -66,3 +66,49 @@ test('only accumulation swaps overtime and trip purpose, keeping row cells align
  assert.match(accumulation,/<th>班次<\/th><th>当日加班<\/th><th>有效实际上班<\/th><th>有效实际下班<\/th><th>出差用途<\/th>/);
  assert.match(cells(accumulation)[3],/2小时0分/);assert.equal(cells(accumulation)[6],'模拟用途');assert.equal(cells(schedule)[3],'模拟用途');assert.match(cells(schedule)[6],/2小时0分/);assert.doesNotMatch(schedule,/home-accumulation-table/);assert.equal(JSON.stringify(day),before);
 });
+
+test('dismissing an attendance sheet consumes its history step before dashboard routing', async () => {
+ const {readFile}=await import('node:fs/promises');
+ const {runInNewContext}=await import('node:vm');
+ const source=await readFile(new URL('../public/attendance-offset-ui.mjs',import.meta.url),'utf8');
+ const start=source.indexOf('let depth=');
+ const end=source.indexOf('\nconst pointText=',start);
+ const handlers=[];
+ const route={mucHomeMaintenance:{kind:'execute'}};
+ const stack=[route];
+ let routesRestored=0;
+ let nextId=0;
+ const window={location:{href:'https://example.test/dashboard'},addEventListener(type,fn,capture){if(type==='popstate')handlers.push({fn,capture});}};
+ const dispatchPopstate=()=>{
+  let stopped=false;
+  const event={state:history.state,stopImmediatePropagation(){stopped=true;}};
+  for(const {fn} of [...handlers].sort((a,b)=>Number(b.capture)-Number(a.capture))){if(stopped)break;fn(event);}
+ };
+ const history={get state(){return stack.at(-1);},pushState(state){stack.push(state);},back(){stack.pop();dispatchPopstate();}};
+ window.addEventListener('popstate',()=>{routesRestored++;},false);
+ const document={body:{style:{overflow:''},append(){}},querySelector:()=>true,activeElement:{focus(){}},createElement(){
+  const events=new Map();const button={};
+  return {setAttribute(){},querySelector:()=>button,showModal(){},remove(){},close(){events.get('close')?.();},addEventListener(name,fn){events.set(name,fn);},
+   getBoundingClientRect:()=>({left:20,right:100,top:20,bottom:100}),fire(name,x){events.get(name)?.({target:this,clientX:x,clientY:x,stopPropagation(){}});}};
+ }};
+ const open=runInNewContext(source.slice(start,end).replaceAll('export function','function')+'\nopenOffsetSheet',{
+  window,document,history,offsetOperationId:()=>String(++nextId),esc:value=>value
+ });
+ const parent=open('排班','');
+ const child=open('考勤明细','');
+ child.fire('pointerdown',50);
+ child.fire('click',10);
+ assert.equal(stack.length,3,'dragging from inside to the backdrop does not close the sheet');
+ child.fire('pointerdown',10);
+ child.fire('click',10);
+ assert.equal(stack.length,2,'backdrop click closes only the top sheet');
+ assert.equal(routesRestored,0);
+ parent.querySelector('[data-close]').onclick();
+ assert.equal(history.state,route);
+ assert.equal(routesRestored,0,'stale execution marker must not be restored on close');
+ open('假期','');
+ history.back();
+ assert.equal(routesRestored,0,'browser Back closes the sheet before routing');
+ dispatchPopstate();
+ assert.equal(routesRestored,1,'regular page history continues to work');
+});

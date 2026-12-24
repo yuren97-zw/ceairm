@@ -74,9 +74,9 @@ export function mapRecognitionAssignments(assignments,participants){
   }
   return assignments.map(row=>mapped.get(row));
 }
-export function deliverNonroutineRecognition({db,item,final,channel,flight,subtask,period,allocate,clock,randomId,readParticipants}) {
+export function deliverNonroutineRecognition({db,item,final,channel,flight,subtask,period,independent=false,allocate,clock,randomId,readParticipants}) {
   const attention=(code,extra={})=>({state:'NEEDS_ATTENTION',detail:{code,period:period.month,periodRevision:Number(period.revision),flightStatus:flight.status,...extra}});
-  if(period.state!=='OPEN')return attention(period.state==='CLOSED'?'PERIOD_CLOSED_CROSS_PERIOD_REQUIRED':'PERIOD_STATUS_UNKNOWN');
+  if(!independent&&period.state!=='OPEN')return attention(period.state==='CLOSED'?'PERIOD_CLOSED_CROSS_PERIOD_REQUIRED':'PERIOD_STATUS_UNKNOWN');
   if(!['已提报','待复核','已确认'].includes(flight.status))return attention('SOURCE_FACTS_UNAVAILABLE');
   const actualAssignments=readParticipants ? readParticipants() : db.prepare("select * from maintenance_assignments where owner_type='subtask' and owner_id=? order by assigned_at,id").all(subtask.id);
   const participants=JSON.parse(final.participants_json),original=JSON.parse(item.participants_json);
@@ -87,7 +87,7 @@ export function deliverNonroutineRecognition({db,item,final,channel,flight,subta
   if(db.prepare("select 1 from maintenance_hour_results where owner_type='subtask' and owner_id=? limit 1").get(subtask.id))return attention('EXISTING_RESULT_REQUIRES_RECONCILIATION');
   if(db.prepare('select 1 from maintenance_nonroutine_hour_adjustments where case_id=? limit 1').get(item.id))return attention('EXISTING_RESULT_REQUIRES_RECONCILIATION');
   const decision=JSON.parse(final.decision_json),policy=JSON.parse(final.policy_json);
-  const calculated=allocate({...subtask,_nonroutineEstimateBase:decision.recognizedHours,_nonroutinePolicy:policy},assignments);
+  const calculated=decision.recognizedHours===0?new Map(assignments.map(row=>[row.id,0])):allocate({...subtask,_nonroutineEstimateBase:decision.recognizedHours,_nonroutinePolicy:policy},assignments);
   if(assignments.some(row=>!calculated.has(row.id) || !Number.isFinite(calculated.get(row.id)) || calculated.get(row.id)<0) ||
       Math.round([...calculated.values()].reduce((sum,value)=>sum+value,0)*100)!==Math.round(decision.recognizedHours*100))return attention('ALLOCATION_INPUTS_UNRESOLVED');
   const stamp=clock(),resultIds=[];

@@ -10,6 +10,7 @@ function renderer(raw, { standardView = true } = {}) {
   const context = vm.createContext({
     state, Map, Set, Date, Math, syncMaintenancePickerNames() {},
     $: () => body,
+    activeNonroutineCategories:["工卡指令","单项工作","拖机","试车"],
     subtaskCategories: ["工卡指令", "单项工作", "拖机", "其他"],
     maintenanceSubtaskRoles: () => ["主做", "检验", "辅助"],
     hasRbac: code => code !== 'maintenance.standard.view' || standardView,
@@ -18,7 +19,7 @@ function renderer(raw, { standardView = true } = {}) {
     personnelSelectionOptionsHtml: () => "", maintenanceDisplayFlightNo: () => "TEST",
     maintenanceWorkReportRoleGroups: () => "", renderMaintenanceWorkReportPicker: () => ""
   });
-  for (const name of ["maintenanceTowStandardOnly", "maintenanceLegacyCategories", "maintenanceWorkUsesPicker", "maintenancePickerIndeterminate", "maintenanceTemporaryReportContext", "maintenanceWorkActiveContext", "maintenanceWorkReportEntries", "maintenanceNonroutinePayload", "renderMaintenanceWorkReportDialog"]) {
+  for (const name of ["maintenanceTowStandardOnly", "maintenanceLegacyCategories", "maintenanceWorkUsesPicker", "maintenancePickerIndeterminate", "maintenanceTemporaryReportContext", "maintenanceWorkActiveContext", "maintenanceWorkReportEntries", "maintenanceNonroutinePayload", "nonroutineRosterDiff", "nonroutineRosterRequest", "confirmNonroutineRoster", "renderMaintenanceWorkReportDialog"]) {
     const start = app.indexOf(`function ${name}(`);
     const end = app.indexOf("\n}", start) + 2;
     vm.runInContext(app.slice(start, end), context);
@@ -40,7 +41,7 @@ test("imported incomplete text keeps missing category and hours through the orig
   assert.equal(payload[0].standardHours, "");
   assert.match(html, /未收录 · Excel预录入 · 草稿/);
   assert.match(html, /&lt;检查>/);
-  assert.match(html, /保存草稿/);
+  assert.match(html, /暂存/);
   assert.match(html, /data-maint-work-submit disabled/);
   assert.match(html, /请选择类别/);
 });
@@ -73,7 +74,7 @@ test("enabled imported submission includes existing formal work but shared-draft
   Object.assign(context,{
     maintenanceService:{async getReports(){return {report};},async saveNonroutineDraft(id,payload){saved={id,payload};return {draft:{version:4}};}},
     ensureMaintenanceDialogs(){},normalizePeople:people=>people,syncMaintenanceWorkReportViewport(){},renderMaintenanceWorkReportDialog(){},
-    closeDialog(){},async refreshMaintenance(){}
+    maintenanceWorkReportRequest:0,showMaintenanceWorkNotice(text){context.lastWorkNotice=text;},closeDialog(){},async refreshMaintenance(){}
   });
   for(const name of ['initializeMaintenanceWorkSelections','openMaintenanceWorkReportDialog','saveMaintenanceNonroutineDraft']) {
     const start=app.indexOf(`${name==='initializeMaintenanceWorkSelections'?'':'async '}function ${name}(`);
@@ -91,12 +92,13 @@ test("enabled imported submission includes existing formal work but shared-draft
   assert.equal(saved.payload.items.length,1);
   assert.equal(saved.payload.items[0].clientId,'imported-one');
   assert.equal(saved.payload.version,3);
+  assert.equal(context.lastWorkNotice,'共享草稿已保存，尚未正式提报。');
 });
 
-test('manual source editor preserves missing inputs, uses all eight categories and sends explicit source references',()=>{
+test('manual source editor preserves missing inputs, offers four active categories and preserves its existing reserved category and sends explicit source references',()=>{
   const h=renderer({clientId:'manual-case',manualManaged:true,sourceKind:'MANUAL',title:'<手工申请>',category:'三方附加',standardHours:''});
   h.context.state.maintenanceWorkReportDraft.report.nonroutine.manualDraftSubmissionReady=true;h.context.renderMaintenanceWorkReportDialog();
-  assert.match(h.html,/未收录 · 手工草稿/);assert.ok(!h.html.includes('Excel预录入'));assert.match(h.html,/data-maint-work-standard/);assert.match(h.html,/人工除冰/);assert.match(h.html,/&lt;手工申请>/);
+  assert.match(h.html,/未收录 · 手工草稿/);assert.ok(!h.html.includes('Excel预录入'));assert.match(h.html,/data-maint-work-standard/);assert.doesNotMatch(h.html,/人工除冰/);assert.match(h.html,/三方附加/);assert.match(h.html,/&lt;手工申请>/);
   const payload=h.context.maintenanceNonroutinePayload({preserveIncomplete:true})[0];assert.equal(payload.category,'三方附加');assert.equal(payload.standardHours,'');assert.equal(payload.manualManaged,true);assert.equal(payload.standardId,'');assert.equal(payload.standardVersion,null);
 });
 test('manual referenced standard zero is readonly and a disabled manual rollout cannot submit it as old legacy work',()=>{
@@ -129,4 +131,19 @@ test("revoked catalog permission disables new reference selection while preservi
   h.context.state.maintenanceWorkReportDraft.report.nonroutine.importedDraftSubmissionReady=true;h.context.renderMaintenanceWorkReportDialog();
   assert.match(h.html,/data-maint-work-standard disabled/);assert.match(h.html,/已收录 · Excel预录入 · 标准V1/);
   assert.equal(h.context.maintenanceNonroutinePayload()[0].standardId,'existing-standard');
+});
+
+test('selected legacy request retains its locked amount while no-rule selection sends null in both modes', () => {
+  const {context} = renderer({selectionId:'rule-selection',standardHours:''});
+  const draft = context.state.maintenanceWorkReportDraft;
+  draft.report.nonroutine.sourceSelectionRequired = true;
+  const item = draft.contexts[0];
+  Object.assign(item,{temporary:false,ownerId:'existing',selectionDefinitionHours:2,standardHours:''});
+  for (const preserveIncomplete of [true,false]) {
+    assert.equal(context.maintenanceNonroutinePayload({preserveIncomplete})[0].standardHours,2);
+  }
+  Object.assign(item,{selectionDefinitionHours:null,standardHours:''});
+  for (const preserveIncomplete of [true,false]) {
+    assert.equal(context.maintenanceNonroutinePayload({preserveIncomplete})[0].standardHours,null);
+  }
 });

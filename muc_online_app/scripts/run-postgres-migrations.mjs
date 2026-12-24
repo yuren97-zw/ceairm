@@ -12,6 +12,15 @@ if (!databaseUrl) throw new Error("DATABASE_URL 未配置");
 
 const client = new pg.Client(postgresConnectionOptions(databaseUrl));
 
+// Earlier local development assigned these byte-identical migrations different
+// filenames. Keep the original entry and register the canonical name without
+// executing its SQL again.
+const legacyMigrationNames = new Map([
+  ["073_maintenance_nonroutine_selections.sql", "072_maintenance_nonroutine_selections.sql"],
+  ["077_nonroutine_library.sql", "074_nonroutine_library.sql"],
+  ["078_approved_standard_batches.sql", "073_approved_standard_batches.sql"]
+]);
+
 await client.connect();
 try {
   await client.query("create table if not exists schema_migrations(version text primary key, applied_at text not null)");
@@ -21,6 +30,17 @@ try {
   for (const file of files) {
     const applied = await client.query("select 1 from schema_migrations where version=$1", [file]);
     if (applied.rowCount) continue;
+    const legacyName = legacyMigrationNames.get(file);
+    if (legacyName) {
+      const recorded = await client.query(
+        "insert into schema_migrations(version,applied_at) select $1,applied_at from schema_migrations where version=$2 on conflict(version) do nothing returning version",
+        [file, legacyName]
+      );
+      if (recorded.rowCount) {
+        console.log(`Recognized ${file} from ${legacyName}`);
+        continue;
+      }
+    }
     const sql = await fs.readFile(path.join(migrationsDir, file), "utf8");
     await client.query("begin");
     try {

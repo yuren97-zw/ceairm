@@ -51,9 +51,12 @@ test("same-upload similar rows require confirmation on both sides and different 
 });
 
 test("candidate ambiguity and blocked references cannot become ready drafts", () => {
-  const candidate = preview([first], { matchStandard: () => ({ status: "NEEDS_SELECTION", candidates: [{ id: "one" }, { id: "two" }] }) });
+  const candidate = preview([first], { matchStandard: () => ({ status: "NEEDS_SELECTION", candidates: [{ id: "one", category: "单项工作" }, { id: "two", category: "工卡指令" }, { id: "reserved", category: "其他" }] }) });
   assert.equal(candidate.results[0].status, "NEEDS_SELECTION");
   assert.equal(candidate.summary.ready, 0);
+  assert.deepEqual(candidate.results[0].match.candidates.map(row=>row.id),["one","two"]);
+  const reserved=preview([first],{ matchStandard: () => ({ status:"MATCHED", standard:{ id:"reserved", category:"其他" }, candidates:[] }) });
+  assert.equal(reserved.results[0].status,"BLOCKED");
   const blocked = preview([first], {
     existingWork: () => [{ ...first, source: "existing" }],
     matchStandard: () => ({ status: "BLOCKED", reason: "标准已停用", candidates: [] })

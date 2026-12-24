@@ -87,20 +87,28 @@ test('finalization is immutable and replay does not consume a delivery channel t
   assert.equal(Number(f.db.prepare('select count(*) n from maintenance_nonroutine_review_finals').get().n),1);
 });
 
-test('changed definitions and roles require reasons and cannot invent or discard actual participants',t=>{
+test('finalization and preview use submitted roles and reject overrides even with a reason',t=>{
   const f=fixture(t);f.seal();const base=f.payload();
   assert.throws(()=>f.service.finalize(f.id,{...base,decision:{...base.decision,recognizedHours:3}},f.finalizer),{status:400});
-  assert.throws(()=>f.service.finalize(f.id,{...base,participantsVerified:false},f.finalizer),{status:400});
   for(const participants of [[],[{personId:'invented',role:'主做'}],[...base.participants,...base.participants]])assert.throws(()=>f.service.finalize(f.id,{...base,participants},f.finalizer),{status:400});
   const roleChange={...base,participants:[{personId:'worker-one',role:'检验'}]};
   assert.throws(()=>f.service.finalize(f.id,roleChange,f.finalizer),{status:400});
-  const result=f.service.finalize(f.id,{...roleChange,roleVerificationReason:'现场核对原参与人的实际角色'},f.finalizer);
-  assert.equal(result.participants[0].role,'检验');
+  const override={...roleChange,roleVerificationReason:'试图覆盖原角色'};
+  assert.throws(()=>f.service.preview(f.id,override,f.finalizer),/不能修改/);
+  assert.throws(()=>f.service.finalize(f.id,override,f.finalizer),/不能修改/);
+  const {participantsVerified,participants,roleVerificationReason,...input}=base;
+  assert.equal(f.service.preview(f.id,input,f.finalizer).rolesChanged,false);
+  const result=f.service.finalize(f.id,input,f.finalizer);
+  assert.deepEqual(result.participants,participants);
+  assert.deepEqual(f.service.finalize(f.id,input,f.finalizer).participants,participants);
 });
 
 test('valid zero and undecided strategy recognition persist while unknown period or allocation prevents delivery',t=>{
   const f=fixture(t);f.seal();const base=f.payload();
   for(const recognizedHours of [null,true,' ',0.15,-1])assert.throws(()=>f.service.finalize(f.id,{...base,decision:{...base.decision,recognizedHours}},f.finalizer),{status:400});
+  assert.throws(()=>f.service.finalize(f.id,{...base,decision:{...base.decision,category:'人工除冰',recognizedHours:0},reason:'新建转换不允许',admissionDecision:'EXCLUDE'},f.finalizer),{status:409});
+  const saved=JSON.parse(f.db.prepare('select application_json from maintenance_nonroutine_review_cases where id=?').get(f.id).application_json);
+  f.db.prepare('update maintenance_nonroutine_review_cases set application_json=? where id=?').run(JSON.stringify({...saved,category:'人工除冰'}),f.id);
   const result=f.service.finalize(f.id,{...base,decision:{...base.decision,category:'人工除冰',recognizedHours:0},reason:'认定0，策略待业务确认',admissionDecision:'EXCLUDE'},f.finalizer);
   assert.equal(result.decision.recognizedHours,0);
   assert.equal(result.policy.strategy,'UNDECIDED');

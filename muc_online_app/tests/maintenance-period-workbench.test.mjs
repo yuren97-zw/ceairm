@@ -41,6 +41,6 @@ test('responsible person must explicitly select open or closed and successful co
   const event={preventDefault(){},target:{matches:selector=>selector==='[data-mp-confirm]'}};
   input('periodConfirmReason','月末核对封账');await handlers.get('submit')(event);assert.equal(requests.length,1);
   input('periodConfirmState','CLOSED');await handlers.get('submit')(event);assert.equal(requests.length,2);
-  assert.deepEqual(requests[1].options.body,{revision:1,reason:'月末核对封账',state:'CLOSED'});assert.match(root.innerHTML,/2026-09 · 已封账/);assert.equal(controller.hasUnsaved(),false);
+  assert.deepEqual(requests[1].options.body,{revision:1,reason:'月末核对封账',state:'CLOSED'});assert.match(root.innerHTML,/<h4>2026-09<\/h4>.*mw-status[^>]*>已封账/s);assert.equal(controller.hasUnsaved(),false);
   assert.ok(requests.every(item=>!item.path.includes('nonroutine')&&!item.path.endsWith('/assign')));
 });

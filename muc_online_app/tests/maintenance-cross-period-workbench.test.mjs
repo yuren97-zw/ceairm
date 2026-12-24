@@ -35,3 +35,28 @@ test('authorization requires a checked target, retains failed drafts and submits
   fail=false;await submit();assert.equal(controller.hasUnsaved(),false);assert.match(root.innerHTML,/已授权，待核验入账/);assert.ok(!root.innerHTML.includes('data-cp-authorize'));
   assert.ok(requests.filter(item=>item.options).every(item=>item.path.endsWith('/authorize')));
 });
+
+test('background refresh preserves the selected cross-period task and clears it when access is revoked',async t=>{
+  const previous=[globalThis.addEventListener,globalThis.removeEventListener];
+  globalThis.addEventListener=()=>{};globalThis.removeEventListener=()=>{};
+  const handlers=new Map(),status={textContent:''};
+  const root={innerHTML:'',querySelector:()=>status,addEventListener:(type,handler)=>handlers.set(type,handler),removeEventListener(){}};
+  let revoked=false;
+  const controller=createCrossPeriodWorkbench({root,escapeHtml:escape,async api(path){
+    if(path.includes('?'))return {items:[{id:'task',title:'隔离任务',state:'PENDING_AUTHORIZATION'}],nextCursor:null};
+    if(revoked)throw Object.assign(new Error('跨期任务已不可访问'),{status:403});
+    return structuredClone(result);
+  }});
+  t.after(()=>{controller.destroy();[globalThis.addEventListener,globalThis.removeEventListener]=previous;});
+  const click=(attribute,dataset={})=>handlers.get('click')({target:{closest:()=>({hasAttribute:name=>name===attribute,dataset})}});
+  handlers.get('input')({target:{name:'crossMonth',value:'2026-09'}});
+  await click('data-cp-query');
+  await click('data-cp-open',{cpOpen:'task'});
+  await controller.refresh();
+  assert.match(root.innerHTML,/mw-detail-open/);
+  assert.match(root.innerHTML,/data-cp-authorize/);
+  revoked=true;
+  await controller.refresh();
+  assert.match(root.innerHTML,/原任务和未保存内容已清除/);
+  assert.doesNotMatch(root.innerHTML,/data-cp-authorize|隔离任务|mw-detail-open/);
+});

@@ -4,6 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
+import { execFileSync } from "node:child_process";
 import { testAuthorizationProjects } from "./authorization-projects-tests.mjs";
 import { testPersonnelDeletion } from "./personnel-deletion-tests.mjs";
 import { testPersonnelAccess } from "./personnel-access-tests.mjs";
@@ -196,12 +197,15 @@ try {
   await request(`/admin/roles/${workerRole.id}`, {
     cookie: admin.cookie,
     method: "PUT",
-    body: { name: "工作者（受控测试）", description: "由超级管理员受控调整", permissions: ["info.read", "maintenance.view"] }
+    body: { name: "工作者（受控测试）", description: "由超级管理员受控调整", permissions: ["info.read", "maintenance.view"], expectedPermissions: workerDefaults.permissions, permissionChangeReason: "隔离验收撤销权限" }
   });
+  // Start the application in a fresh process on the same synthetic database.
+  execFileSync(process.execPath, [path.join(appDir, "server.mjs")], { env: process.env, timeout: 30000 });
   seedRbac();
   const rbacAfterReseed = await request("/admin/rbac", { cookie: admin.cookie });
   const retainedWorkerRole = rbacAfterReseed.data.roles.find(role => role.code === "worker");
-  assert.equal(retainedWorkerRole.name, "工作者（受控测试）");
+  assert.equal(retainedWorkerRole.name, workerDefaults.name, "内置角色名称仍由版本维护");
+  assert.deepEqual(retainedWorkerRole.excludedPermissions, workerDefaults.permissions.filter(code => !["info.read", "maintenance.view"].includes(code)).sort());
   assert.deepEqual(retainedWorkerRole.permissions, ["info.read", "maintenance.view"]);
   assert.ok(!retainedWorkerRole.permissions.includes("info.create"));
   await request(`/admin/roles/${workerRole.id}`, {
@@ -217,7 +221,21 @@ try {
     expected: 403,
     body: { name: "不应修改", description: "系统管理员必须锁定", permissions: ["info.read"] }
   });
-  await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT", body: workerDefaults });
+  await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT", expected: 409,
+    body: { ...workerDefaults, expectedPermissions: workerDefaults.permissions, permissionChangeReason: "旧页面不得恢复已撤销权限" } });
+  await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT", expected: 400,
+    body: { ...workerDefaults, expectedPermissions: retainedWorkerRole.permissions } });
+  const restoredWorker = await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT",
+    body: { ...workerDefaults, expectedPermissions: retainedWorkerRole.permissions, permissionChangeReason: "隔离验收恢复权限" } });
+  assert.deepEqual(restoredWorker.data.role.excludedPermissions, []);
+  // Without explicit policy, seed still fills a genuinely missing baseline grant.
+  const grantId = db.prepare("select id from rbac_permissions where code='info.delete.own'").get().id;
+  db.prepare("delete from rbac_role_permissions where role_id=? and permission_id=?").run(workerRole.id,grantId);
+  seedRbac();
+  assert.ok(db.prepare("select 1 from rbac_role_permissions where role_id=? and permission_id=?").get(workerRole.id,grantId));
+  const history = db.prepare("select detail from audit_logs where action='controlled_update_system_role' and target_id=?").all(workerRole.id).map(row => JSON.parse(row.detail));
+  assert.ok(history.some(row => row.reason === "隔离验收撤销权限" && row.revoked.length > 0));
+  assert.ok(history.some(row => row.reason === "隔离验收恢复权限" && row.restored.length > 0));
   await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "DELETE", expected: 400 });
 
   assert.ok(rbac.data.permissions.some(permission => permission.code === "maintenance.stats.self.view"));
@@ -263,7 +281,7 @@ try {
     body: { personId: manualPerson.data.person.id, username: "receiver-test", password: "123456", status: "active", mustChangePassword: false, roles: [workerRole.code, "addon_account_role_manage"], scopes: [{ module:"info", scopeType: "self", scopeId: "" }] }
   });
   const publisher = await login("publisher-test", "123456");
-  const receiver = await login("receiver-test", "123456");
+  let receiver = await login("receiver-test", "123456");
   await request(`/admin/roles/${workerRole.id}`, { cookie: receiver.cookie, method: "PUT", expected: 403, body: workerDefaults });
   const record = await request("/records", {
     cookie: publisher.cookie,
@@ -280,6 +298,20 @@ try {
   const receiverRecords = await request("/records", { cookie: receiver.cookie });
   assert.ok(receiverRecords.data.records.some(item => item.id === record.data.record.id));
 
+  const noInfo = workerDefaults.permissions.filter(code => !code.startsWith("info."));
+  await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT",
+    body: { ...workerDefaults, permissions: noInfo, expectedPermissions: workerDefaults.permissions, permissionChangeReason: "验证导航和接口拒绝" } });
+  await request("/me", { cookie: receiver.cookie, expected: 401 });
+  receiver = await login("receiver-test", "123456");
+  assert.ok(!receiver.data.user.visibleNavigation.includes("infoPage"));
+  assert.deepEqual((await request("/records", { cookie: receiver.cookie })).data.records, []);
+  await request("/records/" + record.data.record.id, { cookie: receiver.cookie, expected: 403 });
+  assert.ok((await request("/records", { cookie: publisher.cookie })).data.records.some(item => item.id === record.data.record.id));
+  await request(`/admin/roles/${workerRole.id}`, { cookie: admin.cookie, method: "PUT",
+    body: { ...workerDefaults, expectedPermissions: noInfo, permissionChangeReason: "恢复原工作者权限" } });
+  receiver = await login("receiver-test", "123456");
+  assert.ok((await request("/records", { cookie: receiver.cookie })).data.records.some(item => item.id === record.data.record.id));
+
   await request("/personnel/activate", { cookie: admin.cookie, method: "POST", expected: 404, body: { active: true } });
   await request("/admin/users", { cookie: admin.cookie, expected: 410 });
   await request("/admin/accounts/54002010", { cookie: admin.cookie, method: "PUT", expected: 403, body: { status: "disabled", roles: [workerRole.code], scopes: [{ module:"info", scopeType: "self", scopeId: "" }] } });
@@ -293,6 +325,7 @@ try {
   });
   await request("/me", { cookie: publisher.cookie, expected: 401 });
   const publisherWithCustomRole = await login("publisher-test", "123456");
+  assert.equal((await request("/admin/rbac", { cookie: admin.cookie })).data.roles.find(role => role.id === workerRole.id).otherRoleGrantCounts["info.read"], 1);
   const assignedDelete = await request(`/admin/roles/${createdRole.data.role.id}`, { cookie: admin.cookie, method: "DELETE", expected: 409 });
   assert.equal(assignedDelete.data.assignedUserCount, 1);
   await request(`/admin/roles/${createdRole.data.role.id}`, {

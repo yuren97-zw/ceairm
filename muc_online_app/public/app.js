@@ -1,3 +1,6 @@
+let maintenanceAllocationCategories;
+const nonroutineCategoryLabel=value=>maintenanceAllocationCategories?.nonroutineCategoryLabel(value)??value;
+const nonroutineRolesForCategory=(...args)=>maintenanceAllocationCategories.nonroutineRolesForCategory(...args);
 let pendingHomeDayTarget=null;
 let offsetUiImport=null;
 const offsetUi=()=>offsetUiImport||(offsetUiImport=import('./attendance-offset-ui.mjs'));
@@ -129,6 +132,14 @@ const state = {
   maintenanceTab: "dispatch",
   maintenanceLeftStatuses: new Set(["未派工"]),
   maintenanceRightStatuses: new Set(["已派工"]),
+  maintenanceRightStatusUser: "",
+  maintenanceTaskListRequest: 0,
+  maintenanceTaskListApplied: 0,
+  maintenanceTaskListBase: 0,
+  maintenanceTaskListBasePending: 0,
+  maintenanceTaskListSession: 0,
+  maintenanceSyncRetry: null,
+  maintenanceTabRefreshSequence: 0,
   maintenanceLocations: [],
   maintenanceLocationFormBackup: null,
   maintenanceLeftLocations: new Set(),
@@ -140,6 +151,7 @@ const state = {
   maintenanceStartDate: new Date().toISOString().slice(0, 10),
   maintenanceEndDate: new Date().toISOString().slice(0, 10),
   maintenanceOpportunityFilters: new Set(["航前", "航后", "航后/航前", "短停", "热备机", "停场", "附加", "其他", "三方短停", "三方航后", "三方航前"]),
+  maintenanceDispatchCounts: null,
   maintenanceFlightSearch: "",
   maintenanceFlightSearchTimer: null,
   maintenanceFlightSearchComposing: false,
@@ -198,6 +210,7 @@ const state = {
   maintenanceRefreshPending: false,
   maintenanceReleaseConfirmAssignmentId: "",
   maintenanceReleaseConfirmFlightId: "",
+  maintenanceReleaseConfirmVersion: null,
   maintenanceReleaseConfirmSubmitting: false,
   maintenanceDispatchOpenFlightId: "",
   maintenanceDispatchOpenNonroutineIds: new Set(),
@@ -328,6 +341,7 @@ async function navigate(path, options = {}) {
 }
 
 function showLoginPage(message = "") {
+  $("#maintenanceWorkNotice")?.remove();
   clearMaintenanceReportAccessState('',false,false);
   clearTimeout(state.maintenanceReportSearchTimer);state.maintenanceReportSearch='';state.maintenanceReportTeam='';state.maintenanceReportUserId='';state.maintenanceReportSearchComposing=false;
   state.maintenanceReportOpenNonroutineIds.clear();state.maintenanceReportOpenOpportunityIds.clear();
@@ -339,6 +353,7 @@ function showLoginPage(message = "") {
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;state.maintenanceCorrectionControllerUser=null;
   document.querySelector('[data-correction-workbench]')?.remove();
   resetHomeAttendanceSession();
+  invalidateMaintenanceList();
   state.user = emptyUser();
   setAppMode("locked");
   $("#loginPage").hidden = false;
@@ -425,7 +440,8 @@ async function submitChangePassword() {
     const saved = savedLogin();
     if (saved.username === state.user.username) localStorage.removeItem(LOGIN_STORAGE_KEY);
     $("#changePasswordDialog").close();
-    state.user = emptyUser();
+    invalidateMaintenanceList();
+  state.user = emptyUser();
     showLoginPage("密码已修改，请使用新密码重新登录。");
     $("#rememberPassword").checked = false;
     setLoginBusy(false, "密码已修改，请使用新密码登录。");
@@ -465,7 +481,8 @@ async function performLogin() {
     prefetchAttendanceModules();
     await navigate(ROUTES.dashboard);
   } catch (error) {
-    state.user = emptyUser();
+    invalidateMaintenanceList();
+  state.user = emptyUser();
     setAppMode("locked");
     $("#loginPage").hidden = false;
     $("#pager").hidden = true;
@@ -543,6 +560,7 @@ function positionOpenMenu(wrap) {
 
 async function handleAuthExpired(message = "登录状态已失效，请重新登录。") {
   clearMaintenanceReportAccessState('',false,false);
+  invalidateMaintenanceList();
   state.user = emptyUser();
   state.loadedData = new Set();
   state.activeSubpage = "infoListSubpage";
@@ -1218,6 +1236,32 @@ function maintenanceDispatchLoadLocations() {
   return !left.size || !right.size ? [] : [...new Set([...left,...right])];
 }
 
+function invalidateMaintenanceList() {
+  state.maintenanceTaskListSession++;
+  state.maintenanceTaskListApplied = ++state.maintenanceTaskListRequest;
+  state.maintenanceTaskListBase = state.maintenanceTaskListApplied;
+  state.maintenanceTaskListBasePending = 0;
+  state.maintenanceSyncVersion = 0;
+  state.maintenanceRightStatusUser = "";
+  clearTimeout(state.maintenanceSyncRetry);
+  state.maintenanceSyncRetry = null;
+}
+function ensureMaintenanceDispatchStatusDefaults() {
+  const userId = state.user?.id || "";
+  if (state.maintenanceRightStatusUser === userId) return;
+  state.maintenanceRightStatusUser = userId;
+  state.maintenanceRightStatuses = new Set(["已派工"]);
+  if (userId && hasRbac("maintenance.review.view")) state.maintenanceRightStatuses.add("待复核");
+}
+function maintenanceAcceptTaskList(request, userId, query, currentQuery, responseVersion) {
+  if (state.user?.id !== userId || query !== currentQuery || request < state.maintenanceTaskListApplied) return false;
+  const version = Number(responseVersion || 0);
+  if (version && version < Number(state.maintenanceSyncVersion || 0)) return false;
+  state.maintenanceTaskListApplied = request;
+  if (version) state.maintenanceSyncVersion = version;
+  return true;
+}
+
 const maintenanceService = {
   taskListQuery(cursor = "") {
     const scope = state.maintenanceTab === "execute" ? "execute" : "dispatch";
@@ -1227,6 +1271,7 @@ const maintenanceService = {
       if (state.maintenanceExecuteLocation) query.append("locationId", state.maintenanceExecuteLocation);
     } else for (const id of maintenanceDispatchLoadLocations()) query.append("locationId", id);
     if (scope !== "execute") {
+      query.set("includeCounts", "1");
       if (state.maintenanceStartDate) query.set("dateFrom", state.maintenanceStartDate);
       if (state.maintenanceEndDate) query.set("dateTo", state.maintenanceEndDate);
       if (state.maintenanceFlightSearch.trim()) query.set("search", state.maintenanceFlightSearch.trim());
@@ -1244,18 +1289,18 @@ const maintenanceService = {
     }
     state.maintenanceStats = null;
     if(state.maintenanceReviewCapsUser!==state.user.id){
-      state.maintenanceReviewEnabled=false;
-      if(hasRbac('maintenance.nonroutine.review.view')){try{state.maintenanceReviewEnabled=(await apiRequest('/maintenance/nonroutine-review-capabilities')).enabled===true;}catch{}}
+      state.maintenanceReviewEnabled=false;state.maintenanceLibraryEnabled=false;
+      if(hasRbac('maintenance.nonroutine.review.view')){try{const caps=await apiRequest('/maintenance/nonroutine-review-capabilities');state.maintenanceReviewEnabled=caps.enabled===true;state.maintenanceLibraryEnabled=caps.enabled&&caps.libraryEnabled&&hasRbac('maintenance.nonroutine.review.finalize');}catch{}}
       state.maintenanceReviewCapsUser=state.user.id;
     }
     if(state.maintenancePeriodCapsUser!==state.user.id){
       state.maintenancePeriodsEnabled=false;
-      if(hasRbac('maintenance.hours.period.view')){try{state.maintenancePeriodsEnabled=(await apiRequest('/maintenance/hour-period-capabilities')).enabled===true;}catch{}}
+      if(hasRbac('maintenance.hours.period.view')){try{const caps=await apiRequest('/maintenance/hour-period-capabilities');state.maintenancePeriodsEnabled=caps.enabled===true;state.performanceAvailable=caps.performance===true;}catch{}}
       state.maintenancePeriodCapsUser=state.user.id;
     }
     if(state.maintenanceStandardCapsUser!==state.user.id){
-      state.maintenanceStandardManagementEnabled=false;state.maintenanceStandardImportEnabled=false;
-      if(hasRbac('maintenance.standard.manage')){try{const caps=await apiRequest('/maintenance/standard-management-capabilities');state.maintenanceStandardManagementEnabled=caps.enabled===true;state.maintenanceStandardImportEnabled=caps.importEnabled===true;}catch{}}
+      state.maintenanceStandardManagementEnabled=false;state.maintenanceStandardImportEnabled=false;state.maintenanceApprovedImportEnabled=false;
+      if(['maintenance.standard.manage','maintenance.standard.approved_import'].some(hasRbac)){try{const caps=await apiRequest('/maintenance/standard-management-capabilities');state.maintenanceStandardManagementEnabled=caps.enabled===true;state.maintenanceUnifiedReview=caps.unifiedReview===true;state.maintenanceStandardAircraftEnabled=caps.aircraftEnabled!==false;state.maintenanceStandardImportEnabled=caps.importEnabled===true;state.maintenanceApprovedImportEnabled=caps.approvedImportEnabled===true;}catch{}}
       state.maintenanceStandardCapsUser=state.user.id;
     }
     if(state.maintenanceStandardReviewCapsUser!==state.user.id){
@@ -1282,7 +1327,7 @@ const maintenanceService = {
       state.maintenanceNextCursor = "";
       state.maintenancePersonalStats = null;
       const rulesData = await apiRequest("/maintenance/rules");
-      state.maintenanceTowTransition=rulesData.towTransition||null;state.maintenanceCategoryStrategies=rulesData.categoryStrategies||null;
+      state.maintenanceCategoryStrategies=rulesData.categoryStrategies||null;
       state.maintenanceRules = rulesData.rules || [];state.maintenanceRuleVersion=rulesData.ruleVersion||null;
       state.maintenanceAircraftHours = rulesData.aircraftHours || { version: 0, groups: [] };
       state.maintenanceAircraftHoursDraft = null;state.maintenanceRulesDirty=false;
@@ -1306,21 +1351,36 @@ const maintenanceService = {
       await loadMaintenanceReportFresh();
       return;
     }
-    const query = this.taskListQuery();
-    const tasksData = await apiRequest(`/maintenance/flights?${query.toString()}`);
-    state.maintenanceFlights = tasksData.flights || [];
-    state.maintenanceNextCursor = tasksData.nextCursor || "";
-    state.maintenanceSyncVersion = Number(tasksData.version || state.maintenanceSyncVersion || 0);
-    state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+    const query = this.taskListQuery().toString();
+    const request = ++state.maintenanceTaskListRequest;
+    state.maintenanceTaskListBasePending = request;
+    const tab = state.maintenanceTab;
+    const userId = state.user.id;
+    try {
+      const tasksData = await apiRequest(`/maintenance/flights?${query}`);
+      if (state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
+      state.maintenanceTaskListBase = request;
+      state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
+      state.maintenanceFlights = tasksData.flights || [];
+      state.maintenanceNextCursor = tasksData.nextCursor || "";
+      state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+    } finally {
+      if (state.maintenanceTaskListBasePending === request) state.maintenanceTaskListBasePending = 0;
+    }
   },
   async loadMore() {
-    if (!state.maintenanceNextCursor || !["dispatch", "execute"].includes(state.maintenanceTab)) return;
-    const query = this.taskListQuery(state.maintenanceNextCursor);
-    const tasksData = await apiRequest(`/maintenance/flights?${query.toString()}`);
+    if (state.maintenanceTaskListBasePending || !state.maintenanceNextCursor || !["dispatch", "execute"].includes(state.maintenanceTab)) return;
+    const base = state.maintenanceTaskListBase;
+    const query = this.taskListQuery(state.maintenanceNextCursor).toString();
+    const request = ++state.maintenanceTaskListRequest;
+    const tab = state.maintenanceTab;
+    const userId = state.user.id;
+    const tasksData = await apiRequest(`/maintenance/flights?${query}`);
+    if (state.maintenanceTaskListBasePending || state.maintenanceTab !== tab || base !== state.maintenanceTaskListBase || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery(state.maintenanceNextCursor).toString(), tasksData.version)) return;
+    state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
     const existing = new Set(state.maintenanceFlights.map(item => item.id));
     state.maintenanceFlights.push(...(tasksData.flights || []).filter(item => !existing.has(item.id)));
     state.maintenanceNextCursor = tasksData.nextCursor || "";
-    state.maintenanceSyncVersion = Number(tasksData.version || state.maintenanceSyncVersion || 0);
   },
   async importRows(rows) {
     return await apiRequest("/maintenance/flights/import", { method: "POST", body: { rows } });
@@ -1350,15 +1410,9 @@ const maintenanceService = {
   async removeSubtask(id, reason = "") {
     return await apiRequest(`/maintenance/subtasks/${encodeURIComponent(id)}`, { method: "DELETE", body: { reason } });
   },
-  async dispatch(ownerType, ownerId, assignments, expectedUpdatedAt) {
+  async dispatch(ownerType, ownerId, assignments, expectedUpdatedAt, removedAssignmentIds) {
     const path = ownerType === "flight" ? "flights" : "subtasks";
-    return await apiRequest(`/maintenance/${path}/${encodeURIComponent(ownerId)}/dispatch`, { method: "POST", body: { assignments, expectedUpdatedAt } });
-  },
-  async previewAssignmentRemoval(id, expectedUpdatedAt) {
-    return await apiRequest(`/maintenance/assignments/${encodeURIComponent(id)}/removal-preview`, { method: "POST", body: { expectedUpdatedAt } });
-  },
-  async removeAssignment(id, payload) {
-    return await apiRequest(`/maintenance/assignments/${encodeURIComponent(id)}`, { method: "DELETE", body: payload });
+    return await apiRequest(`/maintenance/${path}/${encodeURIComponent(ownerId)}/dispatch`, { method: "POST", body: { assignments, expectedUpdatedAt, removedAssignmentIds } });
   },
   async getReview(flightId) {
     return await apiRequest(`/maintenance/flights/${encodeURIComponent(flightId)}/review`);
@@ -1410,7 +1464,12 @@ const maintenanceService = {
     return `${API_BASE_URL}/maintenance/report/export.xlsx?${new URLSearchParams(params).toString()}`;
   },
   async submitReport(flightId, type, payload = {}) {
-    if (["release", "routine"].includes(type)) payload = { ...payload, expectedUpdatedAt: state.maintenanceWorkReportDraft?.report?.flight?.updatedAt || state.maintenanceFlights.find(flight => flight.id === flightId)?.updatedAt };
+    if (["release", "routine"].includes(type)) {
+      const report = state.maintenanceWorkReportDraft?.report;
+      const flight = report?.flight?.id === flightId ? report.flight : state.maintenanceFlights.find(item => item.id === flightId);
+      const reportRevision = type === "routine" ? report?.routine?.reportRevision : report?.releaseReportRevision;
+      payload = { expectedUpdatedAt: flight?.updatedAt, reportRevision, ...payload };
+    }
     return await apiRequest(`/maintenance/flights/${encodeURIComponent(flightId)}/reports/${encodeURIComponent(type)}`, { method: "PUT", body: payload });
   },
   async saveNonroutineDraft(flightId, payload = {}) {
@@ -1432,7 +1491,10 @@ const maintenanceService = {
     return await apiRequest("/maintenance/version");
   },
   async assignmentAction(id, action, payload = {}) {
-    if (action === "complete") payload = { ...payload, expectedUpdatedAt: state.maintenanceFlights.find(flight => (flight.assignments || []).some(assignment => assignment.id === id))?.updatedAt };
+    if (action === "complete") {
+      const flight = state.maintenanceFlights.find(item => (item.assignments || []).some(assignment => assignment.id === id));
+      payload = { expectedUpdatedAt: flight?.updatedAt, reportRevision: flight?.releaseReportRevision, ...payload };
+    }
     return await apiRequest(`/maintenance/assignments/${encodeURIComponent(id)}/${action}`, { method: "POST", body: payload });
   },
   async saveRules(rules, aircraft = {}) {
@@ -2288,7 +2350,25 @@ async function loadHomeActionTasks(){
  if(!isLoggedIn()){button.hidden=true;return true;}
  try{const value=await apiRequest('/action-tasks/count');if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=value.count===0;button.textContent=`待处理 ${value.count} ›`;return true;}catch(error){if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=true;if(error.status===401){stopActionTaskRealtime();await handleAuthExpired(error.message);}return false;}
 }
+let performanceInboxSeq=0;
+async function refreshPerformanceInbox(){
+  const button=document.querySelector('#homePerformance');
+  if(!button)return;
+  const account=state.user?.id,seq=++performanceInboxSeq;
+  button.hidden=true;
+  if(!account||!hasRbac('maintenance.hours.period.view'))return;
+  try{
+    const caps=await apiRequest('/maintenance/hour-period-capabilities');
+    if(!caps.performance)return;
+    const result=await apiRequest('/maintenance/performance/inbox');
+    if(account!==state.user?.id||seq!==performanceInboxSeq)return;
+    button.textContent='绩效管理 · 工时账期'+(result.notices.length?'　'+result.notices.length+' 条未读':'')+' ›';
+    button.onclick=async()=>{state.maintenanceTab='periods';await showPage('maintenancePage');renderMaintenance();};
+    button.hidden=false;
+  }catch{}
+}
 function renderHome() {
+  void refreshPerformanceInbox();
   scheduleHomeRefresh();
   const userBar = $("#homeUserBar");
   if (!userBar) return;
@@ -2669,28 +2749,20 @@ function scheduleStatsSearchRender(input) {
   }, 300);
 }
 
-function renderMaintenanceAndRestoreSearchFocus(selectionStart, selectionEnd) {
-  renderMaintenance();
-  const input = $("#maintenanceFlightSearch");
-  if (!input) return;
-  input.focus({ preventScroll: true });
-  const end = input.value.length;
-  const startPos = Math.min(selectionStart ?? end, end);
-  const endPos = Math.min(selectionEnd ?? startPos, end);
-  if (typeof input.setSelectionRange === "function") input.setSelectionRange(startPos, endPos);
-}
-
-function scheduleMaintenanceFlightSearchRender(input) {
-  const selectionStart = input.selectionStart;
-  const selectionEnd = input.selectionEnd;
-  if (state.maintenanceFlightSearchTimer) clearTimeout(state.maintenanceFlightSearchTimer);
+function scheduleMaintenanceFlightSearchRender() {
+  clearTimeout(state.maintenanceFlightSearchTimer);
+  const userId = state.user.id;
+  const search = state.maintenanceFlightSearch;
+  const current = () => state.user?.id === userId && state.activePage === "maintenancePage"
+    && state.maintenanceTab === "dispatch" && !state.maintenanceFlightSearchComposing
+    && state.maintenanceFlightSearch === search;
   state.maintenanceFlightSearchTimer = setTimeout(async () => {
     state.maintenanceFlightSearchTimer = null;
+    if (!current()) return;
     try {
       await refreshMaintenance();
-      renderMaintenanceAndRestoreSearchFocus(selectionStart, selectionEnd);
     } catch (error) {
-      alert(`搜索失败：${error.message}`);
+      if (current()) alert(`搜索失败：${error.message}`);
     }
   }, 300);
 }
@@ -2817,7 +2889,8 @@ function openUserDialog(user = null) {
   const selectedRoleCodes = (user?.rbacRoles || []).map(role => role.code || role);
   const assignableRoles = (state.rbacCatalog.roles || []).filter(role => role.code !== "system_admin");
   const baseRoles = assignableRoles.filter(role => ["worker","dispatcher","team_leader","manager"].includes(role.code));
-  const supplementalRoles = assignableRoles.filter(role => !["worker","dispatcher","team_leader","manager"].includes(role.code));
+  const nonroutinePermissionSets = assignableRoles.filter(role => ["addon_nonroutine_reviewer", "addon_nonroutine_review_finalizer"].includes(role.code));
+  const supplementalRoles = assignableRoles.filter(role => !baseRoles.includes(role) && !nonroutinePermissionSets.includes(role));
   const selectedScopeTypes = (user?.dataScopes || []).map(scope => scope.scopeType);
   $("#userDialogBody").innerHTML = `<div class="dialog-head"><h2>${isEdit ? "编辑账号" : "新增账号"}</h2><button class="icon-btn" data-close="userDialog" type="button">×</button></div><form id="userForm" class="entry-grid">
     <input id="userId" type="hidden" value="${escapeHtml(user?.id || "")}">
@@ -2838,6 +2911,7 @@ function openUserDialog(user = null) {
     </div>
     <div data-user-panel="operation">
       <div><span class="status-line">基础角色（独立可选）</span><div class="check-grid">${baseRoles.map(role => `<label class="check-option"><input type="radio" name="userBaseRole" value="${escapeHtml(role.code)}" ${selectedRoleCodes.includes(role.code) ? "checked" : ""}><span>${escapeHtml(role.name)}</span></label>`).join("")}</div></div>
+      ${nonroutinePermissionSets.length ? `<fieldset><legend>非例行业务权限</legend>${checkedGroup("userRbacRoles", nonroutinePermissionSets.map(role => [role.code, role.name]), selectedRoleCodes)}</fieldset>` : ""}
       <div><span class="status-line">附加角色（按需多选）</span>${checkedGroup("userRbacRoles", supplementalRoles.map(role => [role.code, role.name]), selectedRoleCodes)}</div>
     </div>
     <div data-user-panel="data" hidden>${renderModuleScopes(user?.dataScopes || [])}</div>
@@ -3671,12 +3745,13 @@ const rbacModuleLabels = {
 
 function openRoleDialog(role = null) {
   const selected = new Set(role?.permissions || []);
+  const excluded = new Set(role?.excludedPermissions || []);
   const grouped = new Map();
   (state.rbacCatalog.permissions || []).forEach(permission => {
     if (!grouped.has(permission.module)) grouped.set(permission.module, []);
     grouped.get(permission.module).push(permission);
   });
-  $("#roleDialogBody").innerHTML = `<div class="dialog-head"><div><h2>${role ? "编辑角色" : "新增角色"}</h2>${role?.systemRole ? `<div class="status-line">仅超级管理员54002010可受控调整；系统编码与角色类型保持不变，且角色不能删除。当前影响 ${role.assignedUserCount || 0} 个账户。</div>` : ""}</div><button class="icon-btn" data-close="roleDialog" type="button">×</button></div><form id="roleForm" class="entry-grid role-form"><input id="roleId" type="hidden" value="${escapeHtml(role?.id || "")}"><label>角色名称<input id="roleName" value="${escapeHtml(role?.name || "")}" maxlength="60" required></label><label>角色说明<textarea id="roleDescription" rows="3" maxlength="300" placeholder="说明该角色的适用对象和职责">${escapeHtml(role?.description || "")}</textarea></label><div><strong>选择权限</strong><div class="status-line">至少选择一项且必须满足权限依赖；保存后受影响账户需重新登录。下方说明仅解释操作用途，数据范围、业务状态和人员资格仍独立校验。</div><div class="rbac-permission-groups">${[...grouped.entries()].map(([module, permissions]) => `<fieldset><legend>${escapeHtml(rbacModuleLabels[module] || "其他权限")}</legend><div class="check-grid">${permissions.map(permission => `<label class="check-option"><input type="checkbox" name="rolePermissions" value="${escapeHtml(permission.code)}" ${selected.has(permission.code) ? "checked" : ""}>${permissionHelpHtml(permission)}</label>`).join("")}</div></fieldset>`).join("")}</div></div><div class="form-actions"><button class="btn secondary" type="button" data-close="roleDialog">取消</button><button class="btn" type="submit">保存角色</button></div></form>`;
+  $("#roleDialogBody").innerHTML = `<div class="dialog-head"><div><h2>${role ? "编辑角色" : "新增角色"}</h2>${role?.systemRole ? `<div class="status-line">仅超级管理员54002010可受控调整；系统编码与角色类型保持不变，且角色不能删除。当前关联 ${role.assignedUserCount || 0} 个账户。明确撤销不会在重启或升级时补回；重新勾选并保存才会恢复。其他角色的独立授权不受影响。</div>` : ""}</div><button class="icon-btn" data-close="roleDialog" type="button">×</button></div><form id="roleForm" class="entry-grid role-form"><input id="roleId" type="hidden" value="${escapeHtml(role?.id || "")}"><label>角色名称<input id="roleName" value="${escapeHtml(role?.name || "")}" maxlength="60" required></label><label>角色说明<textarea id="roleDescription" rows="3" maxlength="300" placeholder="说明该角色的适用对象和职责">${escapeHtml(role?.description || "")}</textarea></label><div><strong>选择权限</strong><div class="status-line">至少选择一项且必须满足权限依赖；保存后受影响账户需重新登录。下方说明仅解释操作用途，数据范围、业务状态和人员资格仍独立校验。</div><div class="rbac-permission-groups">${[...grouped.entries()].map(([module, permissions]) => `<fieldset><legend>${escapeHtml(rbacModuleLabels[module] || "其他权限")}</legend><div class="check-grid">${permissions.map(permission => `<label class="check-option"><input type="checkbox" name="rolePermissions" value="${escapeHtml(permission.code)}" ${selected.has(permission.code) ? "checked" : ""}>${permissionHelpHtml(permission)}${excluded.has(permission.code) ? " <small>已撤销，不自动补回</small>" : ""}</label>`).join("")}</div></fieldset>`).join("")}</div></div>${role?.systemRole && role.code !== "system_admin" ? '<label>权限变更原因<textarea id="rolePermissionChangeReason" maxlength="500" rows="2" placeholder="撤销或恢复权限时必填"></textarea></label>' : ""}<div class="form-actions"><button class="btn secondary" type="button" data-close="roleDialog">取消</button><button class="btn" type="submit">保存角色</button></div></form>`;
   $("#roleDialog").showModal();
 }
 
@@ -3803,7 +3878,7 @@ const maintenanceTabs = [
   ["periods", "工时账期"],
   ["corrections", "工时更正"],
   ["workflows", "流程办理（模拟）"],
-  ["standards", "标准库管理"],
+  ["standards", "非例行工作库"],
   ["standardReviews", "标准评议"],
   ["publications", "标准准入发布"]
 ];
@@ -3821,32 +3896,25 @@ const maintenanceSortOptions = [
   ["plannedDeparture:asc", "起飞 正序"],
   ["plannedDeparture:desc", "起飞 倒序"]
 ];
-const subtaskCategories = ["工卡指令", "单项工作", "拖机", "其他"];
+let subtaskCategories=[];
+let activeNonroutineCategories=[];
+let NONROUTINE_COMBINATION_CATEGORIES=[];
 const priorityOptions = ["普通", "重要", "紧急"];
 const maintenanceRoleOptions = ["放行", "接机", "送机", "勤务", "例行检查", "例行机内", "例行L/G", "例行发动机", "例行机外", "例行电子"];
 const maintenanceSubtaskRoleOptions = ["主做", "检验", "辅助"];
 const maintenanceRoleAliases = { "主作": "主做", "航后机内": "例行机内", "航后起落架": "例行L/G", "航后发动机": "例行发动机", "航后外部": "例行机外", "航后电子": "例行电子" };
 
-function maintenanceSubtaskRoles(category) {
-  return category === "拖机" ? ["主做"] : maintenanceSubtaskRoleOptions;
-}
-
-function maintenanceTowStandardOnly() {
-  return state.maintenanceTowTransition?.mode==='STANDARD_ONLY';
+function maintenanceSubtaskRoles(category, singleRole) {
+  return [...nonroutineRolesForCategory(category,singleRole,{testRunSorties:Boolean(state.maintenanceTestRunAuxOnly)})];
 }
 function maintenanceLegacyCategories(existingCategory='') {
-  return subtaskCategories.filter(category=>category!=='拖机'||!maintenanceTowStandardOnly()||existingCategory==='拖机');
-}
-
-function maintenanceTowDefaultHours() {
-  const rule = (state.maintenanceRules || []).find(item => item.rule_type === "nonroutineCategoryHours" && item.name === "拖机");
-  return Number(rule?.value || 3);
+  return [...new Set([...activeNonroutineCategories.filter(category=>category!=='拖机'||existingCategory==='拖机'),...(existingCategory&&subtaskCategories.includes(existingCategory)?[existingCategory]:[])])];
 }
 
 async function ensureMaintenanceRules() {
-  if (state.maintenanceRuleVersion && state.maintenanceTowTransition && (state.maintenanceRules || []).some(item => item.rule_type === "nonroutineCategoryHours" && item.name === "拖机")) return;
+  if (state.maintenanceRuleVersion) return;
   const data = await apiRequest("/maintenance/rules");
-  state.maintenanceTowTransition=data.towTransition||null;state.maintenanceCategoryStrategies=data.categoryStrategies||null;
+  state.maintenanceCategoryStrategies=data.categoryStrategies||null;
   state.maintenanceRules = data.rules || [];state.maintenanceRuleVersion=data.ruleVersion||null;
   state.maintenanceAircraftHours = data.aircraftHours || { version: 0, groups: [] };
 }
@@ -3875,6 +3943,19 @@ function compareMaintenanceOptionalTime(left, right, direction = "asc") {
   return direction === "desc" ? -compared : compared;
 }
 
+function nonroutineDisplayHours(item){
+  const a=item.hourAssessment;
+  if(a?.voidInfo)return '已作废';
+  if(a?.cancelled)return '评议已取消 · 未入账';
+  if(a?.reviewPending){
+    const stage=({IN_REVIEW:'评议中',SEALED:'待终审'})[a.reviewState]||'待评议';
+    return (a.requestedHours==null?'已提报':'已提报 '+a.requestedHours+'h')+' · '+stage;
+  }
+  if(a?.syncPending)return a.recognized?.recognizedHours===0?'已认定 0h':(a.recognized?.recognizedHours!=null?'已认定 '+a.recognized.recognizedHours+'h · ':'')+'待处理';
+  if(a?.effectiveHours!=null&&a.sourceKind==='REVIEW')return a.effectiveHours===0?'已认定 0h':a.effectiveHours+'h'+(['已提报','待复核'].includes(item.status)?' · 待确认':'');
+  return maintenanceStandardHoursLabel(a?.effectiveHours??item.standardHours,Boolean(item.standardId||item.standardSnapshot||a&&!a.pending));
+}
+
 function maintenanceStandardHoursLabel(value,allowZero=false) {
   if(value===null||value===undefined||value==='')return "未填写工时";
   const hours = Number(value);
@@ -3896,7 +3977,7 @@ function maintenanceRolesForOwner(ownerType, opportunity, category = "") {
 
 function normalizeMaintenanceRoleForMenu(value, roles) {
   const role = maintenanceRoleAliases[value] || value || "";
-  return roles.includes(role) ? role : (roles.find(item => item !== "放行") || roles[0]);
+  return roles.includes(role) ? role : "";
 }
 
 function canManageMaintenance() {
@@ -3911,7 +3992,7 @@ function maintenanceAllowedTabs() {
     : key === 'publications' ? state.maintenancePublicationEnabled
     : key === 'standardReviews' ? state.maintenanceStandardReviewEnabled
     : key === 'periods' ? state.maintenancePeriodsEnabled && hasRbac('maintenance.hours.period.view')
-    : key === 'standards' ? state.maintenanceStandardManagementEnabled && hasRbac('maintenance.standard.manage')
+    : key === 'standards' ? state.maintenanceLibraryEnabled || state.maintenanceStandardManagementEnabled || state.maintenanceApprovedImportEnabled
     : ["execute", "data"].includes(key) ? hasRbac("maintenance.execute.view")
       : key === "report" ? canManageMaintenance() || hasRbac("maintenance.stats.manage.view")
       : key === "hours" && ["maintenance.rules.view", "maintenance.rules.manage"].some(hasRbac));
@@ -3963,16 +4044,31 @@ function maintenanceExecuteHeaderHtml(flight, { home = false, expanded = false }
   const id = escapeHtml(flight.id);
   const action = home ? `data-home-maint-goto="${id}"` : `data-maint-execute-toggle="${id}" aria-expanded="${expanded ? "true" : "false"}"`;
   const label = home ? `打开维修机会：${maintenanceTitle(flight)}` : `${expanded ? "收起" : "展开"}维修机会`;
-  const subtaskCount = (flight.subtasks || []).length;
+  const subtaskCount = (flight.subtasks || []).filter(t=>!t.hourAssessment?.voidInfo).length;
   const draftCount = flight.nonroutineDraft?.items?.length || 0;
   const complete = flight.status === "已提报" && flight.personalReportProgress?.allAssignedWorkComplete
     ? '<span class="execute-personal-complete-check" role="img" aria-label="个人相关工作已全部提报" title="个人相关工作已全部提报"></span>' : "";
-  return `<button class="execute-flight-toggle" type="button" ${action} aria-label="${escapeHtml(label)}">
-    <span class="maintenance-flight-identity">${maintenanceFlightPrimaryHtml(flight)}</span>
-    <span class="execute-flight-head-meta">${complete}${maintenanceStatusBadge(flight.status || "已派工", "", "", "", flight)}<span class="execute-subtask-count ${subtaskCount > 0 ? "has-items" : ""}">非例行 ${subtaskCount} 项</span>${draftCount ? `<span class="execute-subtask-count draft-count">草稿 ${draftCount} 项</span>` : ""}</span>
-  </button>
-  <div class="execute-flight-info-row">
-    <button class="execute-flight-info-toggle" type="button" ${action} aria-label="${escapeHtml(label)}">${maintenanceFlightSecondaryHtml(flight)}</button>
+  const date = maintenanceFlightMonthDay(flight.date);
+  const arrival = flight.flightNo ? `<span class="maintenance-time-tag">落 ${escapeHtml(flight.plannedArrival || "-")}</span>
+      <span class="maintenance-flight-no">${escapeHtml(flight.flightNo)}</span>` : "";
+  const departure = flight.departureFlightNo ? `<span class="maintenance-flight-no">${escapeHtml(flight.departureFlightNo)}</span>` : "";
+  return `<div class="execute-opportunity-header">
+    <button class="execute-flight-toggle" type="button" ${action} aria-label="${escapeHtml(label)}">
+      <span class="maintenance-flight-identity execute-opportunity-rows">
+        <strong class="maintenance-flight-primary execute-tag-box">${maintenanceOpportunityTag(flight)}</strong>
+        <span class="execute-opportunity-line maintenance-flight-secondary">
+          <strong class="maintenance-flight-primary"><span class="maintenance-aircraft-no">${escapeHtml(flight.aircraftNo || "-")}</span><span class="maintenance-flight-separator">·</span><span class="maintenance-aircraft-type">${escapeHtml(flight.aircraftType || "-")}</span></strong>
+          ${arrival}
+        </span>
+        <span class="maintenance-flight-secondary execute-tag-box"><span class="maintenance-stand-tag">${escapeHtml(flight.stand || "-")}</span></span>
+        <span class="execute-opportunity-line maintenance-flight-secondary">
+          <span class="maintenance-time-tag">起 ${escapeHtml(flight.plannedDeparture || "-")}</span>
+          ${departure}
+          <strong class="maintenance-flight-primary"><span class="maintenance-location-tag">${escapeHtml(flight.locationName || "青岛")}</span>${date ? `<span class="maintenance-flight-date">· ${escapeHtml(date)}</span>` : ""}</strong>
+        </span>
+      </span>
+      <span class="execute-flight-head-meta">${complete}${maintenanceStatusBadge(flight.status || "已派工", "", "", "", flight)}<span class="execute-subtask-count ${subtaskCount > 0 ? "has-items" : ""}">非例行 ${subtaskCount} 项</span>${draftCount ? `<span class="execute-subtask-count draft-count">草稿 ${draftCount} 项</span>` : ""}</span>
+    </button>
     ${String(flight.remark || "").trim() ? `<button class="maintenance-remark-indicator" type="button" ${home ? `data-home-maint-goto="${id}"` : `data-maint-remark-view="${id}"`} aria-label="${home ? "进入执行页查看维修机会备注" : "查看维修机会备注"}" title="查看维修机会备注"><span class="maintenance-remark-symbol" aria-hidden="true"></span></button>` : ""}
   </div>`;
 }
@@ -4057,15 +4153,23 @@ function maintenanceStatusBadge(status, dispatchTarget = "", reviewFlightId = ""
   return `<span class="status-badge ${cls}">${escapeHtml(status || "未派工")}</span>`;
 }
 
+function voidedSubtasks(flight){
+  const entries=(flight.subtasks||[]).filter(t=>t.hourAssessment?.voidInfo);
+  if(!entries.length)return '';
+  return `<details class="mw-note"><summary>已作废工作（${entries.length} 项）</summary>${entries.map(t=>{
+    const v=t.hourAssessment.voidInfo;
+    return `<p>${escapeHtml(t.title)} · 已作废 · —</p><small>${escapeHtml(v.reason)} · ${escapeHtml(v.actor)} · ${escapeHtml(v.date.slice(0,10))}</small>`;
+  }).join('')}</details>`;
+}
 function maintenanceSubtaskCard(flight, item) {
   const confirmed = flight.status === "已确认" || Boolean(flight.archivedAt);
   const pendingReview = !confirmed && flight.status === "待复核";
   const protectedDelete = confirmed || pendingReview;
-  const canDelete = hasRbac("maintenance.content.manage") && (!confirmed || hasRbac("maintenance.archive.modify"));
+  const canDelete = !item.hourAssessment && hasRbac("maintenance.content.manage") && (!confirmed || hasRbac("maintenance.archive.modify"));
   return `<article class="maintenance-subtask" ${hasRbac("maintenance.content.manage") ? `data-maint-edit-target="subtask:${escapeHtml(item.id)}" title="双击修改"` : ""}>
     <div class="maintenance-subtask-main">
       <strong>${escapeHtml(item.title || "未填写标题")}</strong>
-      <span>${escapeHtml(item.category || "-")} · ${item.hourAssessment?.cancelled ? '评议已取消 · 未入账' : escapeHtml(maintenanceStandardHoursLabel(item.standardHours,Boolean(item.standardId||item.standardSnapshot||item.hourAssessment&&!item.hourAssessment.pending)))} · ${escapeHtml(maintenanceAssignees(item, "subtask"))}</span>
+      <span>${escapeHtml(nonroutineCategoryLabel(item.category || "-"))} · ${escapeHtml(nonroutineDisplayHours(item))} · ${escapeHtml(maintenanceAssignees(item, "subtask"))}</span>
     </div>
     <div class="actions">
       ${maintenanceStatusBadge(item.status, `subtask:${item.id}`, flight.id, `subtask:${item.id}`, item)}
@@ -4075,7 +4179,7 @@ function maintenanceSubtaskCard(flight, item) {
 }
 
 function maintenanceDraftSubtaskCard(item) {
-  const roleOrder = maintenanceSubtaskRoles(item.category);
+  const roleOrder = maintenanceSubtaskRoles(item.category,item.standardSnapshot?.allocationRole||item.selectionStandard?.allocationRole||item.hourAssessment?.standard?.allocationRole||item.allocationRole);
   const groups = new Map(roleOrder.map(role => [role, []]));
   (item.entries || []).forEach(entry => {
     if (!groups.has(entry.role) || !entry.userName) return;
@@ -4089,7 +4193,7 @@ function maintenanceDraftSubtaskCard(item) {
   return `<article class="maintenance-subtask maintenance-subtask-draft">
     <div class="maintenance-subtask-main">
       <strong>${escapeHtml(item.title || "未命名非例行")}</strong>
-      <span>${escapeHtml(item.category || "其他")} · ${escapeHtml(item.standardHours === "" ? "-" : item.standardHours || 0)}h</span>
+      <span>${escapeHtml(nonroutineCategoryLabel(item.category || "其他"))} · ${escapeHtml(item.standardHours === "" ? "-" : item.standardHours || 0)}h</span>
       ${people ? `<div class="maintenance-draft-people">${people}</div>` : ""}
     </div>
     <span class="status-badge draft">草稿</span>
@@ -4097,7 +4201,7 @@ function maintenanceDraftSubtaskCard(item) {
 }
 
 function maintenanceFlightCard(flight) {
-  const subtaskCount = (flight.subtasks || []).length;
+  const subtaskCount = (flight.subtasks || []).filter(t=>!t.hourAssessment?.voidInfo).length;
   const draftItems = flight.nonroutineDraft?.items || [];
   const draftCount = draftItems.length;
   const expanded = state.maintenanceDispatchOpenFlightId === flight.id;
@@ -4141,7 +4245,7 @@ function maintenanceFlightCard(flight) {
         <button class="maintenance-child-toggle" type="button" data-maint-toggle-subtasks="${escapeHtml(flight.id)}" aria-expanded="${nonroutineExpanded ? "true" : "false"}"><span>＋ 非例行 <b class="maintenance-child-count ${subtaskCount ? "has-items" : ""}">${subtaskCount}</b> 项${draftCount ? ` · 草稿 <b class="maintenance-child-count draft-count">${draftCount}</b> 项` : ""}</span></button>
         ${canManageMaintenance() ? `<div class="maintenance-child-actions">${hasRbac("maintenance.content.manage")?`<button class="link-btn" type="button" data-maint-add-subtask="${escapeHtml(flight.id)}">新增</button>`:""}${!flight.archivedAt && ["未派工", "已派工", "已提报"].includes(flight.status) ? `<button class="link-btn maintenance-remark-action ${String(flight.remark || "").trim() ? "has-remark" : ""}" type="button" data-maint-remark-edit="${escapeHtml(flight.id)}" aria-label="备注，${String(flight.remark || "").trim() ? "已有内容" : "暂无内容"}">备注</button>` : ""}</div>` : ""}
       </div>
-      ${nonroutineExpanded ? `<div class="maintenance-subtask-list">${(flight.subtasks || []).map(item => maintenanceSubtaskCard(flight, item)).join("")}${draftItems.map(maintenanceDraftSubtaskCard).join("")}${!subtaskCount && !draftCount ? '<div class="status-line">暂无非例行。</div>' : ""}</div>` : ""}
+      ${nonroutineExpanded ? `<div class="maintenance-subtask-list">${(flight.subtasks || []).filter(t=>!t.hourAssessment?.voidInfo).map(item => maintenanceSubtaskCard(flight, item)).join("")}${voidedSubtasks(flight)}${draftItems.map(maintenanceDraftSubtaskCard).join("")}${!flight.subtasks?.length && !draftCount ? '<div class="status-line">暂无非例行。</div>' : ""}</div>` : ""}
     </div>
   </article>`;
 }
@@ -4156,7 +4260,7 @@ function maintenanceAssignmentsForMeFrom(flights) {
         .forEach(assignment => subtasks.push({ item, ownerType: "subtask", assignment }));
     });
     return { flight, mainAssignments, mine, subtasks, index };
-  }).filter(group => group.mine.length || group.subtasks.length);
+  }).filter(group => group.mine.length || group.subtasks.length || group.flight.draftMember);
   const groupPriority = flight => {
     if (flight.status === "已派工") return 0;
     const personal = flight.personalReportProgress || {};
@@ -4247,17 +4351,31 @@ function maintenanceOpportunityMenuHtml() {
     : new Set(maintenanceOpportunityOptions);
   const selectedLabels = maintenanceOpportunityOptions.filter(item => selected.has(item));
   const summary = selectedLabels.length === maintenanceOpportunityOptions.length
-    ? "全部维修机会"
+    ? "维修机会"
     : selectedLabels.length === 1
       ? selectedLabels[0]
-      : selectedLabels.length ? `已选 ${selectedLabels.length} 项` : "未选择维修机会";
-  return `<details class="maintenance-opportunity-menu">
+      : selectedLabels.length ? `已选 ${selectedLabels.length} 项` : "未选择";
+  const open = document.querySelector(".maintenance-opportunity-menu[open]");
+  return `<details class="maintenance-opportunity-menu"${open ? " open" : ""}>
     <summary class="maintenance-opportunity-filter" aria-label="维修机会筛选" title="${escapeHtml(selectedLabels.join("、"))}">${escapeHtml(summary)}</summary>
     <div class="maintenance-opportunity-options" role="group" aria-label="维修机会筛选选项">
       <button class="maintenance-opportunity-select-all" type="button" data-maint-opportunity-all>${selectedLabels.length === maintenanceOpportunityOptions.length ? "全部取消" : "全部选择"}</button>
       ${maintenanceOpportunityOptions.map(item => `<label><input type="checkbox" data-maint-opportunity-option value="${escapeHtml(item)}" ${selected.has(item) ? "checked" : ""}><span>${escapeHtml(item)}</span></label>`).join("")}
     </div>
   </details>`;
+}
+
+function maintenanceDispatchCountsHtml() {
+  const counts = state.maintenanceDispatchCounts;
+  if (!counts) return "";
+  const primary = ["航前", "短停", "航后", "停场", "热备机", "三方短停", "航后/航前"];
+  const order = [...primary, ...maintenanceOpportunityOptions.filter(kind => !primary.includes(kind))];
+  const visible = order.filter(kind => counts[kind] > 0 && state.maintenanceOpportunityFilters.has(kind));
+  const total = visible.reduce((sum, kind) => sum + counts[kind], 0);
+  const label = kind => `<span>${escapeHtml(kind)}<b>${counts[kind]}</b></span>`;
+  return `<div class="maintenance-dispatch-counts" aria-label="维修机会统计" role="status">
+    <strong>共<b>${total}</b> 项</strong>${visible.map(label).join("")}
+  </div>`;
 }
 
 function renderMaintenanceDispatch() {
@@ -4283,6 +4401,7 @@ function renderMaintenanceDispatch() {
       .toLowerCase()
       .includes(search);
   });
+  ensureMaintenanceDispatchStatusDefaults();
   const renderColumn = (side, selectedStatuses) => {
     const sortValue = side === "left" ? state.maintenanceLeftSort : state.maintenanceRightSort;
     const selectedLocations = side === 'left' ? state.maintenanceLeftLocations : state.maintenanceRightLocations;
@@ -4301,7 +4420,6 @@ function renderMaintenanceDispatch() {
     <div class="maintenance-dispatch-actions">
       <div class="maintenance-dispatch-filters">
         <div class="maintenance-date-filter">
-          <span>日期</span>
           <div class="maintenance-date-inputs">
             <input id="maintenanceStartDateFilter" type="date" value="${escapeHtml(state.maintenanceStartDate || "")}" aria-label="航班开始日期">
             <span aria-hidden="true">–</span>
@@ -4311,9 +4429,10 @@ function renderMaintenanceDispatch() {
         ${maintenanceOpportunityMenuHtml()}
         <input id="maintenanceFlightSearch" class="search" type="search" placeholder="航班 / 机号 / 人员" value="${escapeHtml(state.maintenanceFlightSearch)}" aria-label="搜索航班、机号、机位、机型或人员">
       </div>
-      <div class="actions">${hasRbac("maintenance.opportunity.import") || hasRbac("maintenance.assignment.manage") ? '<button class="btn secondary" type="button" data-maint-import>导入</button>' : ""}${hasRbac("maintenance.opportunity.create") ? '<button class="btn" type="button" data-maint-create-flight>新建维修机会</button>' : ""}</div>
+      <div class="actions">${hasRbac("maintenance.opportunity.import") || hasRbac("maintenance.assignment.manage") ? '<button class="btn secondary" type="button" data-maint-import>导入</button>' : ""}${hasRbac("maintenance.opportunity.create") ? '<button class="btn" type="button" data-maint-create-flight aria-label="新建维修机会">新建</button>' : ""}</div>
     </div>
     ${state.maintenanceImportNotice ? `<p class="status-line" role="status">${escapeHtml(state.maintenanceImportNotice)}</p>` : ''}
+    ${maintenanceDispatchCountsHtml()}
     <div class="maintenance-dispatch-board">${renderColumn("left", state.maintenanceLeftStatuses)}${renderColumn("right", state.maintenanceRightStatuses)}</div>
     ${state.maintenanceNextCursor ? '<div class="maintenance-list-more"><button class="btn secondary" type="button" data-maint-load-more>继续加载</button></div>' : ""}
   </section>`;
@@ -4375,13 +4494,13 @@ function renderMaintenanceExecute() {
         }).join("")
         : `<div class="execute-nonroutine-empty">尚未派工</div>`;
       return `<section class="execute-nonroutine-item ${item.draft ? "draft" : ""}">
-        <div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title || "未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(item.category || "非例行")} · ${item.hourAssessment?.cancelled ? '评议已取消 · 未入账' : escapeHtml(maintenanceStandardHoursLabel(item.standardHours,Boolean(item.standardId||item.standardSnapshot||item.hourAssessment&&!item.hourAssessment.pending)))}</small>${item.draft ? '<span class="execute-nonroutine-draft-badge">草稿</span>' : ""}</div>
+        <div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title || "未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(nonroutineCategoryLabel(item.category || "非例行"))} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${item.draft ? '<span class="execute-nonroutine-draft-badge">草稿</span>' : ""}</div>
         <div class="execute-nonroutine-people">${peopleHtml}</div>
       </section>`;
     }).join("");
   };
   const mainWorkHtml = ({ flight, mainAssignments, mine, subtasks }) => {
-    const hasTreeAssignment = Boolean(mine.length || subtasks.length);
+    const hasTreeAssignment = Boolean(mine.length || subtasks.length || flight.draftMember);
     if (!hasTreeAssignment) return "";
     const canSubmitReport = hasRbac("maintenance.execute.submit") && hasTreeAssignment;
     const progress = flight.reportProgress || {};
@@ -4395,12 +4514,13 @@ function renderMaintenanceExecute() {
     const roles = maintenanceRolesForOpportunity(flight.workKind || flight.workType || "其他").filter(role => peopleByRole.has(role));
     const submittedRoutineRoles = new Set((routineBatch?.entries || []).map(item => item.role));
     const release = mine.find(item => item.role === "放行");
-    const canRoutine = canSubmitReport && progress.hasRoutine && !routineBatch;
+    const canAdjustRelease = canSubmitReport && !releaseBatch && releaseEntries.some(item => item.status === "已派工") && !flight.reportFinalizedAt && !["待复核", "已确认"].includes(flight.status);
+    const canRoutine = flight.canRoutine !== false && canSubmitReport && ((progress.hasRoutine && !routineBatch) || canAdjustRelease);
     const canNonroutine = canSubmitReport && hasRbac("maintenance.nonroutine.update.own") && progress.hasFormalNonroutine && !progress.batches?.nonroutine;
     const hasImportedDraft = (flight.nonroutineDraft?.items || []).some(item => item.sourceFingerprint);
-    const canCreateNonroutine = canSubmitReport && (hasRbac("maintenance.nonroutine.create.own") || hasImportedDraft && hasRbac("maintenance.nonroutine.update.own")) && (!progress.hasNonroutineDraft || hasRbac("maintenance.nonroutine.update.own")) && (!progress.hasFormalNonroutine || hasImportedDraft) && !progress.batches?.nonroutine && !["待复核", "已确认"].includes(flight.status);
+    const canCreateNonroutine = canSubmitReport && hasRbac(progress.hasNonroutineDraft ? "maintenance.nonroutine.update.own" : "maintenance.nonroutine.create.own") && (!progress.hasFormalNonroutine || hasImportedDraft) && !progress.batches?.nonroutine && !["待复核", "已确认"].includes(flight.status);
     const finalizeBlockedByDraft = releaseBatch?.submittedBy === state.user.id && progress.hasNonroutineDraft && !flight.reportFinalizedAt;
-    const canFinalize = canSubmitReport && releaseBatch?.submittedBy === state.user.id && progress.ready && !progress.hasNonroutineDraft && !flight.reportFinalizedAt;
+    const canFinalize = flight.canRoutine !== false && canSubmitReport && releaseBatch?.submittedBy === state.user.id && progress.ready && !progress.hasNonroutineDraft && !flight.reportFinalizedAt;
     return `<section class="execute-main-work">
       ${flight.reportFinalizationMode === "automatic" ? '<small class="muted">系统自动报工确认</small>' : ""}
       <div class="execute-role-roster">${roles.map(role => {
@@ -4408,7 +4528,7 @@ function renderMaintenanceExecute() {
         return `<div class="execute-role-row ${submitted ? `submitted ${role === "放行" ? "release" : "routine"}` : ""}"><strong>${escapeHtml(role)}</strong><span>${personNamesHtml(peopleByRole.get(role) || [], role !== "放行")}</span></div>`;
       }).join("")}</div>
       <div class="execute-main-actions">
-        ${canRoutine ? `<button class="btn secondary" type="button" data-maint-report="${escapeHtml(flight.id)}" data-report-type="routine">例行报工</button>` : ""}
+        ${canRoutine ? `<button class="btn secondary" type="button" data-maint-report="${escapeHtml(flight.id)}" data-report-type="routine">${routineBatch ? "调整放行人员" : "例行报工"}</button>` : ""}
         ${canNonroutine ? `<button class="btn secondary" type="button" data-maint-report="${escapeHtml(flight.id)}" data-report-type="nonroutine">非例行报工</button>` : ""}
         ${canCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-report="${escapeHtml(flight.id)}" data-report-type="nonroutine-create">${hasImportedDraft ? "编辑非例行草稿" : "新增非例行报工"}</button>` : ""}
         ${canSubmitReport && release?.status === "已派工" && !releaseBatch ? `<button class="btn secondary" type="button" data-maint-release-confirm="${escapeHtml(release.id)}" data-maint-flight-id="${escapeHtml(flight.id)}">放行报工</button>` : releaseBatch ? `<span class="status-badge released">放行已提报</span>` : ""}
@@ -4417,7 +4537,7 @@ function renderMaintenanceExecute() {
       </div>
     </section>`;
   };
-  const flightCardHtml = group => { const { flight } = group; const subtaskCount = (flight.subtasks || []).length; const draftCount = flight.nonroutineDraft?.items?.length || 0; const expanded = state.maintenanceExecuteOpenFlightId === flight.id; return `<article class="maintenance-card execute-flight-card ${expanded ? "expanded" : "collapsed"}">
+  const flightCardHtml = group => { const { flight } = group; const subtaskCount = (flight.subtasks || []).filter(t=>!t.hourAssessment?.voidInfo).length; const draftCount = flight.nonroutineDraft?.items?.length || 0; const expanded = state.maintenanceExecuteOpenFlightId === flight.id; return `<article class="maintenance-card execute-flight-card ${expanded ? "expanded" : "collapsed"}">
       ${maintenanceExecuteHeaderHtml(flight, { expanded })}
       ${expanded ? `<div class="execute-flight-body">${mainWorkHtml(group)}${subtaskCount || draftCount ? `<div class="execute-subtask-heading">非例行${draftCount ? ` · 草稿 ${draftCount} 项` : ""}</div><div class="execute-nonroutine-list">${nonroutineHtml(flight)}</div>` : ""}</div>` : ""}
     </article>`; };
@@ -4463,13 +4583,14 @@ function readMaintenanceAircraftHours() {
 function renderMaintenanceAircraftHours() {
   const config = state.maintenanceAircraftHoursDraft || state.maintenanceAircraftHours || { version: 0, groups: [] };
   const editable = hasRbac('maintenance.rules.manage');
-  return `<div style="overflow-x:auto;max-width:100%;overscroll-behavior-x:contain"><div style="display:flex;gap:12px;width:max-content;min-width:100%;padding:12px">
-    <div style="flex:none;width:90px;padding-top:132px">${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center">${escapeHtml(opportunity)}</div>`).join('')}</div>
+  if (!config.groups.length) return `<div class="mw-matrix-empty"><p class="mw-hint">暂无机型组。标准工时未配置。</p>${editable ? '<button type="button" class="btn secondary" data-aircraft-add>＋机型组</button>' : ''}</div>`;
+  return `<div class="mw-aircraft-scroll" style="overflow-x:auto;max-width:100%;overscroll-behavior-x:contain"><div style="display:flex;gap:12px;width:max-content;min-width:100%;padding:12px">
+    <div class="mw-aircraft-labels" style="flex:none;width:90px">${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center">${escapeHtml(opportunity)}</div>`).join('')}</div>
     ${config.groups.map(group => `<div data-aircraft-group="${escapeHtml(group.id)}" style="flex:none;width:210px">
-      <div style="height:132px;display:grid;gap:4px;align-content:start">
+      <div class="mw-aircraft-group-head">
         <input aria-label="机型组名称" data-aircraft-name value="${escapeHtml(group.name)}" placeholder="机型组名称" ${editable ? '' : 'disabled'}>
         <input aria-label="机型代码（空格分隔）" data-aircraft-codes value="${escapeHtml(Array.isArray(group.codes) ? group.codes.join(' ') : group.codes)}" placeholder="如 32N 320 325" ${editable ? '' : 'disabled'}>
-        <div><label><input type="checkbox" data-aircraft-enabled ${group.enabled !== false ? 'checked' : ''} ${editable ? '' : 'disabled'}>启用</label>${editable ? `<button type="button" class="btn secondary" data-aircraft-remove="${escapeHtml(group.id)}">删除组</button>` : ''}</div>
+        <div class="mw-aircraft-group-actions"><label><input type="checkbox" data-aircraft-enabled ${group.enabled !== false ? 'checked' : ''} ${editable ? '' : 'disabled'}>启用</label>${editable ? `<button type="button" class="btn secondary" data-aircraft-remove="${escapeHtml(group.id)}">删除组</button>` : ''}</div>
       </div>
       ${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center;gap:6px"><input style="width:160px" type="number" min="0.01" step="0.01" aria-label="${escapeHtml(group.name)} ${escapeHtml(opportunity)}标准工时" data-aircraft-hours="${escapeHtml(opportunity)}" value="${escapeHtml(group.hours?.[opportunity] ?? '')}" placeholder="未配置" ${editable ? '' : 'disabled'}><small>小时</small></div>`).join('')}
     </div>`).join('')}
@@ -4481,7 +4602,7 @@ function renderMaintenanceCategoryStrategies() {
   const strategies=state.maintenanceCategoryStrategies;
   if(!strategies||Object.keys(strategies).length!==8)return '<section class="status-line" role="status">新标准流程的类别策略尚未读取，请刷新核对；不自动补用默认策略。</section>';
   const labels={ROLE_COMBINATION:'角色组合分配',EQUAL:'有效参与人均分',UNDECIDED:'待业务确定'};
-  return `<details class="maintenance-rule-group" data-maint-category-strategies open><summary><strong>新标准流程：八类非例行策略</strong></summary><p>类别只选择原分配算法，不提供另一套比例配置。原有历史及旧“其他”的合法核算保留。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category"><p><strong>${escapeHtml(category)}</strong> · ${escapeHtml(labels[strategy]||'待核对')}</p><p>${strategy==='ROLE_COMBINATION'?'共用下方7组角色组合配置；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?'复用原有效参与人均分算法，金额来自有效标准或合法终审。':'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
+  return `<details class="maintenance-rule-group" data-maint-category-strategies><summary><strong>非例行类别分配方式</strong></summary><p>工卡指令、单项工作各用一套独立比例；工时平均分配只选一种工种，实际人员均分；试车辅助均分、试车架次另计。其余类别仅保留历史及已有在途。修改比例不重算已提报、已确认工时。</p><div class="maintenance-rule-category-list">${Object.entries(strategies).map(([category,strategy])=>`<section class="maintenance-rule-category maintenance-strategy-row"><p><strong>${escapeHtml(nonroutineCategoryLabel(category))}</strong> <span class="mw-status">· ${escapeHtml(labels[strategy]||'待核对')}</span></p><p>${strategy==='ROLE_COMBINATION'?'使用本类别独立的 7 个工种组合；在途沿用提报快照，新比例仅用于新提报。':strategy==='EQUAL'?(category==='试车'?'辅助人员均分该条工时；试车人员独立统计架次，不计入工时或放行架次；同一人若实际承担两个职责则分别记录。':category==='拖机'?'仅选定一种工种，由实际参与人员均分有效标准或终审工时。':'保留历史及在途的有效参与人均分。'):'新标准流程尚无已批准分配策略，不能默认均分、套用其他类别比例或直接入账。'}</p></section>`).join('')}</div></details>`;
 }
 
 function renderMaintenanceHours() {
@@ -4492,8 +4613,9 @@ function renderMaintenanceHours() {
     ["主做", "检验", "辅助"], ["主做", "检验"], ["主做", "辅助"], ["检验", "辅助"],
     ["主做"], ["检验"], ["辅助"]
   ];
-  const towRules = [ruleByKey.get("nonroutineCategoryHours:拖机")].filter(Boolean);
-  const fieldHtml = (rule, unit, step = "0.1") => `<label><span>${escapeHtml(rule.rule_type === "nonroutineCategoryHours" ? "默认总工时" : (rule.role || rule.name))}</span><span class="maintenance-rule-control"><input type="number" min="0" step="${step}" inputmode="decimal" data-maint-rule="${escapeHtml(rule.id)}" data-rule-type="${escapeHtml(rule.rule_type)}" data-rule-name="${escapeHtml(rule.name)}" ${rule.opportunity ? `data-rule-opportunity="${escapeHtml(rule.opportunity)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination ? `data-rule-combination="${escapeHtml(rule.combination)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination && rule.combination === rule.role ? "disabled" : ""} value="${escapeHtml(rule.value)}"><small>${escapeHtml(unit)}</small></span></label>`;
+  const unlistedRules=Object.keys(state.maintenanceCategoryStrategies||{}).map(name=>
+    ruleByKey.get(`nonroutineUnlistedHours:${name}`)||{id:"",rule_type:"nonroutineUnlistedHours",name,value:""});
+  const fieldHtml = (rule, unit, step = "0.1") => `<label><span>${escapeHtml(rule.role || nonroutineCategoryLabel(rule.name))}</span><span class="maintenance-rule-control"><input type="number" min="0" step="${step}" inputmode="decimal" data-maint-rule="${escapeHtml(rule.id)}" data-rule-type="${escapeHtml(rule.rule_type)}" data-rule-category="${escapeHtml(rule.category||'')}" data-rule-name="${escapeHtml(rule.name)}" ${rule.opportunity ? `data-rule-opportunity="${escapeHtml(rule.opportunity)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination ? `data-rule-combination="${escapeHtml(rule.combination)}" data-rule-role="${escapeHtml(rule.role)}"` : ""} ${rule.combination && rule.combination === rule.role ? "disabled" : ""} value="${escapeHtml(rule.value)}"><small>${escapeHtml(unit)}</small></span></label>`;
   const simpleGroup = (key, title, groupRules, unit) => `<details class="maintenance-rule-group" data-maint-rule-group="${escapeHtml(key)}" ${state.maintenanceRuleGroupsOpen.has(key) ? "open" : ""}>
     <summary><span><strong>${escapeHtml(title)}</strong><small>${groupRules.length} 项</small></span></summary>
     <div class="maintenance-rule-fields">${groupRules.map(rule => fieldHtml(rule, unit)).join("") || '<div class="status-line">暂无可配置规则。</div>'}</div>
@@ -4513,23 +4635,23 @@ function renderMaintenanceHours() {
     <summary><span><strong>例行工种分配比例</strong><small>${routineCategories.length} 类</small></span></summary>
     <div class="maintenance-rule-category-list">${routineCategoryHtml}</div>
   </details>`;
-  const nonroutineCategories = nonroutineCombinations.map(roles => {
+  const nonroutineCategoriesFor = category => nonroutineCombinations.map(roles => {
     const combination = roles.join("+");
-    const groupRules = roles.map(role => ruleByKey.get(`nonroutineCombinationRatio:${combination}::${role}`)).filter(Boolean);
+    const groupRules = roles.map(role => ruleByKey.get(`nonroutineCombinationRatio:${category}::${combination}::${role}`)).filter(Boolean);
     const total = groupRules.reduce((sum, rule) => sum + Number(rule.value || 0), 0);
-    return `<details class="maintenance-rule-category" data-maint-rule-group="nonroutine:${escapeHtml(combination)}" ${state.maintenanceRuleGroupsOpen.has(`nonroutine:${combination}`) ? "open" : ""}>
+    return `<details class="maintenance-rule-category" data-maint-rule-group="nonroutine:${escapeHtml(category)}:${escapeHtml(combination)}" ${state.maintenanceRuleGroupsOpen.has(`nonroutine:${category}:${combination}`) ? "open" : ""}>
       <summary><span><strong>${escapeHtml(roles.join("＋"))}</strong><small>${roles.length} 项</small></span><span class="maintenance-rule-total">合计 ${maintenanceRatioLabel(total)}</span></summary>
       <div class="maintenance-rule-fields">${groupRules.map(rule => fieldHtml(rule, "比例", "0.01")).join("")}</div>
     </details>`;
   }).join("");
   const nonroutineGroup = `<details class="maintenance-rule-group" data-maint-rule-group="nonroutineRatio" ${state.maintenanceRuleGroupsOpen.has("nonroutineRatio") ? "open" : ""}>
-    <summary><span><strong>非例行工种分配比例</strong><small>7 种组合</small></span></summary>
-    <div class="maintenance-rule-category-list">${nonroutineCategories}</div>
+    <summary><span><strong>按类别设置非例行工种比例</strong><small>分开维护</small></span></summary>
+    <div class="maintenance-rule-category-list">${NONROUTINE_COMBINATION_CATEGORIES.map(category=>`<h4>${escapeHtml(category)}</h4>${nonroutineCategoriesFor(category)}`).join("")}</div>
   </details>`;
-  const groupHtml = `<details class="maintenance-rule-group" open><summary><strong>机型组 × 维修机会标准工时</strong></summary><p>同列机型共用标准工时；代码以空格、逗号或顿号分隔，精确匹配。空白表示未配置，不能提交例行工时。</p><div id="maintenanceAircraftMatrix">${renderMaintenanceAircraftHours()}</div></details>${routineGroup}${nonroutineGroup}${maintenanceTowStandardOnly()?`<details class="maintenance-rule-group" data-maint-tow-history><summary><strong>拖机旧默认金额（历史）</strong></summary><p>旧默认 ${escapeHtml(towRules[0]?.value??'未配置')} 小时，仅保留追溯，已停止维护。</p><p>新拖机工作在执行页选择有效标准；未收录工作提交评议。个人分配仍由原工时规则计算。</p></details>`:simpleGroup("towHours", "拖机工时规则", towRules, "小时")}`;
-  return `<section class="data-panel maintenance-panel maintenance-rule-settings">
+  const groupHtml = `<details class="maintenance-rule-group" open><summary><strong>机型组 × 维修机会标准工时</strong></summary><p>同列机型共用标准工时；代码以空格、逗号或顿号分隔，精确匹配。空白表示未配置，不能提交例行工时。</p><div id="maintenanceAircraftMatrix">${renderMaintenanceAircraftHours()}</div></details>${routineGroup}${nonroutineGroup}${unlistedRules.length?simpleGroup("unlistedHours","未收录非例行工时规则（留空为未配置）",unlistedRules,"小时"):""}`;
+  return `<section class="data-panel maintenance-panel maintenance-rule-settings" data-maint-workspace data-maint-ui-v2="hours">
     <div class="panel-title"><div><strong>工时规则</strong><span>维护标准工时与人员分配比例。</span></div></div>
-    <div class="maintenance-rule-groups">${renderMaintenanceCategoryStrategies()}${groupHtml}</div>
+    <div class="maintenance-rule-groups">${groupHtml}${renderMaintenanceCategoryStrategies()}</div>
     <details class="maintenance-rule-group"><summary><strong>规则变更历史</strong></summary><div data-rule-history-workbench></div></details>
     ${canManageRules ? '<div class="actions maintenance-rule-save"><button class="btn" type="button" data-maint-save-rules>保存工时规则</button></div>' : ""}
   </section>`;
@@ -4545,28 +4667,54 @@ function maintenanceRatioLabel(value) {
   return Number.isInteger(number) ? String(number) : number.toFixed(3).replace(/0+$/, "").replace(/\.$/, "");
 }
 
-function maintenanceDataComparisonCard(kind, comparison = {}) {
-  const labels = {
-    team: ["组内权重", "暂无班组数据", "当前账号尚未配置有效班组。"],
-    department: ["部门个人排名", "未参与能力人员排名", "部门排名仅统计在职的能力参与人员，包含零工时人员，不包含干部。"],
-    teamRanking: ["班组排名", "不在班组排名范围", "班组排名仅包含一组、二组、三组和四组。"]
-  };
-  const [title, empty, explanation] = labels[kind] || labels.department;
-  if (!comparison.available) {
-    const scopeLabels={team:["需完整班组数据范围","当前维修数据范围未覆盖完整班组，不计算组内占比或排名。"],department:["需部门级数据范围","当前维修数据范围不完整，不生成局部部门排名。"],teamRanking:["需完整比较范围","当前维修数据范围未覆盖全部参评班组，不生成班组排名。"]};
-    const [scopeEmpty,scopeDetail]=scopeLabels[kind]||scopeLabels.department;
-    const unavailable=comparison.reason==="incomplete_scope"?scopeEmpty:empty;
-    const detail=comparison.reason==="incomplete_scope"?scopeDetail:explanation;
-    return `<article class="maintenance-comparison-card"><span class="maintenance-card-kicker">${title}</span><strong class="maintenance-comparison-empty">${unavailable}</strong><p>${detail}</p></article>`;
+const personalWeightNames = {routine: "例行", nonroutine: "非例行"};
+
+function personalWeightCard(type, personal) {
+  const name = personalWeightNames[type];
+  const weight = personal.teamWeights?.[type];
+  const title = `<span class="maintenance-card-kicker"><span>个人组内</span>${name}权重</span>`;
+  if (!weight) {
+    const reason = personal.teamComparison?.available ? "班组暂无该类工时"
+      : personal.teamComparison?.reason === "incomplete_scope" ? "需完整班组数据" : "暂无参评班组";
+    return `<article class="maintenance-comparison-card" data-hour-kind="${type}">${title}
+      <div class="maintenance-comparison-main"><strong>—</strong></div><p>${reason}</p></article>`;
   }
-  const gap = comparison.isHighest ? "当前最高" : `距离上一名 ${maintenanceHoursLabel(comparison.gapHours)} 小时`;
-  if (kind === "team") {
-    return `<article class="maintenance-comparison-card"><span class="maintenance-card-kicker">组内权重</span><div class="maintenance-comparison-main"><strong>${maintenanceHoursLabel(comparison.contributionPercent)}<small>%</small></strong><span>${escapeHtml(comparison.team || "班组")}</span></div><p>超过 <b>${maintenanceHoursLabel(comparison.exceededPercent)}%</b> 班组成员</p><p>${gap}</p></article>`;
+  const gap = weight.isHighest ? "当前最高" :
+    `距上一名 <b>${maintenanceHoursLabel(weight.gapHours)} <span class="weight-long-unit">小时</span><span class="weight-short-unit">h</span></b>`;
+  return `<button type="button" class="maintenance-comparison-card" data-hour-kind="${type}" data-weight-info="${type}">
+    ${title}
+    <span class="maintenance-comparison-main"><strong>${maintenanceHoursLabel(weight.contributionPercent)}<small>%</small></strong></span>
+    <span class="weight-line">超过 <b>${maintenanceHoursLabel(weight.exceededPercent)}%</b><span class="weight-members">班组成员</span></span>
+    <span class="weight-line">${gap}</span>
+  </button>`;
+}
+
+function openPersonalWeightInfo(type) {
+  const personal = state.maintenancePersonalStats;
+  const weight = personal?.teamWeights?.[type];
+  if (!weight) return;
+  const name = personalWeightNames[type];
+  const dialog = ensureMaintenanceDataDetailDialog();
+  const gap = weight.isHighest ? "当前最高" : `距上一名 ${maintenanceHoursLabel(weight.gapHours)} 小时`;
+  $("#maintenanceDataDetailDialogBody").innerHTML = `<div class="dialog-head"><h2>个人组内${name}权重</h2>
+    <button class="icon-btn" data-close="maintenanceDataDetailDialog" type="button" aria-label="关闭">×</button></div>
+    <div class="maintenance-detail-summary">${escapeHtml(personal.period.month)} · ${escapeHtml(personal.teamComparison.team)} <strong>${maintenanceHoursLabel(weight.contributionPercent)}%</strong></div>
+    <p>个人已确认${name}工时 ÷ 班组已确认${name}工时 × 100%</p>
+    <p>按当月已确认${name}工时比较，超过 ${maintenanceHoursLabel(weight.exceededPercent)}% 的其他班组成员，${gap}。</p>`;
+  lockMaintenanceDataDetailBackground();
+  dialog.showModal();
+}
+
+function personalTeamRankingCard(ranking = {}) {
+  const title = '<span class="maintenance-card-kicker"><span>本月</span>班组排名</span>';
+  if (!ranking.available) {
+    const reason = ranking.reason === "incomplete_scope" ? "需完整比较范围" : "不在班组排名范围";
+    return `<article class="maintenance-comparison-card">${title}<div class="maintenance-comparison-main"><strong>—</strong></div><p>${reason}</p></article>`;
   }
-  if (kind === "teamRanking") {
-    return `<article class="maintenance-comparison-card"><span class="maintenance-card-kicker">班组排名</span><div class="maintenance-comparison-main maintenance-rank-main"><strong><small>第</small><b>${escapeHtml(comparison.rank || "-")}</b><small>名</small></strong><span>/ ${escapeHtml(comparison.teamCount || 4)} 个班组</span></div><p>${escapeHtml(comparison.team || "班组")} · <b>${maintenanceHoursLabel(comparison.totalHours)} 小时</b></p><p>${gap}</p></article>`;
-  }
-  return `<article class="maintenance-comparison-card"><span class="maintenance-card-kicker">部门个人排名</span><div class="maintenance-comparison-main maintenance-rank-main"><strong><small>第</small><b>${escapeHtml(comparison.rank || "-")}</b><small>名</small></strong><span>/ ${escapeHtml(comparison.memberCount || 0)} 人</span></div><p>超过 <b>${maintenanceHoursLabel(comparison.exceededPercent)}%</b> 部门成员</p><p>${gap}</p></article>`;
+  const gap = ranking.isHighest ? "当前最高" : `距上名 <b>${maintenanceHoursLabel(ranking.gapHours)} 小时</b>`;
+  return `<article class="maintenance-comparison-card">${title}
+    <div class="maintenance-comparison-main maintenance-rank-main"><strong><small>第</small><b>${ranking.rank}</b><small>名</small></strong></div>
+    <span class="weight-line">参评 <b>${ranking.teamCount} 个班组</b></span><span class="weight-line">${gap}</span></article>`;
 }
 
 function maintenanceTrendDayNumber(value) {
@@ -4659,7 +4807,38 @@ function maintenanceCompositionView(composition = {}, period = "day", date = "")
     offset += length;
     return circle;
   }).join("");
-  return `<div class="maintenance-composition-layout"><div class="maintenance-donut-wrap"><svg viewBox="0 0 140 140" aria-label="工时构成"><circle cx="70" cy="70" r="${radius}" fill="none" stroke="#EDF1F5" stroke-width="22"/>${rings}<text x="70" y="67" text-anchor="middle" class="maintenance-donut-total">${maintenanceHoursLabel(composition.total)}</text><text x="70" y="85" text-anchor="middle" class="maintenance-donut-unit">小时</text></svg>${Number(composition.pendingTotal || 0) ? `<span class="maintenance-pending-summary">+ ${maintenanceHoursLabel(composition.pendingTotal)} 小时待复核</span>` : ""}</div><div class="maintenance-composition-legend">${items.map((item, index) => `<div class="maintenance-composition-item"><button type="button" data-maint-personal-detail data-detail-status="confirmed" data-detail-period="${period}" data-detail-date="${period === "day" ? escapeHtml(date) : ""}" data-detail-category="${escapeHtml(item.category)}"><i style="background:${colors[index % colors.length]}"></i><strong>${escapeHtml(item.category)}</strong><span>${maintenanceHoursLabel(item.hours)} 小时</span><small>${maintenanceHoursLabel(item.percent)}%</small></button>${Number(item.pendingHours || 0) ? `<button class="maintenance-composition-pending" type="button" data-maint-personal-detail data-detail-status="pending" data-detail-period="${period}" data-detail-date="${period === "day" ? escapeHtml(date) : ""}" data-detail-category="${escapeHtml(item.category)}">+ ${maintenanceHoursLabel(item.pendingHours)} 小时待复核</button>` : ""}</div>`).join("")}</div></div>`;
+  return `<div class="maintenance-composition-layout"><div class="maintenance-donut-wrap"><svg viewBox="0 0 140 140" aria-label="工时构成"><circle cx="70" cy="70" r="${radius}" fill="none" stroke="#EDF1F5" stroke-width="22"/>${rings}<text x="70" y="67" text-anchor="middle" class="maintenance-donut-total">${maintenanceHoursLabel(composition.total)}</text><text x="70" y="85" text-anchor="middle" class="maintenance-donut-unit">小时</text></svg>${Number(composition.pendingTotal || 0) ? `<span class="maintenance-pending-summary">+ ${maintenanceHoursLabel(composition.pendingTotal)} 小时待复核</span>` : ""}</div><div class="maintenance-composition-legend">${items.map((item, index) => `<div class="maintenance-composition-item"><button type="button" data-maint-personal-detail data-detail-status="confirmed" data-detail-period="${period}" data-detail-date="${period === "day" ? escapeHtml(date) : ""}" data-detail-category="${escapeHtml(item.category)}"><i style="background:${colors[index % colors.length]}"></i><strong>${escapeHtml(item.categoryLabel||nonroutineCategoryLabel(item.category))}</strong><span>${maintenanceHoursLabel(item.hours)} 小时</span><small>${maintenanceHoursLabel(item.percent)}%</small></button>${Number(item.pendingHours || 0) ? `<button class="maintenance-composition-pending" type="button" data-maint-personal-detail data-detail-status="pending" data-detail-period="${period}" data-detail-date="${period === "day" ? escapeHtml(date) : ""}" data-detail-category="${escapeHtml(item.category)}">+ ${maintenanceHoursLabel(item.pendingHours)} 小时待复核</button>` : ""}</div>`).join("")}</div></div>`;
+}
+
+const personalProgressLabels = {
+  PENDING_ACCEPTANCE: "待受理", IN_REVIEW: "评议中", SEALED: "待终审", FINALIZED: "待处理", ACTIVE:"评议中", POSTED:"已入账", ZERO:"认定零工时", CANCELLED:"已取消", VOID:"已作废", CHECK:"待核实", ALL:"累计提报"
+};
+
+function monthlyMetricCard(title, type, values, monthText) {
+  const unit = type === "sortie" ? "架次" : "小时";
+  const attrs = `type="button" data-maint-personal-detail data-detail-type="${type}" data-detail-period="month"`;
+  const amount = values ? maintenanceHoursLabel(values.confirmed) : "—";
+  return `<article class="personal-metric-card" data-hour-kind="${type}">
+    <span>${title}</span>
+    <button class="personal-metric-main-action" ${attrs} data-detail-status="confirmed" aria-label="${title} 已确认 ${amount} ${unit}" ${values ? "" : "disabled"}>
+      <strong data-digits="${amount.length}">${amount}<small>${unit}</small></strong><em>${escapeHtml(monthText)}</em>
+    </button>
+    ${values?.pending ? `<button class="personal-metric-pending actionable" ${attrs} data-detail-status="pending" aria-label="${title} 待确认 ${maintenanceHoursLabel(values.pending)} ${unit}">待确认 ${maintenanceHoursLabel(values.pending)} ${unit}</button>` : ""}
+  </article>`;
+}
+
+function progressRows(personal,filter){
+  const items=[...(personal.reviewProgress||[]),...(personal.reviewOutcomes||[])];
+  return items.filter(r=>filter==='ALL'||(filter==='ACTIVE'?['PENDING_ACCEPTANCE','IN_REVIEW','SEALED'].includes(r.state):r.state===filter));
+}
+function monthlyProgressHtml(personal) {
+  if(!progressRows(personal,'ALL').length)return '';
+  const button=key=>{
+    const n=progressRows(personal,key).length;
+    if(!n&&!['ACTIVE','POSTED'].includes(key))return '';
+    return `<button type="button" data-maint-personal-detail data-progress="${key}" ${n?'':'disabled'}>${personalProgressLabels[key]} <b>${n} 项</b></button>`;
+  };
+  return `<section class="personal-month-progress"><strong>本月非例行工时进度</strong>${button('ALL')}<div>${button('ACTIVE')}${button('POSTED')}</div>${['ZERO','CANCELLED','VOID','CHECK','FINALIZED'].map(button).join('')}</section>`;
 }
 
 function renderMaintenanceData() {
@@ -4671,20 +4850,23 @@ function renderMaintenanceData() {
   const metrics = personal.metrics || {};
   const compositionPeriod = state.maintenanceCompositionPeriod === "month" ? "month" : "day";
   const chartView = state.maintenanceDataChartView === "trend" ? "trend" : "composition";
-  const pendingHours = (value, detail = {}) => Number(value || 0) ? `<button class="personal-metric-pending actionable" type="button" data-maint-personal-detail data-detail-status="pending" data-detail-type="all"${detail.date ? ` data-detail-date="${escapeHtml(detail.date)}"` : ""}${detail.period ? ` data-detail-period="${escapeHtml(detail.period)}"` : ""}>+ ${maintenanceHoursLabel(value)} 小时待复核</button>` : "";
-  const pendingSorties = value => Number(value || 0) ? `<button class="personal-metric-pending actionable" type="button" data-maint-personal-detail data-detail-status="pending" data-detail-type="sortie">+ ${maintenanceHoursLabel(value)} 架次待复核</button>` : "";
   const chartTabs = `<div class="maintenance-insight-tabs" role="tablist">${[["composition", "工时构成"], ["trend", "工时趋势"]].map(([key, label]) => `<button type="button" role="tab" aria-selected="${chartView === key}" class="${chartView === key ? "active" : ""}" data-maint-data-chart="${key}">${label}</button>`).join("")}</div>`;
   const chartBody = chartView === "composition"
     ? `<div class="maintenance-chart-head"><div><span>${compositionPeriod === "day" ? "真实今日" : escapeHtml(monthText)}</span></div><div class="maintenance-segmented">${[["day", "当日"], ["month", "当月"]].map(([key, label]) => `<button type="button" class="${compositionPeriod === key ? "active" : ""}" data-maint-composition-period="${key}">${label}</button>`).join("")}</div></div>${maintenanceCompositionView(personal.composition?.[compositionPeriod], compositionPeriod, personal.period?.today || "")}`
     : `<div class="maintenance-chart-head"><div><span class="maintenance-chart-legend"><i class="total"></i>已确认总工时<i class="routine"></i>例行<i class="nonroutine"></i>非例行<i class="pending"></i>待复核附加</span></div><div class="maintenance-segmented">${[["half", "半个月"], ["month", "整月"]].map(([key, label]) => `<button type="button" class="${state.maintenanceDataRange === key ? "active" : ""}" data-maint-data-range="${key}">${label}</button>`).join("")}</div></div>${maintenanceTrendSvg(personal.trend || [])}`;
   return `<section class="maintenance-data-dashboard">${toolbar}
     <section class="maintenance-personal-metrics">
-      <article class="personal-metric-card"><span>今日工时</span><button class="personal-metric-main-action" type="button" data-maint-personal-detail data-detail-status="confirmed" data-detail-type="all" data-detail-date="${escapeHtml(personal.period?.today || "")}"><strong>${maintenanceHoursLabel(metrics.todayHours)}<small>小时</small></strong><em>${escapeHtml(personal.period?.today || "")}</em></button>${pendingHours(metrics.pendingTodayHours, { date: personal.period?.today || "" })}</article>
-      <article class="personal-metric-card"><span>本月工时</span><button class="personal-metric-main-action" type="button" data-maint-personal-detail data-detail-status="confirmed" data-detail-type="all" data-detail-period="month"><strong>${maintenanceHoursLabel(metrics.monthHours)}<small>小时</small></strong><em>${escapeHtml(monthText)}</em></button>${pendingHours(metrics.pendingMonthHours, { period: "month" })}</article>
-      <article class="personal-metric-card"><span>月度放行架次</span><button class="personal-metric-main-action" type="button" data-maint-personal-detail data-detail-status="confirmed" data-detail-type="sortie"><strong>${escapeHtml(metrics.monthSorties || 0)}<small>架次</small></strong><em>${escapeHtml(monthText)}</em></button>${pendingSorties(metrics.pendingMonthSorties)}</article>
+      ${monthlyMetricCard("本月例行工时", "routine", personal.monthlyHours?.routine, monthText)}
+      ${monthlyMetricCard("本月非例行工时", "nonroutine", personal.monthlyHours?.nonroutine, monthText)}
+      ${monthlyMetricCard("月度放行架次", "sortie", {confirmed: metrics.monthSorties, pending: metrics.pendingMonthSorties}, monthText)}
     </section>
-    ${personal.underReview?.count ? `<section class="maintenance-chart-card"><details data-personal-review-estimates><summary>审核中工时 · ${personal.underReview.count} 项 · ${personal.underReview.estimatedHours === null ? "暂估待分配" : maintenanceHoursLabel(personal.underReview.estimatedHours) + " 小时暂估"}</summary><p>个人申请暂估，仅参考。待分配 ${personal.underReview.unallocatedCount} 项。</p>${personal.underReview.items.map(item => `<article class="maintenance-detail-work-item"><div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(item.date)} · ${escapeHtml(item.flightNo || "-")} · ${escapeHtml(item.aircraftNo || "-")}</span><span>评议 ${item.submittedOpinions}/${item.requiredOpinions} · ${escapeHtml({PENDING_ACCEPTANCE:"待受理",IN_REVIEW:"评议中",SEALED:"待终审"}[item.state] || item.state)}</span></div><div><b>${item.estimatedHours === null ? "待分配 / 暂无法估算" : maintenanceHoursLabel(item.estimatedHours) + " 小时暂估"}</b><small>原申请总工时 ${maintenanceHoursLabel(item.requestedHours)} 小时</small></div></article>`).join("")}</details></section>` : ""}
-    <section class="maintenance-comparison-grid">${maintenanceDataComparisonCard("team", personal.teamComparison)}${maintenanceDataComparisonCard("department", personal.departmentComparison || personal.groupComparison)}${maintenanceDataComparisonCard("teamRanking", personal.teamRanking)}</section>
+    <section class="maintenance-comparison-grid">
+      ${personalWeightCard("routine", personal)}
+      ${personalWeightCard("nonroutine", personal)}
+      ${personalTeamRankingCard(personal.teamRanking)}
+    </section>
+    ${testRunReportPanel()}
+    ${monthlyProgressHtml(personal)}
     <section class="maintenance-chart-card maintenance-insights-card">${chartTabs}${chartBody}</section>
   </section>`;
 }
@@ -4786,7 +4968,7 @@ function maintenanceNonroutineAuditHtml(detail = {}) {
 function maintenanceReportNonroutine(data) {
   return `<div class="maintenance-report-list nonroutine">
     <div class="maintenance-report-row head"><span>日期 / 航班</span><span>非例行工作</span><span>类别 / 章节</span><span>标准总工时</span><span>实际总工时</span><span>派工人数</span><span>状态</span></div>
-    ${(data.rows || []).map(row => `<div class="maintenance-report-nonroutine-entry"><button class="maintenance-report-row" type="button" data-maint-report-nonroutine="${escapeHtml(row.id)}" aria-expanded="${state.maintenanceReportOpenNonroutineIds.has(row.id)}"><span data-label="日期 / 航班"><strong>${escapeHtml(row.date)} · ${escapeHtml(row.flightNo)}</strong><small>${escapeHtml(row.aircraftNo)}</small></span><span data-label="非例行工作"><strong>${escapeHtml(row.title)}</strong><small>${escapeHtml(row.opportunity)}</small></span><span data-label="类别 / 章节">${escapeHtml(row.category)} · ${escapeHtml(row.chapter || "-")}</span><span data-label="标准总工时">${maintenanceNonroutineStandardLabel(row)}</span><span data-label="实际总工时">${row.hasResults ? `${maintenanceHoursLabel(row.actualHours)}h` : "尚无工时结果"}</span><span data-label="派工人数">${escapeHtml(row.assignedCount)} 人</span><span data-label="状态">${escapeHtml(row.status)}${row.recognitionStatusLabel?`<small>${escapeHtml(row.recognitionStatusLabel)}</small>`:""}</span></button>${state.maintenanceReportOpenNonroutineIds.has(row.id) ? `<div class="maintenance-report-nonroutine-detail" data-maint-audit-detail="${escapeHtml(row.id)}">${state.maintenanceReportNonroutineDetails.has(row.id) ? maintenanceNonroutineAuditHtml(state.maintenanceReportNonroutineDetails.get(row.id)) : "正在读取..."}</div>` : ""}</div>`).join("") || '<div class="maintenance-report-empty">没有符合条件的非例行工作。</div>'}
+    ${(data.rows || []).map(row => `<div class="maintenance-report-nonroutine-entry"><button class="maintenance-report-row" type="button" data-maint-report-nonroutine="${escapeHtml(row.id)}" aria-expanded="${state.maintenanceReportOpenNonroutineIds.has(row.id)}"><span data-label="日期 / 航班"><strong>${escapeHtml(row.date)} · ${escapeHtml(row.flightNo)}</strong><small>${escapeHtml(row.aircraftNo)}</small></span><span data-label="非例行工作"><strong>${escapeHtml(row.title)}</strong><small>${escapeHtml(row.opportunity)}</small></span><span data-label="类别 / 章节">${escapeHtml(row.categoryLabel||nonroutineCategoryLabel(row.category))} · ${escapeHtml(row.chapter || "-")}</span><span data-label="标准总工时">${maintenanceNonroutineStandardLabel(row)}</span><span data-label="实际总工时">${row.hasResults ? `${maintenanceHoursLabel(row.actualHours)}h` : "尚无工时结果"}</span><span data-label="派工人数">${escapeHtml(row.assignedCount)} 人</span><span data-label="状态">${escapeHtml(row.status)}${row.recognitionStatusLabel?`<small>${escapeHtml(row.recognitionStatusLabel)}</small>`:""}</span></button>${state.maintenanceReportOpenNonroutineIds.has(row.id) ? `<div class="maintenance-report-nonroutine-detail" data-maint-audit-detail="${escapeHtml(row.id)}">${state.maintenanceReportNonroutineDetails.has(row.id) ? maintenanceNonroutineAuditHtml(state.maintenanceReportNonroutineDetails.get(row.id)) : "正在读取..."}</div>` : ""}</div>`).join("") || '<div class="maintenance-report-empty">没有符合条件的非例行工作。</div>'}
   </div>${maintenanceReportPagination(data.pagination)}`;
 }
 
@@ -4811,6 +4993,112 @@ function maintenanceReportPagination(pagination = {}) {
   return `<div class="maintenance-report-pagination"><span>共 ${escapeHtml(pagination.total)} 条 · 第 ${escapeHtml(pagination.page)} / ${escapeHtml(pagination.pages)} 页</span><div><button class="btn secondary" type="button" data-maint-report-page="${Math.max(1, Number(pagination.page || 1) - 1)}" ${Number(pagination.page || 1) <= 1 ? "disabled" : ""}>上一页</button><button class="btn secondary" type="button" data-maint-report-page="${Math.min(Number(pagination.pages || 1), Number(pagination.page || 1) + 1)}" ${Number(pagination.page || 1) >= Number(pagination.pages || 1) ? "disabled" : ""}>下一页</button></div></div>`;
 }
 
+
+const testRunReportStates=new Map();
+function testRunReportSessionKey(){
+  if(!state.user?.id)return '';
+  return JSON.stringify([state.user.id,state.user.personId,state.user.rbacPermissions||[],state.user.dataScopes||[]]);
+}
+function clearTestRunReportStates(){
+ testRunReportStates.clear();
+ for(const output of document.querySelectorAll('[data-test-run-output]'))output.replaceChildren();
+}
+function testRunReportState(which){
+ const session=testRunReportSessionKey(),existing=testRunReportStates.get(which);
+ if(existing?.session===session)return existing;
+ const current=new Date(Date.now()+8*60*60*1000).toISOString().slice(0,7);
+ const month=which==='own'&&/^\d{4}-\d{2}$/.test(state.maintenanceMonth||'')?state.maintenanceMonth:current;
+ const initial={session,month,nonce:0,data:null,loading:false,error:'',notice:''};
+ testRunReportStates.set(which,initial);return initial;
+}
+function testRunReportDataHtml(which,target){
+ if(target.loading)return '<p>查询中…</p>';
+ if(target.error)return `<p role="status">${escapeHtml(target.error)}</p>`;
+ const data=target.data;
+ if(!data)return '';
+ return `<p>已确认 <strong>${Number(data.confirmedSorties)||0}</strong> 架次；待确认 <strong>${Number(data.pendingSorties)||0}</strong> 架次</p><div class="table-scroll"><table><thead><tr><th>试车人</th><th>班组</th><th>已确认</th><th>待确认</th></tr></thead><tbody>${data.people.map(row=>`<tr><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.team)}</td><td>${Number(row.confirmedSorties)}</td><td>${Number(row.pendingSorties)}</td></tr>`).join('')}</tbody></table></div><details><summary>试车架次明细（${data.rows.length} 条）</summary><div class="table-scroll"><table><thead><tr><th>日期</th><th>机号</th><th>工作</th><th>试车人</th><th>架次</th><th>状态</th></tr></thead><tbody>${data.rows.map(row=>`<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.aircraftNo)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.name)}</td><td>${Number(row.sorties)}</td><td>${row.status==='CONFIRMED'?'已确认':'待确认'} ${which==='manage'&&row.status==='CONFIRMED'&&hasRbac('maintenance.archive.modify')?`<button class="btn secondary" type="button" data-test-run-correct="${escapeHtml(row.subtaskId)}">更正 / 履历</button>`:''}</td></tr>`).join('')}</tbody></table></div></details><div data-test-run-correction>${target.notice?escapeHtml(target.notice):''}</div>`;
+}
+function testRunReportPanel(manage=false){
+ const which=manage?'manage':'own';
+ const saved=testRunReportState(which);
+ return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(saved.month)}"></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite">${testRunReportDataHtml(which,saved)}</div></section>`;
+}
+function testRunReportParams(which,month){
+ if(!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month))throw Error('请选择有效统计月份');
+ const [y,m]=month.split('-').map(Number),days=new Date(Date.UTC(y,m,0)).getUTCDate();
+ return new URLSearchParams({scope:which,dateFrom:month+'-01',dateTo:month+'-'+days});
+}
+function paintTestRunReport(which,saved){
+ if(testRunReportStates.get(which)!==saved||saved.session!==testRunReportSessionKey())return;
+ for(const panel of document.querySelectorAll('[data-test-run-panel]')){
+  if(panel.dataset.testRunPanel!==which)continue;
+  const input=panel.querySelector('[data-test-run-month]');
+  if(input&&input.value!==saved.month)input.value=saved.month;
+  const output=panel.querySelector('[data-test-run-output]');
+  if(output)output.innerHTML=testRunReportDataHtml(which,saved);
+ }
+}
+async function fetchTestRunReport(which,month,{notice=''}={}){
+ const saved=testRunReportState(which),nonce=++saved.nonce;
+ if(!saved.session)return;
+ saved.month=month;saved.data=null;saved.loading=true;saved.error='';saved.notice='';
+ paintTestRunReport(which,saved);
+ const current=()=>testRunReportStates.get(which)===saved&&saved.session===testRunReportSessionKey()&&saved.nonce===nonce;
+ try{
+  const data=await apiRequest('/maintenance/test-run-sorties?'+testRunReportParams(which,month));
+  if(!current())return;
+  saved.data=data;saved.notice=notice;
+ }catch(error){
+  if(!current())return;
+  saved.error=error.message||'试车架次查询未完成';
+  if(error.status===401){clearTestRunReportStates();await handleAuthExpired();return;}
+ }finally{
+  if(current()){saved.loading=false;paintTestRunReport(which,saved);}
+ }
+}
+document.addEventListener('change',event=>{
+ const input=event.target;if(!input?.matches?.('[data-test-run-month]'))return;
+ const panel=input.closest('[data-test-run-panel]');if(!panel)return;
+ const which=panel.dataset.testRunPanel,saved=testRunReportState(which);
+ if(saved.month===input.value)return;
+ saved.month=input.value;saved.nonce++;saved.loading=false;saved.data=null;saved.error='';saved.notice='';
+ paintTestRunReport(which,saved);
+});
+async function openTestRunCorrection(panel,id){
+ const target=panel.querySelector('[data-test-run-correction]');
+ if(!target)return;
+ const session=testRunReportSessionKey(),which=panel.dataset.testRunPanel;
+ target.textContent='加载试车架次履历…';
+ try{
+  const info=await apiRequest('/maintenance/test-run-sorties/'+encodeURIComponent(id)+'/corrections');
+  if(!target.isConnected)return;
+  const record=info.record;
+  const item={testRunPersonIds:record.people.map(p=>p.personId),testRunWorkDate:record.workDate};
+  target.innerHTML=`<form><h4>独立更正试车架次（版本 ${record.revision}）</h4><p class="status-line">更正只写试车架次日志，不改非例行工时、V3 或放行。</p>${testRunInputHtml(item,info.people,record.workDate,slot=>'name="test-run-'+slot+'"')}<label>更正 / 冲销原因 <textarea rows="2" name="reason" required></textarea></label><div class="form-actions"><button class="btn secondary" type="submit" value="REPLACE">更正</button><button class="btn danger secondary" type="submit" value="VOID">冲销试车架次</button></div><p role="status"></p><details><summary>架次履历</summary><ul>${info.history.map(row=>`<li>${escapeHtml(row.at)} · V${Number(row.revision)} · ${escapeHtml(row.reason)} · ${escapeHtml((row.before?.people||[]).map(p=>p.name+' '+(p.halfUnits/2)).join('、')||'无')} → ${escapeHtml(row.after.status==='VOID'?'已冲销':row.after.people.map(p=>p.name+' '+(p.halfUnits/2)).join('、'))}</li>`).join('')}</ul></details></form>`;
+  const form=target.querySelector('form');
+  const requestByContent=new Map();
+  form.addEventListener('submit',async event=>{
+   event.preventDefault();const action=event.submitter?.value;
+   if(!action||action==='VOID'&&!window.confirm('确认冲销该试车记录的整笔架次？此操作不更改工时。'))return;
+   const raw=new FormData(form),body={action,revision:record.revision,reason:raw.get('reason'),testRunPersonIds:[raw.get('test-run-0'),raw.get('test-run-1')].filter(Boolean),testRunWorkDate:raw.get('test-run-date')};
+   const key=JSON.stringify(body);if(!requestByContent.has(key))requestByContent.set(key,'run_'+(globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+'_'+Math.random().toString(36).slice(2)));
+   for(const button of form.querySelectorAll('button'))button.disabled=true;
+   try{await apiRequest('/maintenance/test-run-sorties/'+encodeURIComponent(id)+'/corrections',{method:'POST',body:{...body,requestId:requestByContent.get(key)}});if(testRunReportSessionKey()===session)await fetchTestRunReport(which,testRunReportState(which).month,{notice:'试车架次更正已记录。'});}
+   catch(error){form.querySelector('[role=status]').textContent=error.message;for(const button of form.querySelectorAll('button'))button.disabled=false;}
+  });
+ }catch(error){target.textContent=error.message;}
+}
+document.addEventListener('click',event=>{
+ const btn=event.target.closest?.('[data-test-run-load],[data-test-run-export],[data-test-run-correct]');if(!btn)return;
+ const panel=btn.closest('[data-test-run-panel]');if(!panel)return;
+ const which=panel.dataset.testRunPanel,month=panel.querySelector('[data-test-run-month]').value;
+ if(btn.hasAttribute('data-test-run-load'))fetchTestRunReport(which,month);
+ if(btn.hasAttribute('data-test-run-correct'))openTestRunCorrection(panel,btn.dataset.testRunCorrect);
+ if(btn.hasAttribute('data-test-run-export')){
+  try{window.location.assign('/api/maintenance/test-run-sorties/export.xlsx?'+testRunReportParams(which,month));}catch(error){panel.querySelector('[data-test-run-output]').textContent=error.message;}
+ }
+});
+
 function renderMaintenanceReport() {
   const data = state.maintenanceReport || { summary: {}, rows: [], pagination: {} };
   const view = state.maintenanceReportView || "dashboard";
@@ -4819,6 +5107,7 @@ function renderMaintenanceReport() {
     <div class="maintenance-report-head"><div class="maintenance-report-views" role="tablist">${[["dashboard", "看板"], ["people", "人员清单"], ["opportunities", "维修机会清单"], ["nonroutine", "非例行清单"]].map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-report-view="${key}">${label}</button>`).join("")}</div><button class="btn secondary" type="button" data-maint-report-export ${!state.maintenanceReport||state.maintenanceReportLoading?"disabled":""}>导出报表</button></div>
     ${maintenanceReportFiltersHtml()}
     <div class="maintenance-report-content">${body}</div>
+    ${testRunReportPanel(true)}
   </section>`;
 }
 
@@ -4839,6 +5128,7 @@ function clearMaintenanceReportAccessState(message='',loading=false,render=true)
   state.maintenanceReport=null;state.maintenanceReportOptions={people:[],teams:[]};
   state.maintenanceReportNonroutineDetails.clear();state.maintenanceReportOpportunityDetails.clear();
   state.maintenanceReportLoading=loading;state.maintenanceReportError=message;
+  if((!render&&!loading)||(/资格已变化|访问被撤销/.test(message)))clearTestRunReportStates();
   for(const id of ['maintenanceDataDetailDialog','maintenanceReportExportDialog']){const dialog=document.querySelector('#'+id);if(dialog?.open)dialog.close();}
   const body=document.querySelector('#maintenanceDataDetailDialogBody');if(body)body.textContent='';
   if(render)renderMaintenanceReportAccessState();else document.querySelector('.maintenance-report-panel')?.remove();
@@ -4921,16 +5211,20 @@ function maintenanceReportPersonGroups(hours = [], sorties = []) {
     || String(left.key).localeCompare(String(right.key)));
 }
 
-function maintenanceReportPersonGroupHtml(group) {
+function maintenanceReportPersonGroupHtml(group, index) {
   const kindBadges = [
     ...Array.from(group.types).map(type => `<i class="maintenance-detail-kind ${type}">${type === "nonroutine" ? "非例行" : "例行"}</i>`),
     ...(group.sortieItems.length ? ['<i class="maintenance-detail-kind release">放行</i>'] : [])
   ].join("");
   const sortieItems = group.sortieItems.map(row => `<div class="maintenance-detail-work-item release"><div><strong>放行</strong><span>${escapeHtml(row.aircraftType || group.aircraftType || "-")} · ${escapeHtml(group.opportunity)}</span></div><div><b>${escapeHtml(row.sorties)} 架次</b><em class="maintenance-detail-status ${row.status === "已确认" ? "confirmed" : "pending"}">${escapeHtml(row.status)}</em></div></div>`).join("");
+  const detailId = `maintenance-report-person-group-${index}`;
+  const groupLabel = `${group.date} ${group.flightNo} ${group.aircraftNo}`;
   return `<article class="maintenance-hour-detail-group maintenance-report-person-group">
-    <div><strong>${escapeHtml(group.date)} · ${escapeHtml(group.flightNo)} · ${escapeHtml(group.aircraftNo)}</strong><span class="maintenance-detail-task-line">${kindBadges}<span>${escapeHtml(group.opportunity)}</span></span></div>
-    <div class="maintenance-detail-group-total"><span>合计</span><b>${maintenanceHoursLabel(group.hours)} 小时</b>${group.sorties ? `<small>放行 ${escapeHtml(group.sorties)} 架次</small>` : ""}</div>
-    <div class="maintenance-detail-work-items">${group.hourItems.map(maintenancePersonalHourItemHtml).join("")}${sortieItems}</div>
+    <button class="maintenance-detail-group-toggle" type="button" data-maint-hour-group-toggle aria-expanded="false" aria-controls="${detailId}" aria-label="展开维修机会 ${escapeHtml(groupLabel)}">
+      <span class="maintenance-detail-group-heading"><strong>${escapeHtml(group.date)} · ${escapeHtml(group.flightNo)} · ${escapeHtml(group.aircraftNo)}</strong><span class="maintenance-detail-task-line">${kindBadges}<span>${escapeHtml(group.opportunity)}</span></span></span>
+      <span class="maintenance-detail-group-total"><span>合计</span><b>${maintenanceHoursLabel(group.hours)} 小时</b>${group.sorties ? `<small>放行 ${escapeHtml(group.sorties)} 架次</small>` : ""}<i aria-hidden="true"></i></span>
+    </button>
+    <div class="maintenance-detail-work-items" id="${detailId}" hidden>${group.hourItems.map(maintenancePersonalHourItemHtml).join("")}${sortieItems}</div>
   </article>`;
 }
 
@@ -5111,6 +5405,8 @@ function maintenancePersonalHourItemHtml(row) {
     ? [row.role, row.category].filter((value, index, values) => value && value !== primary && values.indexOf(value) === index)
     : [row.category].filter(value => value && value !== primary);
   const subtaskId = type === "nonroutine" ? (row.subtaskId || row.ownerId || "") : "";
+  if(row.settlementMonth&&row.settlementMonth!==row.date.slice(0,7))metadata.push('跨期结算 · 计入'+row.settlementMonth+'绩效');
+  if(row.settlementMonth==='')metadata.push('绩效待补记');
   const tag = subtaskId ? "button" : "div";
   return `<${tag} class="maintenance-detail-work-item ${type} ${subtaskId ? "maintenance-hour-audit-trigger" : ""}" ${subtaskId ? `type="button" data-maint-nonroutine-audit="${escapeHtml(subtaskId)}" aria-expanded="false" aria-label="查看${escapeHtml(primary)}派工及工时"` : ""}>
     <div><strong>${escapeHtml(primary)}</strong>${metadata.length ? `<span>${metadata.map(escapeHtml).join(" · ")}</span>` : ""}</div>
@@ -5118,16 +5414,40 @@ function maintenancePersonalHourItemHtml(row) {
   </${tag}>`;
 }
 
-function maintenancePersonalHourGroupHtml(group, index) {
-  const kindBadges = Array.from(group.types).map(type => `<i class="maintenance-detail-kind ${type}">${type === "nonroutine" ? "非例行" : "例行"}</i>`).join("");
+function personalProgressItemHtml(item) {
+  if(item.personalHours!=null){
+    const posted=item.state==='POSTED';
+    const summary=[item.requestedHours!=null?'申请 '+item.requestedHours+'h':'',item.recognizedHours!=null?'认定 '+item.recognizedHours+'h':'',posted?item.resultState:'',
+      ...(item.months||[]).filter(m=>m!==item.date.slice(0,7)).map(m=>'跨期结算 · '+m+'绩效')].filter(Boolean).join(' · ');
+    return `<div class="maintenance-detail-work-item nonroutine personal-progress-item"><div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(summary)}</span></div><div><b>${posted?'本人 '+maintenanceHoursLabel(item.personalHours)+'h':''}</b><em class="maintenance-detail-status ${posted?'confirmed':'pending'}">${personalProgressLabels[item.state]}</em></div></div>`;
+  }
+  const final = item.state === "FINALIZED";
+  const description = final ? item.settlementReason : `评议 ${item.submittedOpinions}/${item.requiredOpinions} · ${item.requestedHours == null ? "尚未配置工时规则" : `参考总工时 ${maintenanceHoursLabel(item.requestedHours)} 小时`}`;
+  const value = final ? item.recognizedHours : item.estimatedHours;
+  const text = value == null ? (final ? "认定工时待核实" : "暂估待分配")
+    : `${final ? "认定总工时" : "个人暂估"} ${maintenanceHoursLabel(value)} 小时`;
+  return `<div class="maintenance-detail-work-item nonroutine personal-progress-item">
+    <div><strong>${escapeHtml(item.title)}</strong><span>${escapeHtml(description)}</span></div>
+    <div><b>${text}</b><em class="maintenance-detail-status pending">${personalProgressLabels[item.state]}</em></div>
+  </div>`;
+}
+
+function maintenancePersonalHourGroupHtml(group, index, unit = "小时") {
+  const kindBadges = unit === "架次" ? '<i class="maintenance-detail-kind release">放行</i>' : Array.from(group.types).map(type => `<i class="maintenance-detail-kind ${type}">${type === "nonroutine" ? "非例行" : "例行"}</i>`).join("");
+  const total = unit === "小时" ? maintenanceHoursLabel(group.hours) : group.items.length;
+  const items = group.items.map(row => {
+    if (unit === "项") return personalProgressItemHtml(row);
+    if (unit === "架次") return `<div class="maintenance-detail-work-item release"><div><strong>放行</strong><span>${escapeHtml(row.aircraftType)}</span></div><div><b>1 架次</b><em class="maintenance-detail-status ${row.status === "已确认" ? "confirmed" : "pending"}">${escapeHtml(row.status)}</em></div></div>`;
+    return maintenancePersonalHourItemHtml(row);
+  });
   const detailId = `maintenance-hour-group-${index}`;
   const groupLabel = `${group.date} ${group.flightNo} ${group.aircraftNo}`;
   return `<article class="maintenance-hour-detail-group">
     <button class="maintenance-detail-group-toggle" type="button" data-maint-hour-group-toggle aria-expanded="false" aria-controls="${detailId}" aria-label="展开维修机会 ${escapeHtml(groupLabel)}">
       <span class="maintenance-detail-group-heading"><strong>${escapeHtml(group.date)} · ${escapeHtml(group.flightNo)} · ${escapeHtml(group.aircraftNo)}</strong><span class="maintenance-detail-task-line">${kindBadges}<span>${escapeHtml(group.opportunity)} · ${escapeHtml(group.locationName)}</span></span></span>
-      <span class="maintenance-detail-group-total"><span>合计</span><b>${maintenanceHoursLabel(group.hours)} 小时</b><i aria-hidden="true"></i></span>
+      <span class="maintenance-detail-group-total"><span>合计</span><b>${total} ${unit}</b><i aria-hidden="true"></i></span>
     </button>
-    <div class="maintenance-detail-work-items" id="${detailId}" hidden>${group.items.map(maintenancePersonalHourItemHtml).join("")}</div>
+    <div class="maintenance-detail-work-items" id="${detailId}" hidden>${items.join("")}</div>
   </article>`;
 }
 
@@ -5135,7 +5455,7 @@ async function openMaintenanceDataDetails(trigger) {
   const dialog = ensureMaintenanceDataDetailDialog();
   const body = $("#maintenanceDataDetailDialogBody");
   const params = {
-    month: state.maintenanceMonth || "",
+    month: state.maintenancePersonalStats?.period?.month || state.maintenanceMonth || "",
     type: trigger.dataset.detailType || "all",
     status: trigger.dataset.detailStatus || "confirmed"
   };
@@ -5146,16 +5466,30 @@ async function openMaintenanceDataDetails(trigger) {
   body.innerHTML = `<div class="dialog-head"><h2>数据明细</h2><button class="icon-btn" data-close="maintenanceDataDetailDialog" type="button">×</button></div><div class="maintenance-detail-loading">正在读取...</div>`;
   lockMaintenanceDataDetailBackground();
   dialog.showModal();
+  const loading = body.firstElementChild;
+  const current = () => dialog.open && body.firstElementChild === loading;
   try {
-    const result = await maintenanceService.getPersonalDetails(params);
+    const progress = trigger.dataset.progress;
+    const result = progress ? {
+      title: `${params.month} 非例行 · ${personalProgressLabels[progress]}`,
+      unit: "项",
+      rows: progressRows(state.maintenancePersonalStats,progress)
+        .map(item => ({ ...item, type: "nonroutine" }))
+    } : await maintenanceService.getPersonalDetails(params);
+    if (!current()) return;
     const rows = result.rows || [];
-    const detailRowsHtml = result.unit === "架次"
-      ? rows.map(row => `<article><div><strong>${escapeHtml(row.date)}</strong><span>${escapeHtml(row.flightNo)} · ${escapeHtml(row.aircraftNo)} · ${escapeHtml(row.aircraftType || "-")} · ${escapeHtml(row.locationName || "青岛")}</span></div><div><span>${escapeHtml(row.opportunity)}</span><b>1 架次</b><em class="maintenance-detail-status ${row.status === "已确认" ? "confirmed" : "pending"}">${escapeHtml(row.status)}</em></div></article>`).join("")
-      : maintenancePersonalHourGroups(rows).map(maintenancePersonalHourGroupHtml).join("");
-    body.innerHTML = `<div class="dialog-head"><h2>${escapeHtml(result.title || "数据明细")}</h2><button class="icon-btn" data-close="maintenanceDataDetailDialog" type="button">×</button></div>
-      ${result.unit === "小时" ? `<div class="maintenance-detail-summary">合计 <strong>${maintenanceHoursLabel(result.total)} 小时</strong></div>` : `<div class="maintenance-detail-summary">合计 <strong>${rows.length} 架次</strong></div>`}
+    const detailRowsHtml = maintenancePersonalHourGroups(rows)
+      .map((group, index) => maintenancePersonalHourGroupHtml(group, index, result.unit)).join("");
+    const count = result.unit === "小时" ? maintenanceHoursLabel(result.total) : rows.length;
+    const breakdown=progress==='POSTED'?['requestedHours','recognizedHours','personalHours'].map((key,i)=>['申请','认定','本人'][i]+(rows.some(r=>r[key]==null)?'待核实':maintenanceHoursLabel(rows.reduce((n,r)=>n+r[key],0))+'h')).join(' · '):'';
+    const hourType = {routine: "例行" , nonroutine: "非例行"}[params.type];
+    const title = hourType && params.period === "month" && !params.category
+      ? `${params.month} ${params.status === "pending" ? "待确认" : "已确认"}${hourType}工时明细` : result.title;
+    body.innerHTML = `<div class="dialog-head"><h2>${escapeHtml(title || "数据明细")}</h2><button class="icon-btn" data-close="maintenanceDataDetailDialog" type="button">×</button></div>
+      <div class="maintenance-detail-summary">合计 <strong>${count} ${result.unit}</strong> ${breakdown}</div>
       <div class="maintenance-personal-detail-list">${detailRowsHtml || '<div class="maintenance-chart-empty">没有对应记录。</div>'}</div>`;
   } catch (error) {
+    if (!current()) return;
     body.innerHTML = `<div class="dialog-head"><h2>数据明细</h2><button class="icon-btn" data-close="maintenanceDataDetailDialog" type="button">×</button></div><div class="status-line error">${escapeHtml(error.message)}</div>`;
   }
 }
@@ -5171,6 +5505,26 @@ async function openStandardReview(id){
   state.maintenanceStandardReviewEnabled=true;state.maintenanceStandardNotificationsEnabled=capability.notificationsEnabled===true;state.maintenanceStandardReviewCapsUser=accountId;
   state.maintenanceStandardReviewInitialId=id;state.maintenanceTab='standardReviews';
   await refreshMaintenance();
+}
+
+// Keep the live search input (including selection and IME composition) across results refreshes.
+function updateDispatchResults(panel, html) {
+  const toolbar = panel.querySelector(".maintenance-dispatch-actions");
+  if (!toolbar || !toolbar.contains(document.activeElement)) return false;
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const next = template.content.querySelector(".maintenance-dispatch-actions");
+  const search = toolbar.querySelector("#maintenanceFlightSearch");
+  const nextSearch = next?.querySelector("#maintenanceFlightSearch");
+  if (!search || !nextSearch || search.value !== nextSearch.value) return false;
+  // Typing changes the live value, not its original HTML attribute.
+  nextSearch.defaultValue = search.defaultValue;
+  if (!toolbar.isEqualNode(next) || !panel.firstElementChild.isEqualNode(template.content.firstElementChild)) return false;
+  while (toolbar.nextSibling) toolbar.nextSibling.remove();
+  const results = document.createDocumentFragment();
+  while (next.nextSibling) results.append(next.nextSibling);
+  toolbar.after(results);
+  return true;
 }
 
 function renderMaintenance() {
@@ -5200,10 +5554,12 @@ function renderMaintenance() {
   state.maintenancePublicationController?.destroy();state.maintenancePublicationController=null;
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;
   state.maintenanceWorkflowController?.destroy();state.maintenanceWorkflowController=null;
-  const body = state.maintenanceTab==='workflows'?'<section class="data-panel" data-workflow-workbench></section>':state.maintenanceTab==='corrections'?'<section class="data-panel" data-correction-workbench></section>':state.maintenanceTab==='publications'?'<section class="data-panel" data-publication-workbench></section>':state.maintenanceTab==='standards'?'<section class="data-panel" data-standard-workbench></section>':state.maintenanceTab==='periods'?'<section class="data-panel" data-period-workbench></section>':['reviews','standardReviews'].includes(state.maintenanceTab)?'<section class="data-panel" data-review-workbench></section>':{ dispatch: renderMaintenanceDispatch, execute: renderMaintenanceExecute, data: renderMaintenanceData, report: renderMaintenanceReport, hours: renderMaintenanceHours }[state.maintenanceTab]?.() || "";
-  panel.innerHTML = `<div class="maintenance-tabs">${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
+  const body = state.maintenanceTab==='workflows'?'<section class="data-panel" data-workflow-workbench></section>':state.maintenanceTab==='corrections'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="corrections" data-correction-workbench></section>':state.maintenanceTab==='publications'?'<section class="data-panel" data-publication-workbench></section>':state.maintenanceTab==='standards'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="standards" data-standard-workbench></section>':state.maintenanceTab==='periods'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="periods" data-period-workbench></section>':['reviews','standardReviews'].includes(state.maintenanceTab)?`<section class="data-panel" data-maint-workspace ${state.maintenanceTab==='reviews'?'data-maint-ui-v2="reviews"':''} data-review-workbench></section>`:{ dispatch: renderMaintenanceDispatch, execute: renderMaintenanceExecute, data: renderMaintenanceData, report: renderMaintenanceReport, hours: renderMaintenanceHours }[state.maintenanceTab]?.() || "";
+  const unifiedUi = ["hours","reviews","periods","corrections","standards"].includes(state.maintenanceTab);
+  const html = `<div class="maintenance-tabs"${unifiedUi?" data-maint-ui-tabs":""}>${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
+  if (state.maintenanceTab !== "dispatch" || !updateDispatchResults(panel, html)) panel.innerHTML = html;
   state.maintenanceRuleHistoryController?.destroy();state.maintenanceRuleHistoryController=null;
-  if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261113-1').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}
+  if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}
   if(state.maintenanceTab==='workflows'){
     const root=panel.querySelector('[data-workflow-workbench]'),accountId=state.user.id;state.maintenanceWorkflowControllerUser=accountId;
     import('./maintenance-workflow-workbench.mjs?v=20261112-audit-1').then(module=>{if(root.isConnected&&state.maintenanceTab==='workflows'&&state.user.id===accountId)state.maintenanceWorkflowController=module.createWorkflowWorkbench({root,api:apiRequest,escapeHtml,accountId});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
@@ -5212,30 +5568,83 @@ function renderMaintenance() {
     const root=panel.querySelector('[data-review-workbench]'),tab=state.maintenanceTab,purpose=tab==='standardReviews'?'STANDARD':'WORK',accountId=state.user.id;
     state.maintenanceReviewControllerUser=accountId;state.maintenanceReviewControllerPurpose=purpose;
     const initialReviewId=purpose==='STANDARD'?state.maintenanceStandardReviewInitialId:null;
-    import('./nonroutine-review-workbench.mjs?v=20261116-queued-access').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
-      state.maintenanceReviewController=module.createReviewWorkbench({root,api:apiRequest,escapeHtml,accountId,purpose,initialReviewId,notificationsEnabled:purpose==='STANDARD'?state.maintenanceStandardNotificationsEnabled:true});
+    import('./nonroutine-review-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected && state.maintenanceTab===tab&&state.user.id===accountId){
+      state.maintenanceReviewController=module.createReviewWorkbench({root,api:apiRequest,escapeHtml,accountId,purpose,initialReviewId,notificationsEnabled:purpose==='STANDARD'&&state.maintenanceStandardNotificationsEnabled});
       if(purpose==='STANDARD')state.maintenanceStandardReviewInitialId=null;
     }}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='periods'){
-    const root=panel.querySelector('[data-period-workbench]');state.maintenancePeriodControllerUser=state.user.id;
-    Promise.all([import('./maintenance-period-workbench.mjs'),import('./maintenance-cross-period-workbench.mjs')]).then(([periods,cross])=>{if(root.isConnected && state.maintenanceTab==='periods'){
-      root.innerHTML='<div data-period-main></div><div data-period-cross></div>';
-      const controllers=[periods.createPeriodWorkbench({root:root.querySelector('[data-period-main]'),api:apiRequest,escapeHtml}),cross.createCrossPeriodWorkbench({root:root.querySelector('[data-period-cross]'),api:apiRequest,escapeHtml})];
-      state.maintenancePeriodController={refresh:async()=>{await Promise.all(controllers.map(item=>item.refresh()));},hasUnsaved:()=>controllers.some(item=>item.hasUnsaved()),isBusy:()=>controllers.some(item=>item.isBusy()),destroy:()=>controllers.forEach(item=>item.destroy())};
-    }}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
+    const root=panel.querySelector('[data-period-workbench]'),accountId=state.user.id;
+    state.maintenancePeriodControllerUser=accountId;
+    const current=()=>root.isConnected&&state.maintenanceTab==='periods'&&state.user.id===accountId;
+    if(state.performanceAvailable){
+      import('./performance-ledger.mjs?v=20261221-subpages').then(({createPerformanceWorkbench})=>{
+        if(current())state.maintenancePeriodController=createPerformanceWorkbench({root,api:apiRequest,escapeHtml,onRead:refreshPerformanceInbox});
+      }).catch(error=>{if(current())root.textContent=error.message;});
+    }else Promise.all([import('./maintenance-period-workbench.mjs?v=20261204-workspace-r3'),import('./maintenance-cross-period-workbench.mjs?v=20261204-workspace-r3')]).then(([periods,cross])=>{
+      if(!current())return;
+      root.innerHTML='<nav class="maintenance-tabs mw-period-tabs" aria-label="账期视图"><button class="chip active" type="button" aria-pressed="true" data-period-view="main">月度账期</button><button class="chip" type="button" aria-pressed="false" data-period-view="cross">跨期任务</button></nav><section data-period-main aria-label="月度账期"></section><section data-period-cross aria-label="跨期任务" hidden></section>';
+      const sections=[root.querySelector('[data-period-main]'),root.querySelector('[data-period-cross]')];
+      const controllers=[periods.createPeriodWorkbench({root:sections[0],api:apiRequest,escapeHtml}),cross.createCrossPeriodWorkbench({root:sections[1],api:apiRequest,escapeHtml})];
+      const buttons=[...root.querySelectorAll('[data-period-view]')];
+      let active=0;
+      const select=event=>{
+        const index=buttons.indexOf(event.target.closest('[data-period-view]'));
+        if(index<0||index===active)return;
+        active=index;
+        buttons.forEach((button,position)=>{
+          button.classList.toggle('active',position===index);
+          button.setAttribute('aria-pressed',String(position===index));
+          sections[position].hidden=position!==index;
+        });
+      };
+      const navigation=root.querySelector('nav');
+      navigation.addEventListener('click',select);
+      state.maintenancePeriodController={
+        refresh:()=>controllers[active].refresh(),
+        hasUnsaved:()=>controllers.some(item=>item.hasUnsaved()),
+        isBusy:()=>controllers.some(item=>item.isBusy()),
+        destroy(){navigation.removeEventListener('click',select);controllers.forEach(item=>item.destroy());}
+      };
+    }).catch(error=>{if(current())root.textContent=error.message;});
   }
   if(state.maintenanceTab==='corrections'){
     const root=panel.querySelector('[data-correction-workbench]'),accountId=state.user.id;state.maintenanceCorrectionControllerUser=accountId;
-    import('./nonroutine-correction-workbench.mjs?v=20261111-1').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
+    import('./nonroutine-correction-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='publications'){
     const root=panel.querySelector('[data-publication-workbench]'),accountId=state.user.id;state.maintenancePublicationControllerUser=accountId;
-    import('./maintenance-standard-publication-workbench.mjs').then(module=>{if(root.isConnected&&state.maintenanceTab==='publications'&&state.user.id===accountId)state.maintenancePublicationController=module.createStandardPublicationWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
+    import('./maintenance-standard-publication-workbench.mjs?v=20261129-rule-based').then(module=>{if(root.isConnected&&state.maintenanceTab==='publications'&&state.user.id===accountId)state.maintenancePublicationController=module.createStandardPublicationWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='standards'){
-    const root=panel.querySelector('[data-standard-workbench]');state.maintenanceStandardControllerUser=state.user.id;
-    import('./maintenance-standard-management-workbench.mjs').then(module=>{if(root.isConnected&&state.maintenanceTab==='standards')state.maintenanceStandardController=module.createStandardManagementWorkbench({root,api:apiRequest,escapeHtml,onReview:openStandardReview,importEnabled:state.maintenanceStandardImportEnabled,storageKey:`muc_standard_import_${state.user.id}`});}).catch(error=>{if(root.isConnected)root.textContent=error.message;});
+    const host=panel.querySelector('[data-standard-workbench]'),accountId=state.user.id;
+    state.maintenanceStandardControllerUser=accountId;
+    const current=()=>host.isConnected&&state.maintenanceTab==='standards'&&state.user.id===accountId;
+    const children=[];
+    state.maintenanceStandardController={
+      refresh:()=>Promise.all(children.map(c=>c.refresh())),
+      destroy:()=>children.forEach(c=>c.destroy()),
+      hasUnsaved:()=>children.some(c=>c.hasUnsaved()),isBusy:()=>children.some(c=>c.isBusy())
+    };
+    const library=state.maintenanceLibraryEnabled;
+    if(library){
+      const root=document.createElement('div');host.append(root);
+      import('./nonroutine-library.mjs?v=20261222-category-closure-p3').then(m=>{
+        if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
+      }).catch(err=>root.textContent=err.message);
+    }
+    if(state.maintenanceStandardManagementEnabled||state.maintenanceApprovedImportEnabled){
+      const root=document.createElement('div');
+      if(library){
+        const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
+      }else host.append(root);
+      const manage=state.maintenanceStandardManagementEnabled;
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-p3'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-p3');
+      load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
+        root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
+        importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
+      }))}).catch(err=>root.textContent=err.message);
+    }
   }
 }
 
@@ -5860,7 +6269,7 @@ function handoverNonroutineListHtml(flight){
   return `<div class="execute-subtask-heading">非例行 ${subtasks.length} 项</div><div class="execute-nonroutine-list">${subtasks.map(item=>{
     const groups=maintenanceAssigneeGroups(item,"subtask");
     const peopleHtml=groups.length?groups.map(([role,names])=>`<span class="execute-nonroutine-person-group"><strong>${escapeHtml(role)}：</strong><span>${names.map(name=>`<span class="execute-person-name">${escapeHtml(name)}</span>`).join("、")}</span></span>`).join(""):'<div class="execute-nonroutine-empty">尚未派工</div>';
-    return `<section class="execute-nonroutine-item"><div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title||"未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(item.category||"非例行")} · ${escapeHtml(maintenanceStandardHoursLabel(item.standardHours))}</small>${handoverSubtaskStatusHtml(flight,item)}</div><div class="execute-nonroutine-people">${peopleHtml}</div>${String(item.content||"").trim()?`<small class="handover-opp-remark">报工说明：${escapeHtml(item.content)}</small>`:""}</section>`;
+    return `<section class="execute-nonroutine-item"><div class="execute-nonroutine-head"><strong class="execute-nonroutine-title">${escapeHtml(item.title||"未填写标题")}</strong><small class="execute-nonroutine-meta">${escapeHtml(nonroutineCategoryLabel(item.category||"非例行"))} · ${escapeHtml(nonroutineDisplayHours(item))}</small>${handoverSubtaskStatusHtml(flight,item)}</div><div class="execute-nonroutine-people">${peopleHtml}</div>${String(item.content||"").trim()?`<small class="handover-opp-remark">报工说明：${escapeHtml(item.content)}</small>`:""}</section>`;
   }).join("")}</div>`;
 }
 function handoverDraftSubtaskHtml(item){
@@ -7059,13 +7468,13 @@ function maintenanceSubtaskRowsFromRows(rows) {
     title: indexOf(["工作标题", "工卡名称", "标题"]),
     category: indexOf(["非例行类别", "工作类别", "类别"]),
     standardHours: indexOf(["标准工时"]),
-    reportExplanation: indexOf(["报工说明", "内容"]),
+    reportExplanation: indexOf(["工作描述", "工作范围", "报工说明", "内容"]),
     priority: indexOf(["优先级"]),
     remark: indexOf(["备注"])
   };
   const required = [
     ["date", "日期"], ["aircraftNo", "机号"], ["workKind", "维修机会"],
-    ["chapter", "章节"], ["title", "工作标题"], ["category", "非例行类别"], ["standardHours", "标准工时"]
+    ["chapter", "章节"], ["title", "工作标题"], ["category", "非例行类别"]
   ];
   const missing = required.filter(([key]) => map[key] < 0).map(([, label]) => label);
   if (missing.length) throw new Error(`附加工作表缺少列：${missing.join("、")}。请核对表头，未导入任何数据。`);
@@ -7274,7 +7683,48 @@ function maintenanceHasOpenEditor() {
   return Boolean(state.maintenanceDispatchDraft || state.maintenanceReviewDraft || state.maintenanceArchiveDeleteDraft || state.maintenanceWorkReportDraft || state.maintenanceReleaseConfirmSubmitting || ["maintenanceUnifiedImportDialog", "maintenanceTaskDialog", "maintenanceDispatchDialog", "maintenanceReviewDialog", "maintenanceArchiveDeleteDialog", "maintenanceWorkReportDialog", "maintenanceReleaseConfirmDialog"].some(id => $( `#${id}` )?.open));
 }
 
-async function refreshMaintenanceFromSync(version = 0) {
+function showMaintenanceTabRefreshStatus(message) {
+  const page = $("#maintenancePage");
+  if (!page) return;
+  let status = page.querySelector("[data-maint-tab-refresh-status]");
+  if (!message) { status?.remove(); return; }
+  if (!status) {
+    status = document.createElement("p");
+    status.className = "status-line";
+    status.setAttribute("role", "status");
+    status.setAttribute("data-maint-tab-refresh-status", "");
+    page.prepend(status);
+  }
+  status.textContent = message;
+}
+
+async function refreshMaintenanceAfterTabSwitch() {
+  const seq = ++state.maintenanceTabRefreshSequence;
+  const userId = state.user?.id;
+  const session = state.maintenanceTaskListSession;
+  const tab = state.maintenanceTab;
+  const current = () => seq === state.maintenanceTabRefreshSequence
+    && userId === state.user?.id && session === state.maintenanceTaskListSession
+    && state.activePage === "maintenancePage" && tab === state.maintenanceTab;
+  showMaintenanceTabRefreshStatus("");
+  for (let attempt = 0; attempt <= 2 && current(); attempt++) {
+    try {
+      await refreshMaintenance();
+      if (current()) showMaintenanceTabRefreshStatus("");
+      return;
+    } catch (error) {
+      if (!current() || error?.name === "AbortError") return;
+      if (attempt === 2) {
+        showMaintenanceTabRefreshStatus("维修页面暂未刷新成功，请重新进入当前页签或刷新页面。");
+        return;
+      }
+      showMaintenanceTabRefreshStatus("正在重试读取维修页面…");
+      await new Promise(resolve => setTimeout(resolve, 500 * (2 ** attempt)));
+    }
+  }
+}
+
+async function refreshMaintenanceFromSync(version = 0, retry = 0) {
   const nextVersion = Number(version || 0);
   // Home has its own snapshot version; loading the execution list must not consume its update.
   if ((state.activePage === "homePage" || state.homeMaintenanceState)
@@ -7282,7 +7732,6 @@ async function refreshMaintenanceFromSync(version = 0) {
     homeDataService.loadMaintenance(true).catch(() => {});
   }
   if (nextVersion && nextVersion <= Number(state.maintenanceSyncVersion || 0)) return;
-  if (nextVersion) state.maintenanceSyncVersion = nextVersion;
   if (typeof handoverUi !== "undefined" && handoverActive() && ((handoverUi.view.mode === "detail" && handoverUi.detail?.handover?.id) || (handoverUi.view.mode === "list" && handoverUi.tab === "create" && handoverUi.editor && !handoverUi.editor.needsInit))) {
     refreshHandoverView();
   }
@@ -7297,16 +7746,37 @@ async function refreshMaintenanceFromSync(version = 0) {
     return;
   }
   state.maintenanceRefreshPending = false;
-  await refreshMaintenance();
+  const userId = state.user?.id;
+  const tab = state.maintenanceTab;
+  try {
+    await refreshMaintenance();
+    if (state.user?.id === userId && state.maintenanceTab === tab && !["dispatch", "execute"].includes(tab)) {
+      state.maintenanceSyncVersion = Math.max(nextVersion, state.maintenanceSyncVersion || 0);
+    }
+  } catch (error) {
+    state.maintenanceRefreshPending = true;
+    if (retry < 3 && !state.maintenanceSyncRetry) {
+      const session = state.maintenanceTaskListSession;
+      state.maintenanceSyncRetry = setTimeout(() => {
+        state.maintenanceSyncRetry = null;
+        if (state.maintenanceTaskListSession === session && state.user?.id === userId && state.activePage === "maintenancePage" && state.maintenanceTab === tab) {
+          refreshMaintenanceFromSync(nextVersion, retry + 1).catch(() => {});
+        }
+      }, 500 * (2 ** retry));
+    }
+    throw error;
+  }
 }
 
 function flushMaintenancePendingRefresh() {
   if (!state.maintenanceRefreshPending || maintenanceHasOpenEditor()) return;
   state.maintenanceRefreshPending = false;
-  refreshMaintenance().catch(() => {});
+  refreshMaintenance().catch(() => { state.maintenanceRefreshPending = true; });
 }
 
 function stopMaintenanceSync() {
+  clearTimeout(state.maintenanceSyncRetry);
+  state.maintenanceSyncRetry = null;
   if (state.maintenanceSyncTimer) clearInterval(state.maintenanceSyncTimer);
   state.maintenanceSyncTimer = null;
   if (state.maintenanceReconnectTimer) clearTimeout(state.maintenanceReconnectTimer);
@@ -7351,6 +7821,7 @@ function startMaintenanceSync() {
       const data = JSON.parse(event.data || "{}");
       state.maintenanceSseConnected = true;
       stopMaintenancePolling();
+      if(state.performanceAvailable||hasRbac('maintenance.hours.period.view'))void refreshPerformanceInbox();
       refreshMaintenanceFromSync(data.version).catch(() => {});
     } catch {}
   });
@@ -7399,6 +7870,10 @@ function ensureMaintenanceDialogs() {
     dialog.addEventListener('cancel', event => { if (maintenanceDialogCloseBlocked(dialog)) event.preventDefault(); });
     dialog.addEventListener("close", () => {
       if (dialog.open) return;
+      if (dialog.hasAttribute("data-routine-report")) {
+        dialog.removeAttribute("data-routine-report");
+        unlockMaintenanceDataDetailBackground();
+      }
       clearMaintenanceWorkReportViewport();
       state.maintenanceWorkReportDraft = null;
       flushMaintenancePendingRefresh();
@@ -7463,6 +7938,7 @@ function setMaintenanceReleaseConfirmSubmitting(submitting) {
 function resetMaintenanceReleaseConfirmDialog() {
   state.maintenanceReleaseConfirmAssignmentId = "";
   state.maintenanceReleaseConfirmFlightId = "";
+  state.maintenanceReleaseConfirmVersion = null;
   setMaintenanceReleaseConfirmSubmitting(false);
   const dialog = $("#maintenanceReleaseConfirmDialog");
   dialog?.querySelectorAll("button").forEach(button => button.blur());
@@ -7478,6 +7954,10 @@ function openMaintenanceReleaseConfirm(assignmentId, flightId = "") {
   state.maintenanceReleaseConfirmAssignmentId = assignmentId;
   state.maintenanceReleaseConfirmFlightId = flightId;
   const flight = findMaintenanceFlight(flightId);
+  state.maintenanceReleaseConfirmVersion = {
+    expectedUpdatedAt: flight?.updatedAt,
+    reportRevision: flight?.releaseReportRevision
+  };
   const summary = dialog.querySelector("[data-maint-release-summary]");
   if (summary) {
     summary.textContent = flight
@@ -7490,7 +7970,7 @@ function openMaintenanceReleaseConfirm(assignmentId, flightId = "") {
 }
 
 function optionList(options, value = "") {
-  return options.map(item => `<option value="${escapeHtml(item)}" ${item === value ? "selected" : ""}>${escapeHtml(item)}</option>`).join("");
+  return options.map(item => `<option value="${escapeHtml(item)}" ${item === value ? "selected" : ""}>${escapeHtml(nonroutineCategoryLabel(item))}</option>`).join("");
 }
 
 function findMaintenanceFlight(id) {
@@ -7552,12 +8032,12 @@ function showMaintenanceLocationChoices({ open = true, all = false } = {}) {
   }
 }
 
-function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3, locked = false) {
-  const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "其他";
-  const defaultChapter = !subtask.id && category === "拖机" ? "09" : (subtask.cardNo || "");
-  const defaultHours = locked ? (subtask.selectedRequestedHours ?? subtask.standardHours ?? "") : !subtask.id && category === "拖机" ? towDefaultHours : (subtask.standardHours || 0);
+function maintenanceSubtaskFormHtml(flight, subtask = {}, locked = false) {
+  const category = locked ? subtask.category : subtaskCategories.includes(subtask.category) ? subtask.category : "单项工作";
+  const defaultChapter = (subtask.cardNo || "");
+  const defaultHours = locked ? (subtask.standardHours ?? (!subtask.hourAssessment ? subtask.selectedRequestedHours : null) ?? "") : (subtask.standardHours || 0);
   return `<div class="dialog-head"><h2>${subtask.id ? "修改非例行" : "新增非例行"}</h2><button class="icon-btn" data-close="maintenanceTaskDialog" type="button" aria-label="关闭">×</button></div>
-    <form id="maintenanceSubtaskForm" class="entry-grid">
+    <form id="maintenanceSubtaskForm" class="entry-grid nr-task-form">
       ${locked?'<input id="maintSubLocked" type="hidden" value="1">':''}
       <input id="maintSubSelectionId" type="hidden" value="${escapeHtml(subtask.selectionId || "")}">
       <input id="maintSubtaskId" type="hidden" value="${escapeHtml(subtask.id || "")}">
@@ -7565,12 +8045,12 @@ function maintenanceSubtaskFormHtml(flight, subtask = {}, towDefaultHours = 3, l
       <div class="status-line">继承维修机会：${escapeHtml(flight.date || "-")} · ${escapeHtml(maintenanceDisplayFlightNo(flight) || "-")} · ${escapeHtml(flight.aircraftNo || "-")}</div>
       <input id="maintSubPriority" type="hidden" value="${escapeHtml(subtask.priority || "普通")}">
       <input id="maintSubStatus" type="hidden" value="${escapeHtml(subtask.status || "未派工")}">
-      <label>本次作业备注<input id="maintSubRemark" maxlength="1000" value="${escapeHtml(subtask.remark || "")}"></label>
-      <label>章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
-      <label>标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
-      <label>类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>${maintenanceTowStandardOnly()?'<p class="status-line">新拖机工作请由作业人员在执行页选择标准或新增未收录申请。</p>':''}
-      <label>${locked&&subtask.selectedRequestedHours!=null&&subtask.standardHours==null?"申请工时（未计入有效工时）":"工时"}<input id="maintSubHours" ${locked?"readonly":""} type="number" min="0" step="0.1" value="${escapeHtml(defaultHours)}"></label>
-      <label>${locked?"工作范围":"报工说明"}<textarea id="maintSubExplanation" ${locked?"readonly":""} placeholder="对本项工作进行说明（非必填）">${escapeHtml(subtask.content || "")}</textarea></label>
+      ${category==="拖机"?`<label>分配工种<input id="maintSubAllocationRole" readonly value="${escapeHtml(subtask.allocationRole||subtask.selectionStandard?.allocationRole||subtask.hourAssessment?.allocationRole||"主做")}"></label>`:""}
+      <label>工作类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>
+      <label>ATA章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
+      <label>工作标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
+      <label>工作描述<textarea id="maintSubExplanation" ${locked?"readonly":""} placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。">${escapeHtml(subtask.content || "")}</textarea></label>
+      <label>${locked&&!subtask.hourAssessment&&subtask.selectedRequestedHours!=null&&subtask.standardHours==null?"申请工时（未计入有效工时）":locked?"标准工时":"工时（小时）"}<input id="maintSubHours" ${locked?"readonly":""} type="number" min="0" step="0.1" value="${escapeHtml(defaultHours)}"></label>
       <p class="status-line error" role="alert" data-maint-subtask-error hidden></p>
       <div class="form-actions"><button class="btn secondary" type="button" data-close="maintenanceTaskDialog">取消</button><button class="btn" type="submit">保存</button></div>
     </form>`;
@@ -7602,7 +8082,7 @@ function maintenanceFlightPayloadFromForm(validateLocation = false) {
 function maintenanceSubtaskPayloadFromForm() {
   if($("#maintSubLocked")){
     const selectionId=$("#maintSubSelectionId").value;
-    return {remark:$("#maintSubRemark").value.trim(),priority:$("#maintSubPriority").value,
+    return {priority:$("#maintSubPriority").value,
       ...(!$("#maintSubtaskId").value&&selectionId?{selectionId}:{})};
   }
   return {
@@ -7612,8 +8092,7 @@ function maintenanceSubtaskPayloadFromForm() {
     standardHours: Number($("#maintSubHours").value || 0),
     priority: $("#maintSubPriority").value,
     status: $("#maintSubStatus").value,
-    reportExplanation: $("#maintSubExplanation").value.trim(),
-    remark: $("#maintSubRemark").value.trim()
+    reportExplanation: $("#maintSubExplanation").value.trim()
   };
 }
 
@@ -7630,7 +8109,7 @@ function renderMaintenanceLocationManager() {
     ${(state.maintenanceLocations || []).map(item => `<form data-maint-location-edit="${escapeHtml(item.id)}" class="maintenance-location-editor"><input name="name" maxlength="80" value="${escapeHtml(item.name)}" aria-label="地点名称"><select name="status"><option value="active" ${item.status === "active" ? "selected" : ""}>启用</option><option value="inactive" ${item.status === "inactive" ? "selected" : ""}>停用</option></select><input name="reason" placeholder="变更原因" aria-label="变更原因"><button class="btn secondary" type="submit">保存</button><button class="btn secondary" type="button" data-maint-location-delete="${escapeHtml(item.id)}">删除</button></form>`).join("")}</div><div class="status-line error" data-maint-location-error></div><div class="form-actions"><button class="btn secondary" type="button" data-maint-location-back>返回登记</button></div>`;
 }
 
-async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = document.activeElement) {
+async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globalThis.document?.activeElement) {
   if(!hasRbac("maintenance.content.manage")){alert("当前账号没有维护工作内容权限");return;}
   if(!flight?.id){alert("维修机会已失效，请刷新后重试。");return;}
   ensureMaintenanceDialogs();
@@ -7640,7 +8119,6 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = docum
   dialog.nonroutineOpener = opener;
   const token=Symbol("nonroutine-options");dialog.nonroutineLoadToken=token;
   const isCurrent = () => dialog.open && dialog.nonroutineLoadToken === token;
-  delete dialog.dataset.towDefaultHours;
   function status(message,failed=false){
     body.innerHTML=`<div class="dialog-head"><h2>${subtask.id?"修改非例行":"新增非例行"}</h2><button class="icon-btn" type="button" data-close="maintenanceTaskDialog" aria-label="关闭">×</button></div><p class="status-line ${failed?"error":""}" role="${failed?"alert":"status"}"></p>${failed?'<button class="btn secondary" type="button" data-maint-subtask-retry>重试</button>':""}`;
     body.querySelector("p").textContent=message;
@@ -7651,37 +8129,47 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = docum
     try{
       const options=await apiRequest("/maintenance/nonroutine-options");
       if(!isCurrent())return;
-      const hours=Number(options.towDefaultHours);
-      if(!Number.isFinite(hours)||hours<=0)throw Error("拖机默认工时配置无效");
-      dialog.dataset.towDefaultHours=String(hours);
       if((options.sourceSelectionRequired||subtask.selectionId)&&!subtask.id){
-        status("请从非例行数据库选择项目");
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
-        if(!isCurrent())return;
-        const button=document.createElement('button');button.type='button';button.className='btn secondary';button.textContent='打开非例行数据库';
-        async function choose(){
-          if(button.disabled)return;
-          button.disabled=true;
+        status("请选择已评议标准或新增未收录工作");
+        body.insertAdjacentHTML('beforeend',`<div class="form-actions">
+          <button class="btn" type="button" data-maint-choose-reviewed>从已评议数据库选择</button>
+          <button class="btn secondary" type="button" data-maint-register-unlisted>新增未收录非例行工作</button>
+        </div>`);
+        const reviewed=body.querySelector('[data-maint-choose-reviewed]');
+        const unlisted=body.querySelector('[data-maint-register-unlisted]');
+        let openingPicker=false;
+        async function choose(trigger,startUnlisted=false){
+          if(openingPicker)return;
+          openingPicker=true;
+          reviewed.disabled=unlisted.disabled=true;
           try {
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+            if(!isCurrent())return;
             await openExecutionStandardPicker({
-              parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,
-              onDismiss(){if(isCurrent())closeDialog(dialog);},
-              focusFallback:()=>body.querySelector('#maintSubRemark'),
+              parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
+              focusFallback:()=>body.querySelector('#maintenanceSubtaskForm button[type=submit]'),
+              onBatchCreated(){
+                dialog.close();
+                refreshMaintenance().catch(error=>alert('工作已添加，请刷新列表：'+error.message));
+                return true;
+              },
               onRegistered(selected){
                 if(!isCurrent())return false;
                 body.innerHTML=maintenanceSubtaskFormHtml(flight,{selectionId:selected.selectionId,cardNo:selected.chapter,
-                  title:selected.title,category:selected.category,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
-                  selectedRequestedHours:selected.requestedHours},hours,true);
+                  title:selected.title,category:selected.category,allocationRole:selected.allocationRole??selected.standard?.allocationRole,content:selected.workScope,standardHours:selected.standard?.standardHours??null,
+                  selectedRequestedHours:selected.requestedHours},true);
                 return true;
               }
             });
+          } catch(error) {
+            if(isCurrent())body.querySelector('p').textContent=error.message;
           } finally {
-            button.disabled=false;
+            openingPicker=false;
+            reviewed.disabled=unlisted.disabled=false;
           }
         }
-        button.onclick=()=>choose().catch(error=>{if(isCurrent())body.querySelector('p').textContent=error.message;});
-        body.append(button);
-        await choose();
+        reviewed.onclick=()=>choose(reviewed);
+        unlisted.onclick=()=>choose(unlisted,true);
       }else{
         if(subtask.id&&flight.summary){
           const detail=await maintenanceService.getFlight(flight.id);
@@ -7689,7 +8177,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = docum
           subtask=detail.subtasks.find(item=>item.id===subtask.id);
           if(!subtask)throw Error('原非例行工作已不存在，请刷新。');
         }
-        body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,hours,options.sourceSelectionRequired||!!subtask.selectionId);
+        body.innerHTML=maintenanceSubtaskFormHtml(flight,subtask,options.sourceSelectionRequired||!!subtask.selectionId);
       }
     }catch(error){if(isCurrent())status(`无法打开非例行表单：${error.message}`,true);}
   }
@@ -7722,11 +8210,20 @@ async function openMaintenanceDispatchDialog(ownerType, ownerId, isCurrent = () 
     selected.add(row.personId);
     selectionOrder.get(role).set(row.personId, nextOrder++);
   });
+  const persistedAssignments = (item.assignments || []).map(row => ({
+    id: row.id, personId: row.personId, role: normalizeMaintenanceRoleForMenu(row.role, availableRoles)
+  }));
+  const incompatible = ownerType === "flight" ? (item.assignments || []).filter(row => !normalizeMaintenanceRoleForMenu(row.role, availableRoles)) : [];
+  const editablePeople = new Set(people.map(person => person.id));
   state.maintenanceDispatchDraft = {
     people,
     availableRoles,
     lockedRoles,
-    persistedKeys: new Set((item.assignments || []).map(row => `${row.role}\u0000${row.personId}`)),
+    persistedAssignments,
+    incompatible,
+    originalEditableAssignments: persistedAssignments.filter(row =>
+      selections.get(row.role)?.has(row.personId) && !lockedRoles.has(row.role) && editablePeople.has(row.personId)
+    ),
     selections,
     selectionOrder,
     nextOrder,
@@ -7742,9 +8239,9 @@ async function openMaintenanceDispatchDialog(ownerType, ownerId, isCurrent = () 
       <input id="maintDispatchOwnerType" type="hidden" value="${escapeHtml(ownerType)}">
       <input id="maintDispatchOwnerId" type="hidden" value="${escapeHtml(ownerId)}">
       <input id="maintDispatchExpectedUpdatedAt" type="hidden" value="${escapeHtml(flight.updatedAt || "")}">
+      ${incompatible.length ? `<div class="status-line error" role="alert">以下派工不适用于${escapeHtml(opportunity)}：${incompatible.map(row => escapeHtml(row.role + " · " + row.userName)).join("、")}
+        ${maintenanceReportTypeSubmitted(flight,"routine") ? "请按报工复核流程处理。" : '<label><input type="checkbox" id="maintRemoveIncompatible"> 保存时取消不适用派工</label>'}</div>` : ""}
       <div id="maintenanceDispatchConflict" class="status-line error" hidden>航班已被其他人更新。<button class="link-btn" type="button" data-maint-dispatch-refresh>刷新最新派工</button></div>
-      <p class="status-line">勾选用于新增关联；取消勾选不会删除已保存派工。删除请使用下方独立操作，已提报类别请到复核调整。</p>
-      <div aria-label="已保存派工关联">${(item.assignments || []).map(row => `<div class="maintenance-person-row"><span>${escapeHtml(row.userName || row.name || row.personId)} · ${escapeHtml(row.role)}</span><button class="link-btn" type="button" data-maint-assignment-remove="${escapeHtml(row.id)}" ${lockedRoles.has(row.role) ? "disabled" : ""}>预览删除</button></div>`).join("") || '<span class="muted">暂无已保存关联</span>'}</div>
       <div id="maintenanceRoleGroups" class="maintenance-role-groups ${ownerType === "subtask" ? "subtask-role-groups" : ""}"></div>
       <div class="maintenance-picker-tools"><select id="maintDispatchTeam" aria-label="人员分类">${categoryOptions}</select><input id="maintDispatchSearch" class="search" type="search" placeholder="姓名 / 工号" aria-label="搜索姓名或工号" autocomplete="off"><span id="maintDispatchSelectedCount" class="maintenance-selected-count">已选 0 人</span></div>
       <div id="maintenancePeoplePicker" class="maintenance-people-picker"></div>
@@ -7922,8 +8419,7 @@ function renderMaintenanceDispatchPicker() {
   picker.innerHTML = [...selected.map(person => maintenanceDispatchPersonRow(person, true)), ...candidates.map(person => maintenanceDispatchPersonRow(person, false))].join("") || `<div class="status-line">${draft.people.length ? "没有匹配人员。" : "当前维修数据范围内没有可派工人员，请管理员检查维修数据范围及人员组织配置。"}</div>`;
   const count = $("#maintDispatchSelectedCount");
   const selectedPairs = draft.availableRoles.flatMap(role => [...(draft.selections.get(role) || [])].map(personId => ({ role, personId })));
-  const added = selectedPairs.filter(row => !draft.persistedKeys?.has(`${row.role}\u0000${row.personId}`)).length;
-  if (count) count.textContent = `已选 ${new Set(selectedPairs.map(row => row.personId)).size} 人 · ${new Set(selectedPairs.map(row => row.role)).size} 工种 · 待新增 ${added} 关联`;
+  if (count) count.textContent = `已选 ${new Set(selectedPairs.map(row => row.personId)).size} 人 · ${new Set(selectedPairs.map(row => row.role)).size} 工种`;
   maintenancePickerIndeterminate(picker, draft);
   renderMaintenanceDispatchRoleGroups();
 }
@@ -7946,7 +8442,10 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     clientId,
     ownerType: "subtask",
     ownerId: "",
+    testRunPersonIds:raw.testRunPersonIds||[],testRunWorkDate:raw.testRunWorkDate||"",
     selectionId:raw.selectionId||"",
+    aircraftGroupId:raw.aircraftGroupId||"",
+    aircraftGroupName:raw.aircraftGroupName||"",
     remark:raw.remark||"",
     chapter: String(raw.chapter || raw.cardNo || ""),
     label: String(raw.title || ""),
@@ -7955,8 +8454,9 @@ function maintenanceTemporaryReportContext(raw = {}, index = 0) {
     importedUnlisted: raw.importedUnlisted === true,
     manualManaged:raw.manualManaged===true||raw.sourceKind==='MANUAL',sourceKind:raw.sourceKind||'',
     standardSnapshot: raw.standardSnapshot || null,
+    allocationRole:raw.allocationRole??raw.standardSnapshot?.allocationRole??null,
     reportExplanation: String(raw.reportExplanation || raw.content || ""),
-    roles: maintenanceSubtaskRoles(raw.category),
+    roles: maintenanceSubtaskRoles(raw.category,raw.allocationRole??raw.standardSnapshot?.allocationRole),
     entries: Array.isArray(raw.entries) ? raw.entries : [],
     standardHours: raw.standardHours ?? "",
     temporary: true
@@ -7982,15 +8482,28 @@ function initializeMaintenanceWorkSelections(contexts) {
   return { selections, selectionOrder, nextOrder };
 }
 
+let maintenanceWorkReportRequest=0;
 async function openMaintenanceWorkReportDialog(flightId, reportType = "routine") {
   ensureMaintenanceDialogs();
-  const { report } = await maintenanceService.getReports(flightId);
-  if (!report.canSubmit) throw new Error("当前账号不是该维修机会的可报工参与人");
+  const request=++maintenanceWorkReportRequest, user=state.user, page=state.activePage, tab=state.maintenanceTab;
+  const current=()=>request===maintenanceWorkReportRequest&&user?.id===state.user?.id&&page===state.activePage&&tab===state.maintenanceTab;
+  let report;
+  try{({report}=await maintenanceService.getReports(flightId));}
+  catch(error){if(!current())return;throw error;}
+  if(!current())return;
+  if (["nonroutine","nonroutine-create"].includes(reportType)&&["待复核","已确认"].includes(report.flight?.status)){
+    await refreshMaintenance().catch(()=>{});
+    throw new Error("该维修机会已进入复核或归档；遗漏的非例行工作请由有权复核人员补录。");
+  }
+  if (!report.canSubmit || (reportType === "routine" && report.canRoutine === false)) throw new Error("当前账号不是该维修机会的可报工参与人");
   const contexts = [];
-  if (reportType === "routine" && report.routine.roles.length) {
-    const releasePersonId = report.routine.draft?.releasePersonId || report.release?.personId || "";
+  if (reportType === "routine") {
+    if ((report.routine.dispatchedEntries || []).some(row => !report.routine.roles.includes(row.role)))
+      throw new Error("派工工种与维修机会类别不匹配，请联系派工人员核对并取消不适用派工后再报工");
+    const releasePersonId = report.release?.personId || "";
     const releasePerson = (report.people || []).find(person => person.id === releasePersonId);
     const releaseEntry = releasePersonId ? [{
+      id: report.release.id,
       role: "放行",
       personId: releasePersonId,
       userName: releasePerson?.name || report.release?.userName || "",
@@ -8002,7 +8515,7 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
       ownerId: flightId,
       label: "例行",
       roles: ["放行", ...report.routine.roles.filter(role => role !== "放行")],
-      entries: [...releaseEntry, ...(report.routine.entries || []).filter(item => item.role !== "放行")],
+      entries: [...releaseEntry, ...(report.routine.locked ? report.routine.entries : report.routine.dispatchedEntries || [])],
       standardHours: 0
     });
   } else if (reportType === "finalize") {
@@ -8020,17 +8533,21 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     key: `subtask:${item.id}`,
     ownerType: "subtask",
     ownerId: item.id,
+    testRunPersonIds:item.testRunPersonIds||[],testRunWorkDate:item.testRunWorkDate||"",
     selectionId:item.selectionId||"",
+    standardScopeReviewRequired:item.standardScopeReviewRequired===true,
     remark:item.remark||"",
+    selectionDefinitionHours:item.selectedRequestedHours,
     chapter: item.chapter || "",
     label: item.title || "",
     category: item.selectionId || item.hourAssessment || report.nonroutine.sourceSelectionRequired ? item.category : subtaskCategories.includes(item.category) ? item.category : "其他",
     hourAssessment: item.hourAssessment || null,
     standardSnapshot: item.hourAssessment?.standard || item.selectionStandard || null,
     reportExplanation: item.reportExplanation || "",
-    roles: maintenanceSubtaskRoles(item.category),
+    allocationRole:item.allocationRole??item.selectionStandard?.allocationRole??item.hourAssessment?.allocationRole??item.hourAssessment?.standard?.allocationRole??null,
+    roles: maintenanceSubtaskRoles(item.category,item.allocationRole??item.selectionStandard?.allocationRole??item.hourAssessment?.allocationRole??item.hourAssessment?.standard?.allocationRole),
     entries: item.entries || [],
-    standardHours: item.hourAssessment?.syncPending ? item.hourAssessment.recognized.recognizedHours : item.hourAssessment?.pending ? item.hourAssessment.requestedHours : item.standardHours ?? item.selectedRequestedHours ?? "",
+    standardHours: item.standardHours ?? (!item.hourAssessment ? item.selectedRequestedHours : null) ?? "",
     temporary: false
   }));
   if (["nonroutine-create","nonroutine"].includes(reportType)) {
@@ -8039,11 +8556,10 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
   }
   const { selections, selectionOrder, nextOrder } = initializeMaintenanceWorkSelections(contexts);
   const isCreateNonroutine = reportType === "nonroutine-create";
-  state.maintenanceTowTransition=report.defaults?.towTransition||state.maintenanceTowTransition||null;
+  state.maintenanceTestRunAuxOnly=report.nonroutine?.testRunAuxOnly===true;
   state.maintenanceWorkReportDraft = {
     report,
     reportType,
-    towDefaultHours: Number(report.defaults?.towStandardHours) > 0 ? Number(report.defaults.towStandardHours) : 3,
     people: normalizePeople(report.people || []),
     contexts,
     selections,
@@ -8056,19 +8572,27 @@ async function openMaintenanceWorkReportDialog(flightId, reportType = "routine")
     feedback: reportType === "nonroutine" || isCreateNonroutine ? "" : report.routine.feedback || "",
     draftVersion: reportType === "routine" ? report.routine.draft?.version ?? 0 : report.nonroutine.draft?.version ?? 0,
     nonroutineRevision: report.nonroutine?.revision || "",
-    releasePersonId: reportType === "routine" ? (report.routine.draft?.releasePersonId || report.release?.personId || "") : (report.release?.personId || ""),
+    releasePersonId: report.release?.personId || "",
     releaseEditable: reportType === "routine" && Boolean(report.releaseEditable),
     lockedRelease: report.progress?.batches?.release?.entries?.[0] || report.release || null,
     deletedSubtaskIds: new Set(),
+    deletedDraftIds: new Set(),
     composing: false,
     busy: false,
     reason: "",
     message: ""
   };
+  if (nonroutineRosterDiff(state.maintenanceWorkReportDraft).length) {
+    state.maintenanceWorkReportDraft.message = "原草稿与当前派工名单不同，请核对人员后再保存或提交。";
+  }
   renderMaintenanceWorkReportDialog();
   const dialog = $("#maintenanceWorkReportDialog");
   dialog.toggleAttribute('data-maintenance-light-dismiss', ['nonroutine', 'nonroutine-create'].includes(reportType));
   dialog.showModal();
+  if (reportType === "routine") {
+    dialog.setAttribute("data-routine-report", "");
+    lockMaintenanceDataDetailBackground();
+  }
   syncMaintenanceWorkReportViewport();
   if(report.nonroutine.sourceSelectionRequired&&(
     reportType==="nonroutine-create"&&!report.nonroutine.draft?.items?.length ||
@@ -8080,26 +8604,29 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   const current=state.maintenanceWorkReportDraft;
   const parent=$('#maintenanceWorkReportDialog');
   if(current?.report.nonroutine.sourceSelectionRequired&&add){
+    if(["待复核","已确认"].includes(current.report.flight?.status)){current.message="该维修机会已进入复核或归档，请由有权复核人员补录。";renderMaintenanceWorkReportDialog();return;}
     if(current.busy||!hasRbac('maintenance.standard.view')||!hasRbac('maintenance.nonroutine.create.own'))return;
     current.busy=true;
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
-        flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,
-        focusFallback:()=>parent.querySelector('[data-maint-select-new-nonroutine]'),onRegistered(project){
+        flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.filter(item=>item.category!=="试车").map(item=>item.standardSnapshot?.id).filter(Boolean),
+        focusFallback:()=>parent.querySelector('[data-maint-select-new-nonroutine]'),onRegistered(value){
           if(!isCurrent())return false;
-          if(!current.contexts.some(item=>item.selectionId===project.selectionId)){
+          const projects=Array.isArray(value)?value:[value];
+          for(const project of projects){
+            if(current.contexts.some(item=>item.selectionId===project.selectionId))continue;
             const item=maintenanceTemporaryReportContext({clientId:project.selectionId,selectionId:project.selectionId,category:project.category,
               chapter:project.chapter,title:project.title,reportExplanation:project.workScope,standardHours:project.requestedHours,
-              standardSnapshot:project.standard,manualManaged:true},current.contexts.length);
+              standardSnapshot:project.standard,allocationRole:project.allocationRole??project.standard?.allocationRole,manualManaged:true},current.contexts.length);
             current.contexts.push(item);
             for(const role of item.roles){current.selections.set(`${item.key}|${role}`,new Set());current.selectionOrder.set(`${item.key}|${role}`,new Map());}
             current.activeContextKey=item.key;current.activeRole=item.roles[0]||'';
           }
-          current.message=project.standard?'已选用标准项目。':'已登记并选用，正式报工后进入评议。';
+          current.message=projects[0].standard?`已选用 ${projects.length} 项标准工作。尚未保存或提报。`:'已登记并选用，正式报工后进入评议。';
           renderMaintenanceWorkReportDialog();return true;
         }});
     }catch(error){current.message=error.message;}
@@ -8110,14 +8637,14 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261128-nonroutine-dialogs');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
         const result=await apiRequest(`/maintenance/flights/${encodeURIComponent(draft.report.flight.id)}/standards/match`,{method:'POST',body:{standardId:selected.id,standardVersion:selected.version}});
         if(result.status!=='MATCHED')throw new Error('该标准已失效或不适用于原维修机会机型；筛选不代表适用性审批，请核对或新增未收录申请。');
         if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
-        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category);Object.assign(context,{standardSnapshot:standard,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
+        const standard=result.standard,allowed=maintenanceSubtaskRoles(standard.category,standard.allocationRole),removed=(context.roles||[]).filter(role=>!allowed.includes(role)).reduce((sum,role)=>sum+(draft.selections.get(`${context.key}|${role}`)?.size||0),0);if(removed&&!window.confirm(`所选标准的类别会移除不适用工种中的${removed}个人员选择，是否继续？`))return false;draft.activeContextKey=context.key;setMaintenanceWorkContextCategory(context,standard.category,standard.allocationRole??"");Object.assign(context,{standardSnapshot:standard,chapter:standard.chapter,label:standard.title,reportExplanation:standard.workScope,standardHours:standard.standardHours});draft.message='已选择标准，尚未保存或正式提报。';renderMaintenanceWorkReportDialog();return true;
       },onUnlisted(){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))return false;
         if(context.sourceFingerprint&&!context.manualManaged){context.standardSnapshot=null;draft.message='继续完善当前原导入草稿；正式提报时重新匹配，仍有标准候选时须先核对选择。';renderMaintenanceWorkReportDialog();return true;}
         const empty=!context.label&&!context.chapter&&!context.reportExplanation&&!context.standardSnapshot&&!maintenanceWorkReportEntries(context).length;
@@ -8132,15 +8659,14 @@ function maintenanceWorkActiveContext() {
   return draft?.contexts.find(item => item.key === draft.activeContextKey) || null;
 }
 
-function setMaintenanceWorkContextCategory(context, category) {
+function setMaintenanceWorkContextCategory(context, category, allocationRole) {
   const draft = state.maintenanceWorkReportDraft;
-  if (!draft || !context || context.category === category) return false;
+  if (!draft || !context) return false;
+  const nextRole=category==="拖机"?(allocationRole || (allocationRole===undefined && context.category===category ? context.allocationRole : null) || "主做"):null;
+  if (context.category === category && context.allocationRole === nextRole) return false;
   context.category = category;
-  if (category === "拖机") {
-    context.chapter = "09";
-    if(!context.sourceFingerprint&&!context.manualManaged)context.standardHours = draft.towDefaultHours;
-  }
-  const roles = maintenanceSubtaskRoles(category);
+  context.allocationRole=nextRole;
+  const roles = maintenanceSubtaskRoles(category,context.allocationRole);
   for (const role of context.roles || []) {
     if (roles.includes(role)) continue;
     draft.selections.delete(`${context.key}|${role}`);
@@ -8181,8 +8707,8 @@ function maintenanceWorkRoleEditable(role = state.maintenanceWorkReportDraft?.ac
   const draft = state.maintenanceWorkReportDraft;
   if (!draft) return false;
   if (draft.reportType === "finalize" && role === "放行") return false;
-  if (draft.reportType === "routine" && draft.report.routine?.roleStatuses?.[role] === "已提报") return false;
   if (draft.reportType === "routine" && role === "放行") return draft.releaseEditable;
+  if (draft.reportType === "routine" && (draft.report.routine.locked || draft.report.routine?.roleStatuses?.[role] === "已提报")) return false;
   return true;
 }
 
@@ -8224,6 +8750,22 @@ function refreshMaintenanceWorkReportPicker() {
   if (maintenanceWorkUsesPicker(state.maintenanceWorkReportDraft)) maintenancePickerIndeterminate(picker, state.maintenanceWorkReportDraft, true);
 }
 
+function testRunInputHtml(item,people,fallbackDate,attr,disabled=false){
+  const ids=item.testRunPersonIds||[],date=item.testRunWorkDate||fallbackDate||'';
+  const lock=disabled?'disabled':'';
+  const pick=(index,label)=>`<label>${label}<select ${attr(index)} ${lock}><option value="">${index===0?'请选择':'可不选'}</option>${people.map(p=>`<option value="${escapeHtml(p.id)}" ${ids[index]===p.id?'selected':''}>${escapeHtml((p.name||p.userName||'')+((p.employeeNo||p.team)?' · '+(p.employeeNo||p.team):''))}</option>`).join('')}</select></label>`;
+  return `<fieldset class="maintenance-temporary-fields"><legend>试车架次（独立，不计工时）</legend><label>实际作业日期<input type="date" ${attr('date')} ${lock} value="${escapeHtml(date)}"></label>${pick(0,'试车人 1')}${pick(1,'试车人 2（可选）')}<p class="status-line">每条确认记录独立计 1 架次；两人各 0.5。辅助人员在下方工时分区填写。</p></fieldset>`;
+}
+function changeTestRunInput(item,slot,value){
+  if(!item)return;if(slot==='date'){item.testRunWorkDate=value;return;}
+  item.testRunPersonIds=[...(item.testRunPersonIds||[])];
+  item.testRunPersonIds[Number(slot)]=value;
+}
+document.addEventListener('change',event=>{
+ const target=event.target;
+ if(target?.matches?.('[data-maint-test-run]'))changeTestRunInput(maintenanceWorkActiveContext(),target.dataset.maintTestRun,target.value);
+ if(target?.matches?.('[data-maint-review-test-run]'))changeTestRunInput(state.maintenanceReviewDraft?.newSubtasks.find(item=>item.ownerId===target.dataset.maintReviewNewId),target.dataset.maintReviewTestRun,target.value);
+});
 function renderMaintenanceWorkReportDialog() {
   const draft = state.maintenanceWorkReportDraft;
   const body = $("#maintenanceWorkReportDialogBody");
@@ -8235,7 +8777,7 @@ function renderMaintenanceWorkReportDialog() {
   const isCreateNonroutine = draft.reportType === "nonroutine-create";
   const importedSubmissionPending = draft.contexts.some(item=>item.sourceFingerprint&&item.sourceKind!=='MANUAL')&&draft.report.nonroutine.importedDraftSubmissionReady!==true || draft.contexts.some(item=>item.manualManaged)&&draft.report.nonroutine.manualDraftSubmissionReady!==true;
   const lockedStandard = Boolean(context?.standardSnapshot || context?.selectionId || draft.report.nonroutine.sourceSelectionRequired);
-  const availableCategories = lockedStandard ? [context?.category||""] : context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...subtaskCategories, "三方附加", "试车", "人工除冰", "联合除冰"] : maintenanceLegacyCategories(context?.temporary?'':context?.category);
+  const availableCategories = lockedStandard ? [context?.category||""] : context?.sourceFingerprint || context?.manualManaged || context?.hourAssessment ? [...new Set([...activeNonroutineCategories,context?.category].filter(Boolean))] : maintenanceLegacyCategories(context?.temporary?"":context?.category);
 
   const title = importedSubmissionPending ? "非例行草稿" : draft.reportType === "routine" ? "例行报工" : draft.reportType === "nonroutine" ? "非例行报工" : isCreateNonroutine ? "新增非例行并报工" : "报工确认";
   const showContextTabs = draft.contexts.length > 1 || isCreateNonroutine || draft.reportType === "nonroutine";
@@ -8246,37 +8788,51 @@ function renderMaintenanceWorkReportDialog() {
     return `<div class="maintenance-report-context-wrap"><button type="button" class="maintenance-report-context ${item.key === draft.activeContextKey ? "active" : ""}" data-maint-work-context="${escapeHtml(item.key)}"><strong>${escapeHtml(createLabel)}</strong>${!isCreateNonroutine && item.ownerType === "subtask" ? `<small>${item.standardHours!==null&&item.standardHours!==undefined&&item.standardHours!=='' ? `${escapeHtml(item.standardHours)}h` : "未填写工时"}</small>` : ""}</button>${removable ? `<button class="maintenance-report-context-delete" type="button" ${deleteAttribute} title="删除当前单项" aria-label="删除${escapeHtml(createLabel)}">×</button>` : ""}</div>`;
   }).join("")}</div>` : "";
   const activeFeedback = context?.ownerType === "subtask"
-    ? lockedStandard ? `<label class="maintenance-work-feedback">工作范围<textarea rows="2" data-maint-temp-field="reportExplanation" readonly>${escapeHtml(context.reportExplanation||"")}</textarea></label><label>本次作业备注<textarea rows="2" maxlength="1000" data-maint-temp-field="remark">${escapeHtml(context.remark||"")}</textarea></label>`
-    : `<label class="maintenance-work-feedback">非例行报工说明<textarea rows="2" data-maint-temp-field="reportExplanation" ${context.standardSnapshot ? "readonly" : ""} placeholder="填写本项非例行报工说明（可选）">${escapeHtml(context.reportExplanation || "")}</textarea></label>`
+    ? lockedStandard ? `<label class="maintenance-work-feedback">工作描述<textarea rows="2" data-maint-temp-field="reportExplanation" readonly>${escapeHtml(context.reportExplanation||"")}</textarea></label>`
+    : `<label class="maintenance-work-feedback">${isCreateNonroutine ? "工作描述" : "非例行报工说明"}<textarea rows="${isCreateNonroutine ? 4 : 2}" data-maint-temp-field="reportExplanation" ${context.standardSnapshot ? "readonly" : ""} placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。">${escapeHtml(context.reportExplanation || "")}</textarea></label>`
     : ["routine", "finalize"].includes(draft.reportType)
-      ? `<label class="maintenance-work-feedback">例行报工说明<textarea id="maintWorkReportFeedback" rows="2" placeholder="填写例行反馈说明（可选）">${escapeHtml(draft.feedback)}</textarea></label>`
+      ? `<label class="maintenance-work-feedback">例行报工说明<textarea id="maintWorkReportFeedback" rows="2" ${draft.reportType === "routine" && draft.report.routine.locked ? "readonly" : ""} placeholder="填写例行反馈说明（可选）">${escapeHtml(draft.feedback)}</textarea></label>`
       : "";
+  let temporaryFields = "";
+  if (context?.ownerType === "subtask") {
+    const chapterField = `<label class="maintenance-temp-chapter">${isCreateNonroutine ? "ATA章节" : "章节"}<input data-maint-temp-field="chapter" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.chapter || "")}" placeholder="${isCreateNonroutine ? "请输入ATA章节" : "填写章节"}"></label>`;
+    const categoryField = `<label class="maintenance-temp-category">${isCreateNonroutine ? "工作类别" : "类别"}<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, lockedStandard || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>`;
+    const allocationField=context.category==="拖机"?`<label class="maintenance-temp-allocation">分配工种<input readonly value="${escapeHtml(context.allocationRole||"主做")}"></label>`:"";
+    const hoursField = `<label class="maintenance-temp-hours">${isCreateNonroutine ? "提报工时（小时）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="${isCreateNonroutine ? "请输入提报工时" : "小时"}"></label>`;
+    const titleField = `<label class="maintenance-temp-title">${isCreateNonroutine ? "工作标题" : "标题"}<input data-maint-temp-field="title" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.label)}" placeholder="${isCreateNonroutine ? "请输入工作标题" : "填写标题"}"></label>`;
+    temporaryFields = isCreateNonroutine
+      ? `<div class="maintenance-temporary-fields nr-report-fields">${categoryField}${allocationField}${chapterField}${titleField}${activeFeedback}${hoursField}</div>`
+      : `<div class="maintenance-temporary-fields">${chapterField}${categoryField}${allocationField}${hoursField}${titleField}</div>`;
+  }
   const lockedRelease = draft.reportType === "finalize" && draft.lockedRelease
     ? `<div class="maintenance-locked-release"><strong>放行（已锁定）</strong><span>${escapeHtml(draft.lockedRelease.userName || "-")} · ${escapeHtml(draft.lockedRelease.team || "未设置")}</span></div>`
     : "";
+  const routineChanges = draft.reportType === "routine" ? maintenanceRoutineAssignmentChanges() : null;
+  const nrChanged = nonroutineRosterDiff(draft).length > 0;
+  const rosterChanged = routineChanges && (routineChanges.added.length || routineChanges.removedAssignmentIds.length);
   body.innerHTML = `<div class="dialog-head maintenance-dispatch-head"><h2>${title} <small>${escapeHtml(maintenanceDisplayFlightNo(flight))} · ${escapeHtml(flight.aircraftNo)} · ${escapeHtml(flight.aircraftType || "-")} · ${escapeHtml(flight.opportunity)}</small></h2><button class="icon-btn" data-close="maintenanceWorkReportDialog" type="button">×</button></div>
     <form id="maintenanceWorkReportForm" class="entry-grid ${context?.sourceFingerprint || context?.manualManaged ? "maintenance-imported-draft" : ""}">
-      ${draft.reportType === 'routine' && flight.routineHoursRule ? `<p class="status-line">${flight.routineHoursRule.baseHours > 0 ? `${escapeHtml(flight.routineHoursRule.groupName)} · 总标准工时 ${escapeHtml(flight.routineHoursRule.baseHours)} 小时 · 规则版本 ${escapeHtml(flight.routineHoursRule.version)}` : '此机型／维修机会未配置标准工时，可保存草稿，请联系管理员配置后再提交。'}</p>` : ''}
-      ${draft.reportType === "routine" ? '<p class="status-line">暂存仅保存本次报工的人员和放行选择，不修改正式派工。</p>' : ""}
+      ${draft.reportType === "routine" && flight.routineHoursRule && !(flight.routineHoursRule.baseHours > 0) ? '<p class="status-line">此机型／维修机会未配置标准工时，可保存草稿，请联系管理员配置后再提交。</p>' : ""}
+      ${draft.reportType === "routine" && draft.report.routine.legacyRosterDiffers ? '<p class="status-line" role="status">旧草稿人员与正式名单不同，已按正式名单显示，请重新核对。</p>' : ""}
       ${contextTabs}
-      ${draft.report.nonroutine.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&hasRbac("maintenance.nonroutine.create.own")&&hasRbac("maintenance.standard.view")?`<button class="btn secondary" type="button" data-maint-select-new-nonroutine ${draft.busy?'disabled':''}>从非例行数据库选择</button>`:''}
+      ${draft.report.nonroutine.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&hasRbac("maintenance.nonroutine.create.own")&&hasRbac("maintenance.standard.view")?`<button class="btn secondary" type="button" data-maint-select-new-nonroutine ${draft.busy?'disabled':''}>从已评议数据库选择</button>`:''}
       ${!draft.report.nonroutine.sourceSelectionRequired&&["nonroutine", "finalize", "nonroutine-create"].includes(draft.reportType) && !(draft.reportType==='finalize'&&draft.report.nonroutine.manualDraftSubmissionReady) && hasRbac("maintenance.nonroutine.create.own") ? `<button class="btn secondary maintenance-add-temp-report" type="button" data-maint-add-temp-nonroutine>${isCreateNonroutine ? "新增" : "增加临时非例行"}</button>` : ""}
+      ${context?.standardScopeReviewRequired?'<p role="status">新版标准的适用范围已变化，请人工核对原报工及新版范围。</p>':''}
+      ${context?.aircraftGroupName&&context.selectionId?`<p>提报机型组 ${escapeHtml(context.aircraftGroupName)}</p>`:''}
+      ${context?.temporary&&!context?.selectionId&&!context?.standardSnapshot&&draft.report.nonroutine.aircraftGroups?`<label>适用机型组<select data-maint-temp-field="aircraftGroupId" required><option value="">请选择机型组</option>${draft.report.nonroutine.aircraftGroups.map(group=>`<option value="${escapeHtml(group.id)}" ${group.id===context.aircraftGroupId?'selected':''}>${escapeHtml(group.name)}</option>`).join('')}</select></label>${draft.report.nonroutine.aircraftGroups.length===0?'<p>没有可用机型组，请联系维护人员。</p>':context.aircraftGroupId&&draft.report.nonroutine.suggestedAircraftGroupId&&context.aircraftGroupId!==draft.report.nonroutine.suggestedAircraftGroupId?'<p>所选组与当前机会识别组不同，请评议时核对。</p>':''}`:''}
       ${context?.sourceFingerprint && !context?.manualManaged ? `<p class="status-line">${!context.standardSnapshot ? "未收录 · Excel预录入 · 草稿" : `已收录 · Excel预录入 · 标准V${escapeHtml(context.standardSnapshot?.version || "")}`}${importedSubmissionPending ? " · 可保存或删除，正式报工功能尚未开放" : ""}</p>` : ""}
-      ${context?.hourAssessment?.pending ? `<p class="status-line">${context.hourAssessment.syncPending ? `已认定 ${escapeHtml(context.hourAssessment.recognized.recognizedHours)} 小时 · 待结算，尚未入账${context.hourAssessment.settlementReason?` · ${escapeHtml(context.hourAssessment.settlementReason)}`:''}` : `待评议 · 申请总工时 ${escapeHtml(context.hourAssessment.requestedHours)} 小时，仅供参考，尚未计入有效工时`}${context.hourAssessment.estimateUnavailable ? " · 暂无法估算个人工时" : ""}</p>` : ""}
+      ${context?.hourAssessment?.reviewPending ? '<p class="status-line">待评议</p>' : ""}
       ${context?.sourceFingerprint&&!context.manualManaged?`<button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.importedDraftSubmissionReady?'disabled':''}>选标准 / 继续完善当前草稿</button>`:''}
       ${context?.manualManaged&&!context.selectionId&&!draft.report.nonroutine.sourceSelectionRequired?`<p class="status-line">${context.standardSnapshot?`已收录 · 手工草稿 · 标准V${escapeHtml(context.standardSnapshot.version)}`:'未收录 · 手工草稿 · 正式提报后才启动评议，保存不入账。'}</p><button class="btn secondary" type="button" data-maint-work-standard ${draft.busy||!hasRbac('maintenance.standard.view')||!draft.report.nonroutine.manualDraftSubmissionReady?'disabled':''}>选标准 / 新增未收录工作</button>`:''}
-      ${context?.ownerType === "subtask" ? `<div class="maintenance-temporary-fields">
-        <label class="maintenance-temp-chapter">章节<input data-maint-temp-field="chapter" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.chapter || "")}" placeholder="填写章节"></label>
-        <label class="maintenance-temp-category">类别<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, lockedStandard || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>
-        <label class="maintenance-temp-hours">${context.hourAssessment?.syncPending ? "认定工时（待同步）" : context.hourAssessment?.pending || (context.manualManaged||context.selectionId&&!context.hourAssessment)&&!context.standardSnapshot ? "申请工时（仅参考）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="小时"></label>
-        <label class="maintenance-temp-title">标题<input data-maint-temp-field="title" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.label)}" placeholder="填写标题"></label>
-      </div>` : ""}
+      ${temporaryFields}
+      ${context?.ownerType==='subtask'&&context.category==='试车'&&(draft.report.nonroutine.testRunSortiesEnabled||context.testRunPersonIds?.length)?testRunInputHtml(context,draft.people,draft.report.flight.date,(slot)=>'data-maint-test-run="'+slot+'"',draft.reportType==='finalize'):''}
+      ${draft.report.dispatchDraftReviewTypes?.includes(draft.reportType === "routine" ? "routine" : "nonroutine") ? '<p class="status-line" role="status">派工人员已调整，请核对当前报工草稿中的作业人员。</p>' : ""}
       ${lockedRelease}
       <div class="maintenance-work-role-groups">${maintenanceWorkReportRoleGroups() || '<div class="status-line">当前没有需要选择人员的工种。</div>'}</div>
       ${context ? `<div class="maintenance-picker-tools"><select id="maintWorkReportTeam" aria-label="人员分类">${categoryOptions}</select><span class="maintenance-selected-count">已选 ${total} 人次</span><input id="maintWorkReportSearch" class="search" type="search" value="${escapeHtml(draft.search)}" placeholder="姓名 / 工号" aria-label="搜索姓名或工号" autocomplete="off"></div><div id="maintenanceWorkReportPicker" class="maintenance-people-picker">${renderMaintenanceWorkReportPicker()}</div>` : ""}
-      ${activeFeedback}
-      <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
-<div class="form-actions maintenance-work-report-actions">${isCreateNonroutine && Number(draft.draftVersion || 0) > 0 && hasRbac("maintenance.nonroutine.delete.own") ? `<button class="btn danger secondary" type="button" data-maint-work-delete-draft ${draft.busy ? "disabled" : ""}>删除草稿</button>` : ""}<button class="btn secondary" type="button" data-close="maintenanceWorkReportDialog">取消</button>${isCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-work-save-draft ${draft.busy ? "disabled" : ""}>${draft.contexts.some(item => item.sourceFingerprint||item.selectionId) ? "保存草稿" : "保存"}</button>` : draft.reportType === "routine" ? `<button class="btn secondary" type="button" data-maint-work-save-routine ${draft.busy ? "disabled" : ""}>暂存</button>` : draft.reportType === "nonroutine" ? `<button class="btn secondary" type="button" data-maint-work-save-nonroutine ${draft.busy ? "disabled" : ""}>保存</button>` : draft.reportType === "finalize" ? `<button class="btn secondary" type="button" data-maint-work-save-confirmation ${draft.busy ? "disabled" : ""}>保存</button>` : ""}<button class="btn" type="button" data-maint-work-submit ${draft.busy || importedSubmissionPending ? "disabled" : ""}>${importedSubmissionPending ? "正式报工（待开放）" : draft.reportType === "finalize" ? "确认并提交复核" : draft.reportType === "routine" ? "提交" : "提交并锁定"}</button></div>
+      ${isCreateNonroutine && context?.ownerType === "subtask" ? "" : activeFeedback}
+      <div class="maintenance-review-message ${draft.message ? "show" : ""}" role="status" aria-live="polite">${escapeHtml(draft.message)}</div>
+<div class="form-actions maintenance-work-report-actions">${isCreateNonroutine && Number(draft.draftVersion || 0) > 0 && hasRbac("maintenance.nonroutine.delete.own") ? `<button class="btn danger secondary" type="button" data-maint-work-delete-draft ${draft.busy ? "disabled" : ""}>删除草稿</button>` : ""}<button class="btn secondary" type="button" data-close="maintenanceWorkReportDialog">取消</button>${isCreateNonroutine ? `<button class="btn secondary" type="button" data-maint-work-save-draft ${draft.busy ? "disabled" : ""}>${nrChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "routine" ? `<button class="btn secondary" type="button" data-maint-work-save-routine ${draft.busy || (draft.report.routine.locked && !rosterChanged) ? "disabled" : ""}>${rosterChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "nonroutine" ? `<button class="btn secondary" type="button" data-maint-work-save-nonroutine ${draft.busy ? "disabled" : ""}>${nrChanged ? "保存并更新人员" : "暂存"}</button>` : draft.reportType === "finalize" ? `<button class="btn secondary" type="button" data-maint-work-save-confirmation ${draft.busy ? "disabled" : ""}>保存</button>` : ""}<button class="btn" type="button" data-maint-work-submit ${draft.busy || importedSubmissionPending || (draft.reportType === "routine" && draft.report.routine.locked) ? "disabled" : ""}>${importedSubmissionPending ? "正式报工（待开放）" : draft.reportType === "finalize" ? "确认并提交复核" : draft.reportType === "routine" ? "提交" : "提交并锁定"}</button></div>
     </form>`;
   if (maintenanceWorkUsesPicker(draft)) {
     maintenancePickerIndeterminate($("#maintenanceWorkReportPicker"), draft, true);
@@ -8288,6 +8844,36 @@ function maintenanceWorkReportEntries(context = maintenanceWorkActiveContext(), 
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || !context) return [];
   return context.roles.filter(role => includeRelease || role !== "放行").flatMap(role => [...(draft.selections.get(`${context.key}|${role}`) || [])].map(personId => ({ role, personId })));
+}
+
+function maintenanceRoutineAssignmentChanges() {
+  const draft = state.maintenanceWorkReportDraft;
+  const context = draft.contexts.find(item => item.ownerType === "flight");
+  if (!context) return { added:[], removedAssignmentIds:[] };
+  const chosen = maintenanceWorkReportEntries(context, {includeRelease:true});
+  const original = context.entries;
+  const matches = (a,b) => a.role === b.role && a.personId === b.personId;
+  return {
+    added: chosen.filter(row => !original.some(item => matches(row, item))),
+    removedAssignmentIds: original.filter(row => !chosen.some(item => matches(row, item))).map(row => row.id)
+  };
+}
+
+function confirmMaintenanceRoutineAssignments(changes, submit) {
+  const draft = state.maintenanceWorkReportDraft;
+  if (!maintenanceWorkReleaseUserId()) {
+    draft.message = "放行必须且只能选择一人。";
+    renderMaintenanceWorkReportDialog();
+    return false;
+  }
+  const names = new Map(draft.people.map(person => [person.id, person.name]));
+  const removed = draft.contexts[0].entries.filter(row => changes.removedAssignmentIds.includes(row.id));
+  const lines = [
+    ...removed.map(row => `${row.role} · 移除 ${row.userName || names.get(row.personId) || row.personId}`),
+    ...changes.added.map(row => `${row.role} · 新增 ${names.get(row.personId) || row.personId}`)
+  ];
+  if (!lines.length) return !submit || window.confirm("确认例行报工人员填写完整。");
+  return window.confirm([`确认更新正式人员名单${submit ? "并提交例行报工" : ""}？`, ...lines].join("\n"));
 }
 
 function maintenanceWorkReleaseUserId() {
@@ -8302,25 +8888,89 @@ function maintenanceNonroutinePayload({ preserveIncomplete = false } = {}) {
     id: context.temporary ? "" : context.ownerId,
     clientId: context.clientId || "",
     temporary: !!context.temporary,
-    ...(context.selectionId?{selectionId:context.selectionId,remark:context.remark||""}:draft.report.nonroutine.sourceSelectionRequired?{remark:context.remark||""}:{}),
+    ...(context.selectionId?{selectionId:context.selectionId}:{}),
+    ...(context.aircraftGroupId&&!context.selectionId&&!context.standardSnapshot?{aircraftGroupId:context.aircraftGroupId}:{}),
     ...((!context.selectionId&&(context.manualManaged||context.sourceFingerprint))?{manualManaged:context.manualManaged===true,standardId:context.standardSnapshot?.id||'',standardVersion:context.standardSnapshot?.version??null}:{}),
     chapter: context.chapter || "",
     title: context.label,
     category: context.selectionId || draft.report.nonroutine.sourceSelectionRequired || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他",
-    standardHours: preserveIncomplete ? context.standardHours : Number(context.standardHours || 0),
+    standardHours: context.selectionId && !context.hourAssessment
+      ? (context.temporary ? (context.standardHours === '' ? null : context.standardHours) : context.selectionDefinitionHours ?? null)
+      : preserveIncomplete ? context.standardHours : context.standardHours === '' ? null : Number(context.standardHours),
     reportExplanation: context.reportExplanation || "",
+    ...(context.category==="拖机"&&context.allocationRole?{allocationRole:context.allocationRole}:{}),
+    remark: context.remark || "",
+    ...(context.category==='试车'&&(draft.report.nonroutine.testRunSortiesEnabled||context.testRunPersonIds?.length)?{testRunPersonIds:(context.testRunPersonIds||[]).filter(Boolean),testRunWorkDate:context.testRunWorkDate||draft.report.flight.date}:{}),
     entries: maintenanceWorkReportEntries(context)
   }));
+}
+
+function nonroutineRosterDiff(draft) {
+  if (!["nonroutine","nonroutine-create"].includes(draft.reportType)) return [];
+  const names = new Map(draft.people.map(person=>[person.id,person.name]));
+  const lines = [];
+  for (const context of draft.contexts) {
+    const item = context.temporary
+      ? draft.report.nonroutine.draft?.items?.find(row=>row.clientId===context.clientId)
+      : draft.report.nonroutine.items.find(row=>row.id===context.ownerId);
+    const before = item?.dispatchedEntries || item?.entries || [];
+    const after = maintenanceWorkReportEntries(context);
+    const changes = (a,b,verb) => a.filter(row=>!b.some(other=>other.role===row.role && other.personId===row.personId))
+      .map(row=>verb+" "+row.role+" · "+(row.userName || names.get(row.personId) || "人员待核对"));
+    const delta = [...changes(before,after,"移除"),...changes(after,before,"新增")];
+    if (delta.length) lines.push([context.label || "未命名工作",...delta].join("\n"));
+  }
+  return lines;
+}
+
+function confirmNonroutineRoster(draft,submit=false) {
+  const changes = nonroutineRosterDiff(draft);
+  return !changes.length || window.confirm([
+    submit ? "确认更新人员并提交整批非例行报工？" : "确认更新非例行人员？",
+    ...changes, "保存后将同步更新相关人员的执行任务。"
+  ].join("\n\n"));
+}
+
+function nonroutineRosterRequest(draft) {
+  return {syncRoster:true,revision:draft.nonroutineRevision,deletedDraftIds:[...draft.deletedDraftIds],
+    deletedSubtaskIds:[...draft.deletedSubtaskIds]};
+}
+
+function showMaintenanceWorkNotice(message) {
+  const panel=$("#maintenancePanel");
+  if(!panel)return;
+  let notice=$("#maintenanceWorkNotice");
+  if(!notice){
+    notice=document.createElement("p");
+    notice.id="maintenanceWorkNotice";
+    notice.className="status-line maintenance-work-notice";
+    notice.setAttribute("role","status");
+    notice.setAttribute("aria-live","polite");
+    notice.setAttribute("aria-atomic","true");
+    panel.before(notice);
+  }
+  notice.textContent=message;
 }
 
 async function saveMaintenanceNonroutineDraft() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.reportType !== "nonroutine-create" || draft.busy) return;
+  if (!confirmNonroutineRoster(draft)) return;
   draft.busy = true;
-  draft.message = "正在保存共享草稿...";
+  draft.message = "正在保存共享草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
-    const result=draft.report.nonroutine.manualDraftSubmissionReady&&draft.contexts.some(context=>!context.temporary&&context.ownerType==='subtask')?await maintenanceService.submitReport(draft.report.flight.id,'nonroutine',{mode:'save',items:maintenanceNonroutinePayload({preserveIncomplete:true}),draftVersion:draft.draftVersion,revision:draft.nonroutineRevision}):await maintenanceService.saveNonroutineDraft(draft.report.flight.id,{items:maintenanceNonroutinePayload({preserveIncomplete:true}).filter(item=>item.temporary),version:draft.draftVersion});
+    const items = maintenanceNonroutinePayload({preserveIncomplete:true});
+    const changes = nonroutineRosterRequest(draft);
+    const mixed = draft.report.nonroutine.manualDraftSubmissionReady && items.some(item=>!item.temporary);
+    const result = mixed
+      ? await maintenanceService.submitReport(draft.report.flight.id,"nonroutine",{
+          mode:"save",...changes,items,draftVersion:draft.draftVersion
+        })
+      : await maintenanceService.saveNonroutineDraft(draft.report.flight.id,{
+          ...changes,items:items.filter(item=>item.temporary),version:draft.draftVersion
+        });
+    showMaintenanceWorkNotice(result.needsRoutineDispatch?"草稿已保存。人员已更新，请联系管理端补派例行报工人员。":"共享草稿已保存，尚未正式提报。");
     draft.draftVersion = result.draft?.version ?? draft.draftVersion;
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
@@ -8353,16 +9003,20 @@ async function saveMaintenanceRoutineDraft() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.reportType !== "routine" || draft.busy) return;
   draft.feedback = $("#maintWorkReportFeedback")?.value ?? draft.feedback ?? "";
+  const assignmentChanges = maintenanceRoutineAssignmentChanges();
+  if (!confirmMaintenanceRoutineAssignments(assignmentChanges, false)) return;
   draft.busy = true;
-  draft.message = "正在保存例行草稿...";
+  draft.message = "正在保存例行草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
     await maintenanceService.saveRoutineDraft(draft.report.flight.id, {
-      entries: maintenanceWorkReportEntries(),
+      assignmentChanges,
+      expectedUpdatedAt:draft.report.flight.updatedAt,
+      reportRevision: draft.report.routine.reportRevision,
       feedback: draft.feedback,
-      releasePersonId: maintenanceWorkReleaseUserId() || draft.releasePersonId,
       version: draft.draftVersion
     });
+    showMaintenanceWorkNotice("例行草稿已保存，尚未正式提报。");
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -8375,17 +9029,18 @@ async function saveMaintenanceRoutineDraft() {
 async function saveMaintenanceNonroutineReport() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.reportType !== "nonroutine" || draft.busy) return;
+  if (!confirmNonroutineRoster(draft)) return;
   draft.busy = true;
-  draft.message = "正在保存非例行工作和报工草稿...";
+  draft.message = "正在保存非例行草稿，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
-    await maintenanceService.submitReport(draft.report.flight.id, "nonroutine", {
+    const result = await maintenanceService.submitReport(draft.report.flight.id, "nonroutine", {
       mode: "save",
+      ...nonroutineRosterRequest(draft),
       items: maintenanceNonroutinePayload({ preserveIncomplete: true }),
-      deletedSubtaskIds: [...draft.deletedSubtaskIds],
-      draftVersion:draft.draftVersion,
-      revision: draft.nonroutineRevision
+      draftVersion:draft.draftVersion
     });
+    showMaintenanceWorkNotice(result.needsRoutineDispatch?"草稿已保存。人员已更新，请联系管理端补派例行报工人员。":"非例行草稿已保存，尚未正式提报。");
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -8399,30 +9054,37 @@ async function submitMaintenanceWorkReport() {
   const draft = state.maintenanceWorkReportDraft;
   if (!draft || draft.busy) return;
   if(draft.report.nonroutine?.sourceSelectionRequired&&["nonroutine","nonroutine-create"].includes(draft.reportType)&&!draft.contexts.length){
-    draft.message="请先从非例行数据库选择项目。";renderMaintenanceWorkReportDialog();return;
+    draft.message="请先选择已评议标准或新增未收录工作。";renderMaintenanceWorkReportDialog();return;
   }
-  if (draft.reportType === "routine" && !window.confirm("确认例行报工人员填写完整。")) return;
   draft.feedback = $("#maintWorkReportFeedback")?.value ?? draft.feedback ?? "";
+  const assignmentChanges = draft.reportType === "routine" ? maintenanceRoutineAssignmentChanges() : null;
+  if (["nonroutine","nonroutine-create"].includes(draft.reportType) && !confirmNonroutineRoster(draft,true)) return;
+  if (assignmentChanges && !confirmMaintenanceRoutineAssignments(assignmentChanges, true)) return;
   draft.releasePersonId = maintenanceWorkReleaseUserId() || draft.releasePersonId;
   draft.busy = true;
-  draft.message = draft.reportType === "finalize" ? "正在校验并提交待复核数据..." : "正在提交并锁定报工...";
+  draft.message = draft.reportType === "finalize" ? "正在提交复核，请勿重复点击。" : "正在提交报工，请勿重复点击。";
   renderMaintenanceWorkReportDialog();
   try {
+    let notice="例行已提报。";
     if (draft.reportType === "routine") await maintenanceService.submitReport(draft.report.flight.id, "routine", {
-      entries: maintenanceWorkReportEntries(),
+      assignmentChanges,
       feedback: draft.feedback,
-      releasePersonId: draft.releasePersonId,
       version: draft.report.progress?.batches?.routine?.version ?? null,
       draftVersion: draft.draftVersion
     });
-    else if (["nonroutine", "nonroutine-create"].includes(draft.reportType)) await maintenanceService.submitReport(draft.report.flight.id, "nonroutine", {
-      mode: "submit",
-      items: maintenanceNonroutinePayload(),
-      version: draft.report.progress?.batches?.nonroutine?.version ?? null,
-      draftVersion: draft.draftVersion,
-      revision: draft.nonroutineRevision
-    });
-    else await maintenanceService.finalizeReports(draft.report.flight.id, { routineEntries: draft.contexts.find(item => item.ownerType === "flight") ? maintenanceWorkReportEntries(draft.contexts.find(item => item.ownerType === "flight")) : [], nonroutineItems: maintenanceNonroutinePayload(), deletedSubtaskIds: [...draft.deletedSubtaskIds], feedback: draft.feedback });
+    else if (["nonroutine", "nonroutine-create"].includes(draft.reportType)) {
+      const result = await maintenanceService.submitReport(draft.report.flight.id, "nonroutine", {
+        mode: "submit",
+        ...nonroutineRosterRequest(draft),
+        items: maintenanceNonroutinePayload(),
+        version: draft.report.progress?.batches?.nonroutine?.version ?? null,
+        draftVersion: draft.draftVersion
+      });
+      notice=result.needsRoutineDispatch?"非例行已提报。人员已更新，请联系管理端补派例行报工人员。":"非例行已提报。";
+    } else {const {flight}=await maintenanceService.finalizeReports(draft.report.flight.id, { routineEntries: draft.contexts.find(item => item.ownerType === "flight") ? maintenanceWorkReportEntries(draft.contexts.find(item => item.ownerType === "flight")) : [], nonroutineItems: maintenanceNonroutinePayload(), deletedSubtaskIds: [...draft.deletedSubtaskIds], feedback: draft.feedback });
+      notice=flight?.status==="待复核"?"已提交，待复核。":flight?.status==="已确认"?"任务已确认，绩效结算以工时账期为准。":"报工确认已提交，请在任务列表核对状态。";
+    }
+    showMaintenanceWorkNotice(notice);
     closeDialog($("#maintenanceWorkReportDialog"));
     await refreshMaintenance();
   } catch (error) {
@@ -8504,12 +9166,6 @@ function maintenanceArchivedSubtaskDraft(tasks = []) {
 function setMaintenanceReviewSubtaskCategory(task, category) {
   if (!task || task.category === category) return false;
   task.category = category;
-  if (category === "拖机") {
-    task.chapter = "09";
-    const defaultHours = Number(state.maintenanceReviewDraft?.review.defaults?.towStandardHours);
-    task.standardHours = Number.isFinite(defaultHours) && defaultHours > 0 ? defaultHours : "";
-    task.baseHours = Number(task.standardHours || 0);
-  }
   const roleNames = maintenanceSubtaskRoles(category);
   const templates = maintenanceArchiveRoleTemplates(state.maintenanceReviewDraft?.tasks || []).filter(item => roleNames.includes(item.role));
   task.roles = templates;
@@ -8524,6 +9180,7 @@ function setMaintenanceReviewSubtaskCategory(task, category) {
 async function openMaintenanceReviewDialog(flightId, focusKey = "") {
   ensureMaintenanceDialogs();
   const { review } = await maintenanceService.getReview(flightId);
+  state.maintenanceTestRunAuxOnly=review.testRunAuxOnly===true;
   state.maintenanceReviewDraft = {
     review,
     tasks: review.tasks.map(maintenanceReviewTaskDraft),
@@ -8595,7 +9252,7 @@ function maintenanceReviewRoleHtml(task, roleInfo, peopleById) {
     const hours = isSortie ? null : maintenanceReviewCalculatedHours(task, role, personId);
     const resultText = isSortie
       ? (!saved || Number(saved.reportedSorties || 0) > 0 ? "1架次" : "待上报")
-      : hours === null ? task.hourAssessment?.cancelled ? "评议已取消 · 未入账" : task.hourAssessment?.syncPending ? "已认定 · 待同步" : task.hourAssessment?.pending ? "审核中 · 未入账" : "保存后核算" : `${escapeHtml(hours)}h${saved?.allocationRole && saved.allocationRole!==role ? `<small>核算角色：${escapeHtml(saved.allocationRole)}</small>` : ""}`;
+      : hours === null ? task.hourAssessment?.voidInfo?"已作废":task.hourAssessment?.cancelled ? "评议已取消 · 未入账" : task.hourAssessment?.syncPending ? "已认定 · 待同步" : task.hourAssessment?.pending ? "审核中 · 未入账" : "保存后核算" : `${escapeHtml(hours)}h${saved?.allocationRole && saved.allocationRole!==role ? `<small>核算角色：${escapeHtml(saved.allocationRole)}</small>` : ""}`;
     return `<div class="maintenance-review-person"><span><strong>${escapeHtml(person.name)}</strong><small>${escapeHtml(person.team || "未设置")}</small></span><span class="maintenance-review-feedback">${escapeHtml(feedbackState)}${escapeHtml(reportTime)}</span><b>${resultText}</b></div>`;
    }).join("") || `<div class="status-line compact">${partialScope ? "当前范围无可见人员" : "暂无人员"}</div>`;
   return `<section class="maintenance-review-role ${active ? "active" : ""}">
@@ -8623,15 +9280,18 @@ function maintenanceReviewPickerHtml(task, role, peopleById) {
 }
 
 function maintenanceArchivedNewSubtaskHtml(task, peopleById, index) {
+  const locked=Boolean(task.selectionId);
   return `<article class="maintenance-review-task maintenance-review-new-task" data-maint-review-task="${escapeHtml(maintenanceReviewTaskKey(task))}">
     <div class="maintenance-review-task-head"><div><strong>新增非例行 ${index + 1}</strong><span>${state.maintenanceReviewDraft?.review.flight.requiresChangeReason ? "归档补录" : "待复核补录"}</span></div><button class="icon-btn maintenance-review-remove-new" type="button" data-maint-review-remove-new="${escapeHtml(task.ownerId)}" aria-label="删除该新增项目" title="删除">×</button></div>
     <div class="maintenance-review-new-fields">
-      <label>章节<input value="${escapeHtml(task.chapter || "")}" data-maint-review-new-field="chapter" data-maint-review-new-id="${escapeHtml(task.ownerId)}"></label>
-      <label>标题<input value="${escapeHtml(task.title || "")}" data-maint-review-new-field="title" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>
-      <label>类别<select data-maint-review-new-field="category" data-maint-review-new-id="${escapeHtml(task.ownerId)}">${optionList(maintenanceLegacyCategories(), task.category || "工卡指令")}</select></label>
-      <label>标准工时<input type="number" min="0.1" step="0.1" value="${escapeHtml(task.standardHours || "")}" data-maint-review-new-field="standardHours" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>
-      <label class="maintenance-review-new-explanation">报工说明<textarea rows="2" data-maint-review-new-field="reportExplanation" data-maint-review-new-id="${escapeHtml(task.ownerId)}" placeholder="对本项工作进行说明（非必填）">${escapeHtml(task.reportExplanation || "")}</textarea></label>
+      <label>章节<input ${locked?"readonly":""} value="${escapeHtml(task.chapter || "")}" data-maint-review-new-field="chapter" data-maint-review-new-id="${escapeHtml(task.ownerId)}"></label>
+      <label>标题<input ${locked?"readonly":""} value="${escapeHtml(task.title || "")}" data-maint-review-new-field="title" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>
+      <label>类别<select ${locked?"disabled":""} data-maint-review-new-field="category" data-maint-review-new-id="${escapeHtml(task.ownerId)}">${(locked?[task.category]:maintenanceLegacyCategories()).map(category=>`<option value="${escapeHtml(category)}" ${category===task.category?"selected":""}>${escapeHtml(nonroutineCategoryLabel(category))}</option>`).join("")}</select></label>
+      ${task.category==="拖机"?`<label>冻结分配工种<input readonly value="${escapeHtml(task.allocationRole||"主做")}"></label>`:""}
+      ${locked?`<label>标准工时<input readonly value="${escapeHtml(task.standardHours??"")}"></label>`:`<label>标准工时<input type="number" min="0.1" step="0.1" value="${escapeHtml(task.standardHours || "")}" data-maint-review-new-field="standardHours" data-maint-review-new-id="${escapeHtml(task.ownerId)}" required></label>`}
+      <label class="maintenance-review-new-explanation">${locked?"工作描述":"报工说明"}<textarea ${locked?"readonly":""} rows="2" data-maint-review-new-field="reportExplanation" data-maint-review-new-id="${escapeHtml(task.ownerId)}" placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。">${escapeHtml(task.reportExplanation || "")}</textarea></label>
     </div>
+    ${task.category==='试车'&&state.maintenanceReviewDraft?.review.testRunSortiesEnabled?testRunInputHtml(task,[...peopleById.values()],state.maintenanceReviewDraft?.review.flight.date,(slot)=>'data-maint-review-test-run="'+slot+'" data-maint-review-new-id="'+escapeHtml(task.ownerId)+'"'):''}
     <div class="maintenance-review-roles">${task.roles.map(role => maintenanceReviewRoleHtml(task, role, peopleById)).join("")}</div>
   </article>`;
 }
@@ -8651,12 +9311,12 @@ function renderMaintenanceReviewDialog() {
     ${draft.review.canEditEntireTree === false ? '<p class="status-line">当前范围仅可查看部分人员，整棵任务树请交由有完整范围的负责人复核。</p>' : ''}
     <div class="maintenance-review-summary"><span>机型 ${escapeHtml(flight.aircraftType || "-")}</span><span>机位 ${escapeHtml(flight.stand || "-")}</span><span>${escapeHtml(flight.date || "-")}</span>${(flight.requiresChangeReason || flight.status === "待复核") && draft.canEdit ? `<button class="btn secondary maintenance-review-add-new" type="button" data-maint-review-add-new ${draft.busy ? "disabled" : ""}>新增非例行</button>` : ""}</div>
     <div class="maintenance-review-tree">${draft.tasks.map((task, index) => `<article class="maintenance-review-task" data-maint-review-task="${escapeHtml(maintenanceReviewTaskKey(task))}">
-      <div class="maintenance-review-task-head"><div><strong>${index === 0 ? "主任务 · " : "非例行 · "}${escapeHtml(task.title)}</strong><span>${escapeHtml(task.subtitle)} · ${escapeHtml(task.baseHoursSource)} · ${task.hourAssessment?.cancelled ? "评议已取消 · 未入账" : task.hourAssessment?.syncPending ? `认定 ${escapeHtml(task.hourAssessment.recognized.recognizedHours)}h（待同步，未入账）` : task.hourAssessment?.pending ? `申请 ${escapeHtml(task.hourAssessment.requestedHours)}h（仅参考，未入账）` : `基础 ${escapeHtml(task.baseHours)}h`}</span></div><div class="actions"><span class="status-badge ${task.status === "已确认" ? "ok" : task.status === "待复核" ? "warn" : task.status === "已提报" ? "submitted" : ""}">${escapeHtml(task.status)}</span>${index > 0 && draft.canEdit ? `<button class="link-btn danger-text" type="button" data-maint-review-delete-subtask="${escapeHtml(task.ownerId)}">删除</button>` : ""}</div></div>
+      <div class="maintenance-review-task-head"><div><strong>${index === 0 ? "主任务 · " : "非例行 · "}${escapeHtml(task.title)}</strong><span>${escapeHtml(task.subtitle)} · ${escapeHtml(task.baseHoursSource)} · ${task.hourAssessment?.voidInfo?"已作废":task.hourAssessment?.cancelled ? "评议已取消 · 未入账" : task.hourAssessment?.syncPending ? `认定 ${escapeHtml(task.hourAssessment.recognized.recognizedHours)}h（待同步，未入账）` : task.hourAssessment?.pending ? `申请 ${escapeHtml(task.hourAssessment.requestedHours)}h（仅参考，未入账）` : `基础 ${escapeHtml(task.baseHours)}h`}</span></div><div class="actions"><span class="status-badge ${task.status === "已确认" ? "ok" : task.status === "待复核" ? "warn" : task.status === "已提报" ? "submitted" : ""}">${escapeHtml(task.status)}</span>${index > 0 && draft.canEdit ? `<button class="link-btn danger-text" type="button" data-maint-review-delete-subtask="${escapeHtml(task.ownerId)}">删除</button>` : ""}</div></div>
       ${!task.editable ? `<div class="maintenance-review-blocked">当前任务尚未完成，仅展示派工与反馈数据。</div>` : ""}
-      <div class="maintenance-review-roles">${task.roles.map(role => maintenanceReviewRoleHtml(task, role, peopleById)).join("")}</div>
+      <div class="maintenance-review-roles">${task.testRunPeople?.length?`<p class="status-line">试车架次 · ${escapeHtml(task.testRunWorkDate||'')} · ${task.testRunPeople.map(row=>escapeHtml(row.name)+' '+(Number(row.halfUnits)/2)+' 架次').join(' / ')} · ${task.testRunSortieStatus==='CONFIRMED'?'已确认':task.testRunSortieStatus==='VOID'?'已冲销':'待确认'}</p>`:''}${task.roles.map(role => maintenanceReviewRoleHtml(task, role, peopleById)).join("")}</div>
     </article>`).join("")}${draft.newSubtasks.map((task, index) => maintenanceArchivedNewSubtaskHtml(task, peopleById, index)).join("")}</div>
     ${flight.requiresChangeReason || draft.newSubtasks.length ? `<label class="maintenance-review-reason"><strong>${flight.requiresChangeReason ? "修改原因" : "补录原因（已完成工作漏报）"}</strong><textarea data-maint-review-reason rows="2" placeholder="请填写本次${flight.requiresChangeReason ? "修改" : "补录"}原因" ${!draft.canEdit || draft.busy ? "disabled" : ""}>${escapeHtml(draft.reason || "")}</textarea></label>` : ""}
-    <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
+    <div class="maintenance-review-message ${draft.message ? "show" : ""}" role="status" aria-live="polite">${escapeHtml(draft.message)}</div>
     ${signaturesHtml}
     <div class="form-actions maintenance-review-actions ${flight.requiresChangeReason ? "archive-mode" : ""}"><button class="btn secondary" type="button" data-close="maintenanceReviewDialog">取消</button>${draft.canEdit ? `<button class="btn" type="button" data-maint-review-save ${draft.busy ? "disabled" : ""}>${flight.requiresChangeReason ? "保存归档修改" : "保存"}</button>${flight.requiresChangeReason ? "" : `<button class="btn" type="button" data-maint-review-confirm ${draft.busy ? "disabled" : ""}>确认整棵任务树</button>`}` : ""}</div>`;
   const tree = body.querySelector(".maintenance-review-tree");
@@ -8676,11 +9336,15 @@ function maintenanceReviewNewSubtaskPayload() {
   const draft = state.maintenanceReviewDraft;
   return draft.newSubtasks.map(task => ({
     clientId: task.ownerId,
-    chapter: String(task.chapter || "").trim(),
-    title: String(task.title || "").trim(),
-    category: task.category || "工卡指令",
-    standardHours: Number(task.standardHours || 0),
-    reportExplanation: String(task.reportExplanation || "").trim(),
+    ...(task.category==='试车'&&(draft.review.testRunSortiesEnabled||task.testRunPersonIds?.length)?{testRunPersonIds:(task.testRunPersonIds||[]).filter(Boolean),testRunWorkDate:task.testRunWorkDate||draft.review.flight.date}:{}),
+    ...(task.selectionId?{selectionId:task.selectionId}:{
+      chapter: String(task.chapter || "").trim(),
+      title: String(task.title || "").trim(),
+      category: task.category || "工卡指令",
+      ...(task.category==="拖机"?{allocationRole:task.allocationRole||"主做"}:{}),
+      standardHours: Number(task.standardHours || 0),
+      reportExplanation: String(task.reportExplanation || "").trim()
+    }),
     assignments: [...task.selections.entries()].flatMap(([role, ids]) => [...ids].map(personId => ({ personId, role })))
   }));
 }
@@ -8714,19 +9378,20 @@ async function submitMaintenanceReview(mode) {
   }
   for (let index = 0; index < draft.newSubtasks.length; index++) {
     const task = draft.newSubtasks[index];
-    if (!String(task.title || "").trim() || !(Number(task.standardHours || 0) > 0) || ![...task.selections.values()].some(selected => selected.size)) {
-      draft.message = `新增非例行 ${index + 1} 必须填写标题、有效标准工时，并至少选择一名人员`;
+    if (!String(task.title || "").trim() || !task.selectionId && !(Number(task.standardHours || 0) > 0) || ![...task.selections.values()].some(selected => selected.size)) {
+      draft.message = `新增非例行 ${index + 1} 必须选定工作并至少选择一名人员`;
       renderMaintenanceReviewDialog();
       requestAnimationFrame(() => document.querySelector(`[data-maint-review-task="${CSS.escape(maintenanceReviewTaskKey(task))}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
       return;
     }
   }
   draft.busy = true;
-  draft.message = mode === "confirm" ? "正在校验并确认整棵任务树..." : "正在保存人员和工时...";
+  draft.message = mode === "confirm" ? "正在复核确认，请勿重复点击。" : "正在保存，请勿重复点击。";
   renderMaintenanceReviewDialog();
   try {
     const { review } = await maintenanceService.saveReview(draft.review.flight.id, mode, maintenanceReviewPayload(), draft.reason || "", maintenanceReviewNewSubtaskPayload(), { routineElectronicSigned: draft.routineElectronicSigned, nonroutineElectronicSigned: draft.nonroutineElectronicSigned });
     if (mode === "confirm") {
+      showMaintenanceWorkNotice(review.flight.status==="已确认"?"任务已确认，绩效结算以工时账期为准。":"复核已提交，请在任务列表核对状态。");
       closeDialog($("#maintenanceReviewDialog"));
       await refreshMaintenance();
       return;
@@ -8755,7 +9420,7 @@ function renderMaintenanceArchiveDeleteDialog() {
   const objectLabel = isSubtask ? "非例行" : "维修机会";
   body.innerHTML = `<div class="dialog-head"><h2>删除${status}${objectLabel}</h2><button class="icon-btn" data-close="maintenanceArchiveDeleteDialog" type="button">×</button></div>
     <div class="maintenance-archive-delete-summary"><strong>${escapeHtml(maintenanceDisplayFlightNo(draft.flight) || "-")} · ${escapeHtml(draft.flight.aircraftNo || "-")}</strong><span>${escapeHtml(draft.flight.date || "-")} · ${escapeHtml(draft.flight.workKind || draft.flight.workType || "其他")}</span></div>
-    ${isSubtask ? `<div class="maintenance-archive-delete-summary"><strong>${escapeHtml(draft.subtask?.title || "未命名非例行")}</strong><span>${escapeHtml(draft.subtask?.category || "其他")} · ${escapeHtml(draft.subtask?.standardHours || 0)}h</span></div>` : ""}
+    ${isSubtask ? `<div class="maintenance-archive-delete-summary"><strong>${escapeHtml(draft.subtask?.title || "未命名非例行")}</strong><span>${escapeHtml(nonroutineCategoryLabel(draft.subtask?.category || "其他"))} · ${escapeHtml(draft.subtask?.standardHours || 0)}h</span></div>` : ""}
     <p class="maintenance-archive-delete-warning">${isSubtask ? "仅该非例行及其派工、反馈和工时数据将永久移除；同一维修机会的其他内容不受影响，审计记录会保留。" : "删除后维修机会、非例行、工时及架次等关联数据将永久移除，审计记录会保留。"}</p>
     <label class="maintenance-archive-delete-reason">删除原因<textarea rows="4" data-maint-archive-delete-reason placeholder="请填写删除原因">${escapeHtml(draft.reason || "")}</textarea></label>
     <div class="maintenance-review-message ${draft.message ? "show" : ""}">${escapeHtml(draft.message)}</div>
@@ -9271,6 +9936,11 @@ async function importBatchRecords() {
   if (nextResult) nextResult.textContent = `已导入 ${importResult.created} 条，跳过 ${parsed.skipped + importResult.skipped} 行，生成已读回执 ${importResult.receiptCount} 人次。`;
 }
 
+document.addEventListener("click", event => {
+  const menu = document.querySelector(".maintenance-opportunity-menu[open]");
+  if (menu && !menu.contains(event.target)) menu.open = false;
+}, true);
+
 document.addEventListener("click", async event => {
   const locationMenu = event.target.closest(".maintenance-location-menu");
   for (const menu of document.querySelectorAll(".maintenance-location-menu[open]")) {
@@ -9339,8 +10009,7 @@ document.addEventListener("click", async event => {
   if (opportunitySelectAll) {
     const allSelected = maintenanceOpportunityOptions.every(item => state.maintenanceOpportunityFilters?.has(item));
     state.maintenanceOpportunityFilters = new Set(allSelected ? [] : maintenanceOpportunityOptions);
-    renderMaintenance();
-    document.querySelector(".maintenance-opportunity-menu")?.setAttribute("open", "");
+    await refreshMaintenance();
     return;
   }
   const activeStatusMenu = event.target.closest("[data-maint-status-menu]");
@@ -9384,6 +10053,9 @@ document.addEventListener("click", async event => {
       if(state.maintenanceReviewController.hasUnsaved()&&!confirm('切换模块会放弃尚未提交的内容，是否继续？'))return;
     }
     if (maintenanceTab.dataset.maintTab !== state.maintenanceTab) {
+      state.maintenanceFlights = [];
+      state.maintenanceNextCursor = "";
+      state.maintenanceDispatchCounts = null;
       clearTimeout(state.maintenanceDispatchClickTimer);
       state.maintenanceDispatchClickTimer = null;
       state.maintenanceDispatchOpenFlightId = "";
@@ -9393,7 +10065,11 @@ document.addEventListener("click", async event => {
       state.maintenanceFeedbackOpenId = "";
     }
     state.maintenanceTab = maintenanceTab.dataset.maintTab;
-    refreshMaintenance();
+    if (state.maintenanceTab === "dispatch") {
+      ensureMaintenanceDispatchStatusDefaults();
+      renderMaintenance();
+    }
+    refreshMaintenanceAfterTabSwitch();
     return;
   }
   const maintenanceReportView = event.target.closest("[data-maint-report-view]");
@@ -9515,6 +10191,11 @@ document.addEventListener("click", async event => {
   if (maintenanceDataChart) {
     state.maintenanceDataChartView = maintenanceDataChart.dataset.maintDataChart === "trend" ? "trend" : "composition";
     renderMaintenance();
+    return;
+  }
+  const weightInfo = event.target.closest("[data-weight-info]");
+  if (weightInfo) {
+    openPersonalWeightInfo(weightInfo.dataset.weightInfo);
     return;
   }
   const maintenancePersonalDetail = event.target.closest("[data-maint-personal-detail]");
@@ -9662,6 +10343,7 @@ document.addEventListener("click", async event => {
     const scopeLabel = draft.reportType === "nonroutine" ? "本次非例行报工" : "本次报工确认";
     if (!confirm(`确定从${scopeLabel}中删除非例行“${context.label || "未命名"}”吗？\n点击保存或确认提交后生效。`)) return;
     if (!context.temporary && context.ownerId) draft.deletedSubtaskIds.add(context.ownerId);
+    if (context.temporary) draft.deletedDraftIds.add(context.clientId);
     draft.contexts.splice(index, 1);
     context.roles.forEach(role => {
       draft.selections.delete(`${context.key}|${role}`);
@@ -9723,6 +10405,7 @@ document.addEventListener("click", async event => {
     const index = draft.contexts.findIndex(item => item.key === key && item.temporary);
     if (index < 0) return;
     const [removed] = draft.contexts.splice(index, 1);
+    draft.deletedDraftIds.add(removed.clientId);
     removed.roles.forEach(role => {
       draft.selections.delete(`${removed.key}|${role}`);
       draft.selectionOrder.delete(`${removed.key}|${role}`);
@@ -9792,14 +10475,37 @@ document.addEventListener("click", async event => {
   }
   if (event.target.closest("[data-maint-review-add-new]") && state.maintenanceReviewDraft?.canEdit) {
     const draft = state.maintenanceReviewDraft;
-    const task = maintenanceArchivedSubtaskDraft(draft.tasks);
-    draft.newSubtasks.push(task);
-    draft.activeTaskKey = maintenanceReviewTaskKey(task);
-    draft.activeRole = "主做";
-    draft.team = "";
-    draft.search = "";
-    renderMaintenanceReviewDialog();
-    requestAnimationFrame(() => document.querySelector(`[data-maint-review-task="${CSS.escape(maintenanceReviewTaskKey(task))}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    const opener=event.target.closest("[data-maint-review-add-new]");
+    const addTask=value=>{
+      for(const project of Array.isArray(value)?value:[value]){
+        const task=maintenanceArchivedSubtaskDraft(draft.tasks);
+        if(project){
+          if(draft.newSubtasks.some(item=>item.selectionId===project.selectionId))continue;
+          task.standardId=project.standard?.id;
+          Object.assign(task,{selectionId:project.selectionId,chapter:project.chapter,title:project.title,category:project.category,
+            standardHours:project.requestedHours,reportExplanation:project.workScope});
+          task.allocationRole=project?.allocationRole??project?.standard?.allocationRole??task.allocationRole;
+          const roleNames=maintenanceSubtaskRoles(task.category,task.allocationRole);
+          task.roles=roleNames.map(role=>maintenanceArchiveRoleTemplates(draft.tasks).find(item=>item.role===role)||{role,metricType:"hours"});
+          task.selections=new Map(task.roles.map(item=>[item.role,new Set()]));
+        }
+        draft.newSubtasks.push(task);
+        draft.activeTaskKey=maintenanceReviewTaskKey(task);
+        draft.activeRole=task.roles[0]?.role||"";
+      }
+      draft.team="";draft.search="";
+      renderMaintenanceReviewDialog();
+      requestAnimationFrame(()=>document.querySelector(`[data-maint-review-task="${CSS.escape(draft.activeTaskKey)}"]`)?.scrollIntoView({block:"start",behavior:"smooth"}));
+      return true;
+    };
+    if(draft.review.sourceSelectionRequired){
+      const parent=$("#maintenanceReviewDialog");
+      try{
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+        await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
+          entryPoint:'review',existingIds:draft.newSubtasks.filter(task=>task.category!=="试车").map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
+      }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}
+    }else addTask();
     return;
   }
   const removeReviewNew = event.target.closest("[data-maint-review-remove-new]");
@@ -9890,7 +10596,7 @@ document.addEventListener("click", async event => {
       if (!assignmentId) return;
       setMaintenanceReleaseConfirmSubmitting(true);
       try {
-        await maintenanceService.assignmentAction(assignmentId, "complete", { feedback: "" });
+        await maintenanceService.assignmentAction(assignmentId, "complete", { feedback: "", ...state.maintenanceReleaseConfirmVersion });
         setMaintenanceReleaseConfirmSubmitting(false);
         closeDialog($("#maintenanceReleaseConfirmDialog"));
         await refreshMaintenance();
@@ -9962,12 +10668,6 @@ document.addEventListener("click", async event => {
         throw new Error("工时和分配比例不能为负数。");
       }
       const routineInputs = inputs.filter(input => input.dataset.ruleType === "routineRatio");
-      const towInput = inputs.find(input => input.dataset.ruleType === "nonroutineCategoryHours" && input.dataset.ruleName === "拖机");
-      if (!maintenanceTowStandardOnly() && (!towInput || !(Number(towInput.value) > 0) || Math.abs(Number(towInput.value) * 10 - Math.round(Number(towInput.value) * 10)) > 1e-8)) {
-        $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === "towHours")?.setAttribute("open", "");
-        towInput?.focus();
-        throw new Error("拖机默认总工时必须大于0且以0.1小时为单位。");
-      }
       const invalidPrecision = routineInputs.find(input => Math.abs(Number(input.value) * 1000 - Math.round(Number(input.value) * 1000)) > 1e-8);
       if (invalidPrecision) {
         invalidPrecision.closest("details")?.setAttribute("open", "");
@@ -9987,14 +10687,14 @@ document.addEventListener("click", async event => {
       }
       const combinationInputs = inputs.filter(input => input.dataset.ruleType === "nonroutineCombinationRatio");
       const combinationNames = ["主做+检验+辅助", "主做+检验", "主做+辅助", "检验+辅助", "主做", "检验", "辅助"];
-      for (const combination of combinationNames) {
+      for (const category of NONROUTINE_COMBINATION_CATEGORIES) for (const combination of combinationNames) {
         const roles = combination.split("+");
-        const fields = combinationInputs.filter(input => input.dataset.ruleCombination === combination);
+        const fields = combinationInputs.filter(input => input.dataset.ruleCombination === combination && input.dataset.ruleCategory === category);
         const total = fields.reduce((sum, input) => sum + Number(input.value || 0), 0);
         const invalid = fields.find(input => !Number.isFinite(Number(input.value)) || Number(input.value) < 0 || Number(input.value) > 1
           || Math.abs(Number(input.value) * 100 - Math.round(Number(input.value) * 100)) > 1e-8);
         if (fields.length !== roles.length || invalid || Math.abs(total - 1) > 1e-8) {
-          const group = $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === `nonroutine:${combination}`);
+          const group = $$('[data-maint-rule-group]').find(item => item.dataset.maintRuleGroup === `nonroutine:${category}:${combination}`);
           group?.setAttribute("open", "");
           group?.closest(".maintenance-rule-group")?.setAttribute("open", "");
           (invalid || fields[0])?.focus();
@@ -10006,13 +10706,21 @@ document.addEventListener("click", async event => {
         rule_type: input.dataset.ruleType,
         name: input.dataset.ruleName,
         opportunity: input.dataset.ruleOpportunity || undefined,
+        category: input.dataset.ruleCategory || undefined,
         combination: input.dataset.ruleCombination || undefined,
         role: input.dataset.ruleRole || undefined,
-        value: Number(input.value || 0)
+        value: input.dataset.ruleType==="nonroutineUnlistedHours" && input.value==="" ? "" : Number(input.value || 0)
       }));
       const aircraftHours = readMaintenanceAircraftHours();
       const preview = await apiRequest('/maintenance/rules/aircraft-preview', { method: 'POST', body: { aircraftHours } });
-      if (preview.affectedCount && !(await confirmDialog(`将影响 ${preview.affectedCount} 个未报工航班，已报工工时不变。以下仅列出您有权查看的航班：\n${preview.affected.slice(0, 15).map(flight => `${flight.date} ${flight.flightNo || '-'} ${flight.aircraftType || '未填机型'} ${flight.opportunity}`).join('\n')}\n是否继续？`))) return;
+      const nonroutine=preview.nonroutine;
+      const groupSummary=nonroutine?.groups?.map(group=>`${group.name}  新增 ${group.added.join('、')||'无'}  移除 ${group.removed.join('、')||'无'}`).join('\n');
+      const flightSummary=preview.affected.slice(0,15).map(flight=>`${flight.date} ${flight.flightNo||'-'} ${flight.aircraftType||'未填机型'} ${flight.opportunity}`).join('\n');
+      if(preview.affectedCount || groupSummary){
+        const message=[preview.affectedCount?`影响 ${preview.affectedCount} 个未报工机会。\n${flightSummary}`:'',
+          groupSummary?`请复核非例行范围。涉及 ${nonroutine.standardVersions} 个标准版本、${nonroutine.openSelections} 项开放选择。\n${groupSummary}\n已发布标准增加组成员时须评议修订。已有工时快照不变。`:''].filter(Boolean).join('\n');
+        if(!(await confirmDialog(message+'\n确认保存？')))return;
+      }
       if(state.user.id!==ruleAccountId)return;
       const reason = await inputDialogPrompt('请填写本次工时规则修改原因（首次配置也须说明）：');
       if (!reason?.trim()||state.user.id!==ruleAccountId) return;
@@ -10116,6 +10824,7 @@ async function performLogout() {
   stopMaintenanceSync();
   stopInfoSync();infoRealtime.cursor='';infoRealtime.newIds.clear();
   await authService.logout();
+  invalidateMaintenanceList();
   state.user = emptyUser();
   state.loadedData = new Set();
   await navigate(ROUTES.login, { replace: true });
@@ -10787,7 +11496,7 @@ document.addEventListener("input", event => {
   if (event.target.id === "maintenanceFlightSearch") {
     state.maintenanceFlightSearch = event.target.value;
     if (event.isComposing || state.maintenanceFlightSearchComposing) return;
-    scheduleMaintenanceFlightSearchRender(event.target);
+    scheduleMaintenanceFlightSearchRender();
   }
   if (event.target.id === "maintenanceReportSearch") {
     state.maintenanceReportSearch = event.target.value;
@@ -10819,6 +11528,7 @@ document.addEventListener("input", event => {
     if (!context) return;
     const field = event.target.dataset.maintTempField;
     if(field==="remark"){context.remark=event.target.value;return;}
+    if(field==="aircraftGroupId"){if(context.aircraftGroupId!==event.target.value){context.aircraftGroupId=event.target.value;renderMaintenanceWorkReportDialog();}return;}
     if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;
@@ -10965,7 +11675,7 @@ document.addEventListener("compositionend", event => {
   if (event.target.id === "maintenanceFlightSearch") {
     state.maintenanceFlightSearchComposing = false;
     state.maintenanceFlightSearch = event.target.value;
-    scheduleMaintenanceFlightSearchRender(event.target);
+    scheduleMaintenanceFlightSearchRender();
     return;
   }
   if (event.target.id !== "statsSearch") return;
@@ -10995,9 +11705,14 @@ document.addEventListener("submit", event => {
       const payload = maintenanceFlightPayloadFromForm(true);
       const numberError = maintenanceFlightNumberError(payload);
       if (numberError) throw new Error(numberError);
-      const result = id
-        ? await maintenanceService.updateFlight(id, payload)
-        : await maintenanceService.createFlight(payload);
+      let result;
+      try {
+        result = id ? await maintenanceService.updateFlight(id, payload) : await maintenanceService.createFlight(payload);
+      } catch (error) {
+        if (!id || error.code !== "maintenance_category_confirmation" || !error.summary?.token) throw error;
+        if (!event.target.isConnected || !$("#maintenanceTaskDialog").open || !confirm(error.message)) return;
+        result = await maintenanceService.updateFlight(id, {...payload, categoryChangeToken:error.summary.token});
+      }
       if (!id && result?.flight?.id) $("#maintFlightId").value = result.flight.id;
       if (payload.departureFlightNo && result?.flight?.departureFlightNo !== payload.departureFlightNo) {
         throw new Error("服务端未保存出港航班号，请更新本地服务后重试");
@@ -11035,14 +11750,25 @@ document.addEventListener("submit", event => {
   if (event.target.id === "maintenanceDispatchForm") {
     event.preventDefault();
     (async () => {
-      const assignments = maintenanceAssignmentsFromForm();
-      if (!assignments.length) throw new Error("请至少选择一名派工人员");
-      await maintenanceService.dispatch(
+      const draft = state.maintenanceDispatchDraft;
+      if (!draft) return;
+      const selected = maintenanceAssignmentsFromForm();
+      const matches = (left, right) => left.role === right.role && left.personId === right.personId;
+      const assignments = selected.filter(row => !draft.persistedAssignments.some(saved => matches(saved, row)));
+      const removedAssignmentIds = draft.originalEditableAssignments
+        .filter(row => !selected.some(item => matches(row, item))).map(row => row.id);
+      if (draft.incompatible?.length && $("#maintRemoveIncompatible")?.checked) {
+        if (!confirm("确认取消以下不适用派工？\n" + draft.incompatible.map(row => row.role + " · " + row.userName).join("\n"))) return;
+        removedAssignmentIds.push(...draft.incompatible.map(row => row.id));
+      }
+      const { flight } = await maintenanceService.dispatch(
         $("#maintDispatchOwnerType").value,
         $("#maintDispatchOwnerId").value,
         assignments,
-        $("#maintDispatchExpectedUpdatedAt").value
+        $("#maintDispatchExpectedUpdatedAt").value,
+        removedAssignmentIds
       );
+      if (flight?.dispatchDraftReviewRequired) alert("派工已保存。现有报工草稿已保留，请报工人员重新核对名单。");
       $("#maintenanceDispatchDialog").dataset.handoverSaved="true";
       closeDialog($("#maintenanceDispatchDialog"));
       try{await refreshMaintenance();}catch(error){alert(`派工已保存，维修数据刷新失败：${error.message}`);}
@@ -11098,11 +11824,25 @@ document.addEventListener("submit", event => {
         const newPerms = new Set(payload.permissions);
         const added = [...newPerms].filter(code => !oldPerms.has(code));
         const removed = [...oldPerms].filter(code => !newPerms.has(code));
+        const explicitlyRemoved = new Set(existingRole?.excludedPermissions || []);
+        const restored = added.filter(code => explicitlyRemoved.has(code));
+        if (existingRole?.systemRole && existingRole.code !== "system_admin") {
+          payload.expectedPermissions = [...oldPerms];
+          payload.permissionChangeReason = $("#rolePermissionChangeReason")?.value.trim() || "";
+          if ((removed.length || restored.length) && !payload.permissionChangeReason) throw new Error("请填写撤权或恢复原因");
+        }
         if (added.length || removed.length) {
           const permName = code => (state.rbacCatalog?.permissions || []).find(p => p.code === code)?.name || code;
           const diffParts = [];
           if (added.length) diffParts.push(`新增 ${added.length} 项：\n${added.map(c => `  + ${permName(c)}`).join("\n")}`);
           if (removed.length) diffParts.push(`移除 ${removed.length} 项：\n${removed.map(c => `  - ${permName(c)}`).join("\n")}`);
+          if (existingRole?.systemRole && removed.length) {
+            const alternate = removed.filter(code => existingRole.otherRoleGrantCounts?.[code]);
+            diffParts.push("本角色移除的权限不会自动补回。");
+            if (alternate.length) diffParts.push("其他角色仍有授权（实际可见范围另行校验）：\n" +
+              alternate.map(code => "  " + permName(code) + "：" + existingRole.otherRoleGrantCounts[code] + " 个账号").join("\n"));
+          }
+          if (restored.length) diffParts.push("将恢复 " + restored.length + " 项此前明确撤销的权限。");
           const impactCount = existingRole?.assignedUserCount || 0;
           if (!confirm(`权限变更预览：\n\n${diffParts.join("\n\n")}\n\n影响 ${impactCount} 个已分配账户（保存后需重新登录）。\n\n确认保存？`)) return;
         }
@@ -11212,15 +11952,6 @@ document.addEventListener("change", async event => {
     renderPersonnelPage();
     return;
   }
-  if (event.target.id === "maintSubCategory") {
-    if (event.target.value === "拖机") {
-      const chapter = $("#maintSubChapter");
-      const hours = $("#maintSubHours");
-      if (chapter) chapter.value = "09";
-      if (hours) hours.value = $("#maintenanceTaskDialog").dataset.towDefaultHours;
-    }
-    return;
-  }
   const signature = event.target.closest("[data-review-signature]");
   if (signature) {
     const draft = state.maintenanceReviewDraft;
@@ -11236,6 +11967,7 @@ document.addEventListener("change", async event => {
     if (!context) return;
     const field = event.target.dataset.maintTempField;
     if(field==="remark"){context.remark=event.target.value;return;}
+    if(field==="aircraftGroupId"){if(context.aircraftGroupId!==event.target.value){context.aircraftGroupId=event.target.value;renderMaintenanceWorkReportDialog();}return;}
     if(context.selectionId||state.maintenanceWorkReportDraft.report.nonroutine.sourceSelectionRequired||context.standardSnapshot)return;
     if (field === "chapter") context.chapter = event.target.value;
     else if (field === "title") context.label = event.target.value;
@@ -11386,10 +12118,6 @@ document.addEventListener("change", async event => {
     else selected.delete(opportunity);
     state.maintenanceOpportunityFilters = selected;
     await refreshMaintenance();
-    requestAnimationFrame(() => {
-      const menu = document.querySelector(".maintenance-opportunity-menu");
-      if (menu) menu.open = true;
-    });
     return;
   }
   const maintenanceStatusOption = event.target.closest("[data-maint-status-option]");
@@ -11545,6 +12273,10 @@ async function init() {
     return;
   }
   try {
+    maintenanceAllocationCategories=await import("./maintenance-allocation-categories.mjs?v=20261222-category-closure-p3");
+    subtaskCategories=maintenanceAllocationCategories.NONROUTINE_CATEGORIES;
+    activeNonroutineCategories=maintenanceAllocationCategories.ACTIVE_NONROUTINE_CATEGORIES;
+    NONROUTINE_COMBINATION_CATEGORIES=maintenanceAllocationCategories.NONROUTINE_COMBINATION_CATEGORIES;
     if (!Object.values(ROUTES).includes(location.pathname)) setRoute(ROUTES.login, true);
     try {
       state.user = await authService.current();

@@ -51,7 +51,7 @@ export function createMaintenanceRuleHistory({db,clock,randomId}){
    const before=JSON.parse(row.before_json),after=JSON.parse(row.after_json),previous=new Map(before.map(item=>[key(item),item]));
    const changes=after.filter(item=>!previous.has(key(item))||previous.get(key(item)).value!==item.value).map(item=>({...item,beforeValue:previous.get(key(item))?.value??null}));
    const currentKeys=new Set(after.map(key));for(const item of before)if(!currentKeys.has(key(item)))changes.push({...item,beforeValue:item.value,value:null});
-   return {id:row.id,revision:Number(row.revision),beforeFingerprint:row.before_sha256,afterFingerprint:row.after_sha256,continuity:row.continuity,writeMode:row.write_mode,actorId:row.actor_id,reason:row.reason,createdAt:row.created_at,changes};
+   return {id:row.id,revision:Number(row.revision),beforeFingerprint:row.before_sha256,afterFingerprint:row.after_sha256,continuity:row.continuity,writeMode:row.write_mode,actorId:row.actor_id,reason:row.reason,createdAt:row.created_at,changes:changes.filter(change=>change.ruleType!=="nonroutineCategoryHours")};
   });
   return {version:state(),items,nextCursor:rows.length>10?String(items.at(-1).revision):null,historyBoundary:'FIRST_RECORDED_CHANGE_ONLY'};
  }

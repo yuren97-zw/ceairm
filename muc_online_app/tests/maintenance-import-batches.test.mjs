@@ -17,7 +17,7 @@ function fixture(t) {
   let locked = false;
   const events = [];
   const failFlights = new Set();
-  const standards = ["one", "two"].map(id => ({ id, version: 1, standardHours: 1.2 }));
+  const standards = ["one", "two"].map(id => ({ id, version: 1, standardHours: 1.2, category: "拖机", allocationRole: "检验" }));
   const matchStandard = item => item.standardId
     ? standards.some(standard => standard.id === item.standardId && standard.version === Number(item.standardVersion))
       ? { status: "MATCHED", standard: standards.find(standard => standard.id === item.standardId), candidates: standards }
@@ -220,6 +220,7 @@ test("expired manual standard decisions can be reset and reselected without losi
   const selected=batches.decide(created.batchId,9,{revision:reset.revision,standardId:'two',standardVersion:1},user);
   const saved=batches.commit(created.batchId,commitPayload(selected,'reset-choice-commit'),user);assert.equal(saved.summary.created,1);
   const source=db.prepare('select * from maintenance_nonroutine_import_sources').get();assert.equal(JSON.parse(source.standard_snapshot_json).id,'two');assert.equal(source.fingerprint,blocked.results[0].sourceFingerprint);
+  assert.equal(JSON.parse(db.prepare('select payload_json from test_drafts').get().payload_json).items.at(-1).allocationRole,'检验');
   assert.ok(events.some(event=>event[1]==='nonroutine_import_decision'&&event[3].before.standardId==='one'&&event[3].decision.resetStandardChoice===true));
 });
 

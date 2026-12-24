@@ -2,10 +2,11 @@ import test from 'node:test';import assert from 'node:assert/strict';import fs f
 const script=fileURLToPath(new URL('../deploy/tencent/release-poller.sh',import.meta.url));
 const version='production-'+'a'.repeat(40),body='official-release-body',sha=crypto.createHash('sha256').update(body).digest('hex');
 function fixture(){
- const root=fs.mkdtempSync(path.join(os.tmpdir(),'release-poller-'));fs.mkdirSync(root+'/bin');fs.mkdirSync(root+'/scripts');fs.mkdirSync(root+'/app');fs.symlinkSync('/previous',root+'/app/current');
+ const root=fs.mkdtempSync(path.join(os.tmpdir(),'release-poller-'));fs.chmodSync(root,0o755);fs.mkdirSync(root+'/bin');fs.mkdirSync(root+'/scripts',{mode:0o750});fs.mkdirSync(root+'/deploy-guard',{mode:0o700});fs.writeFileSync(root+'/deploy-guard/'+version+'.deploy.approved','fixture-only',{mode:0o600});fs.mkdirSync(root+'/app');fs.symlinkSync('/previous',root+'/app/current');
  fs.writeFileSync(root+'/agent.env','GITHUB_REPOSITORY=test/repo\nGITHUB_TOKEN=secret-token-canary\n',{mode:0o600});
  const json={tag_name:version,assets:[{id:1,name:'airline-operations-center.tar.gz',url:'https://api.github.com/repos/test/repo/releases/assets/1',size:body.length,digest:'sha256:'+sha},{id:2,name:'airline-operations-center.tar.gz.sha256',url:'https://api.github.com/repos/test/repo/releases/assets/2'}]};
  fs.writeFileSync(root+'/release.json',JSON.stringify(json));
+ if(process.platform==='darwin')fs.writeFileSync(root+'/bin/stat','#!/bin/sh\nif [ "$2" = "%u:%a" ]; then exec /usr/bin/stat -f "%u:%Lp" "$3"; fi\nexec /usr/bin/stat "$@"\n',{mode:0o700});
  fs.writeFileSync(root+'/bin/flock','#!/bin/sh\nexit 0\n',{mode:0o700});
  fs.writeFileSync(root+'/bin/curl',`#!/usr/bin/env node
 import fs from 'node:fs';
@@ -22,7 +23,7 @@ else fs.writeFileSync(out,body);
 `,{mode:0o700});
  fs.writeFileSync(root+'/scripts/deploy.sh','#!/bin/sh\nprintf "%s\\n" "$1" "$2" >> "$APP_ROOT/deployed"\n',{mode:0o700});
  const env={...process.env,APP_ROOT:root,DEPLOY_AGENT_ENV:root+'/agent.env',PATH:root+'/bin'+path.delimiter+process.env.PATH};
- return {root,json,work:root+'/cache/approved-releases/'+version,run(extra={}){return spawnSync('bash',[script],{env:{...env,...extra},encoding:'utf8',timeout:20000});},save(){fs.writeFileSync(root+'/release.json',JSON.stringify(json));},close(){fs.rmSync(root,{recursive:true,force:true});}};
+ return {root,json,work:root+'/deploy-guard/cache/'+version,run(extra={}){return spawnSync('bash',[script],{env:{...env,...extra},encoding:'utf8',timeout:20000});},save(){fs.writeFileSync(root+'/release.json',JSON.stringify(json));},close(){fs.rmSync(root,{recursive:true,force:true});}};
 }
 test('approved download is bounded, verified and hides authentication from process arguments',()=>{
  const f=fixture();try{const r=f.run();assert.equal(r.status,0,r.stderr);assert.equal(fs.readFileSync(f.work+'/airline-operations-center.tar.gz','utf8'),body);assert.ok(fs.existsSync(f.root+'/deployed'));
@@ -44,4 +45,16 @@ test('unsafe tags, external URLs, duplicate assets and corrupt content fail clos
 });
 test('same active version performs no asset download and never redeploys',()=>{
  const f=fixture();try{fs.unlinkSync(f.root+'/app/current');fs.symlinkSync('/'+version,f.root+'/app/current');assert.equal(f.run().status,0);assert.equal(fs.existsSync(f.root+'/deployed'),false);assert.equal(fs.readFileSync(f.root+'/calls','utf8').trim().split('\n').length,1);}finally{f.close();}
+});
+
+test('missing approval performs metadata lookup only; HOLD suppresses even metadata',()=>{
+ const f=fixture();try{
+  fs.unlinkSync(f.root+'/deploy-guard/'+version+'.deploy.approved');
+  assert.equal(f.run().status,0);
+  assert.equal(fs.readFileSync(f.root+'/calls','utf8').trim().split('\n').length,1);
+  assert.equal(fs.existsSync(f.root+'/deployed'),false);
+  fs.writeFileSync(f.root+'/deploy-guard/HOLD','failed manual handoff');
+  assert.equal(f.run().status,0);
+  assert.equal(fs.readFileSync(f.root+'/calls','utf8').trim().split('\n').length,1);
+ }finally{f.close();}
 });

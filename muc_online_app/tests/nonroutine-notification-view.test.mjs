@@ -8,23 +8,40 @@ test('inbox shows current pending names and explicit read state without renderin
   const html=renderReviewNotifications([notice],escape);assert.match(html,/11\/12/);assert.match(html,/&lt;人员>/);assert.match(html,/未读/);assert.ok(!html.includes('PRIVATE-CANARY'));assert.ok(!html.includes('99'));
   assert.match(renderReviewNotifications(null,escape),/点击查询/);assert.match(renderReviewNotifications([],escape),/没有可办理/);
 });
-test('notice refresh and read preserve opinion drafts; refused navigation does not read or fetch another case',async t=>{
-  const previous=[globalThis.addEventListener,globalThis.removeEventListener,globalThis.confirm];globalThis.addEventListener=()=>{};globalThis.removeEventListener=()=>{};globalThis.confirm=()=>false;
+test('WORK only offers a retry after a failed read and retains drafts during automatic refresh',async t=>{
+  const previous=[globalThis.addEventListener,globalThis.removeEventListener];
+  globalThis.addEventListener=()=>{};globalThis.removeEventListener=()=>{};
   const handlers=new Map(),status={textContent:''},requests=[];
   const root={innerHTML:'',querySelector:()=>status,addEventListener:(type,handler)=>handlers.set(type,handler),removeEventListener(){}};
-  const review={id:'case',state:'IN_REVIEW',submittedCount:0,application:{title:'工作',requestedHours:2},capabilities:{submitOpinion:true},opinions:[],suggestions:[]};
-  let readFails=true;
-  const controller=createReviewWorkbench({root,escapeHtml:escape,accountId:'me',async api(path,options){requests.push({path,options});
-    if(path.endsWith('/read')){if(readFails)throw new Error('当前任务已变化');return {readAt:'read-time'};}
-    if(path.endsWith('/nonroutine-review-notifications'))return {notifications:[structuredClone(notice)]};
-    if(path.endsWith('/case'))return {review};return {items:[],nextCursor:null};
-  }});t.after(()=>{controller.destroy();[globalThis.addEventListener,globalThis.removeEventListener,globalThis.confirm]=previous;});
+  const review={id:'case',state:'IN_REVIEW',submittedCount:0,application:{title:'工作',requestedHours:2},reviewCategories:['其他'],capabilities:{submitOpinion:true},opinions:[],suggestions:[]};
+  let offline=true;
+  const controller=createReviewWorkbench({root,escapeHtml:escape,accountId:'me',notificationsEnabled:true,async api(path,options){
+    requests.push({path,options});
+    if(offline)throw Error('连接中断');
+    if(path.endsWith('/case'))return {review};
+    return {items:[{id:'case',title:'工作',state:review.state,submittedCount:review.submittedCount}],nextCursor:null};
+  }});
+  t.after(()=>{controller.destroy();[globalThis.addEventListener,globalThis.removeEventListener]=previous;});
   await new Promise(resolve=>setImmediate(resolve));
   const click=(attr,dataset={})=>handlers.get('click')({target:{closest:()=>({hasAttribute:name=>name===attr,dataset})}});
-  await click('data-nr-open',{nrOpen:'case'});handlers.get('input')({target:{name:'basis',value:'PRIVATE-DRAFT'}});
-  await click('data-nr-notifications');assert.match(root.innerHTML,/PRIVATE-DRAFT/);assert.equal(controller.hasUnsaved(),true);
-  const before=requests.length;await click('data-nr-notification-open',{nrNotificationOpen:'notice'});assert.equal(requests.length,before);
-  await click('data-nr-notification-read',{nrNotificationRead:'notice'});assert.match(status.textContent,/当前任务已变化/);assert.match(root.innerHTML,/未读/);
-  readFails=false;await click('data-nr-notification-read',{nrNotificationRead:'notice'});assert.match(root.innerHTML,/已读/);assert.match(root.innerHTML,/PRIVATE-DRAFT/);assert.equal(controller.hasUnsaved(),true);
-  assert.equal(requests.filter(item=>item.options).every(item=>item.path.endsWith('/read')),true);
+  assert.match(root.innerHTML,/重新加载/);
+  offline=false;await click('data-nr-retry');
+  assert.doesNotMatch(root.innerHTML,/重新加载|本人评议通知|刷新事项/);
+  const count=requests.length;
+  for(const attr of ['data-nr-notifications','data-nr-refresh','data-nr-notification-read'])await click(attr);
+  assert.equal(requests.length,count);
+  offline=true;await click('data-nr-open',{nrOpen:'case'});
+  assert.match(root.innerHTML,/重新加载/);
+  offline=false;await click('data-nr-retry');
+  assert.match(root.innerHTML,/data-nr-field-review/);
+  review.submittedCount=5;await controller.refresh();
+  assert.match(root.innerHTML,/5\/12/);
+  handlers.get('input')({target:{name:'basis',value:'PRIVATE-DRAFT'}});
+  offline=true;await controller.refresh();
+  assert.match(root.innerHTML,/重新加载/);
+  offline=false;await click('data-nr-retry');
+  assert.match(root.innerHTML,/PRIVATE-DRAFT/);
+  assert.doesNotMatch(root.innerHTML,/重新加载/);
+  assert.equal(controller.hasUnsaved(),true);
+  assert.ok(requests.every(item=>!item.options));
 });

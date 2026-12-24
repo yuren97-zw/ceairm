@@ -25,7 +25,7 @@ bash deploy/tencent/build-release.sh integration-完整SHA /绝对路径/package
 MUC_INTEGRATION_CONFIG=/私有目录/config.json node scripts/check-integration-package.mjs /绝对路径/package.tar.gz 完整SHA --check
 ```
 
-`--serve`在8800保留预览，Ctrl-C仅停止本次应用。校验摘要、版本、解包路径及受限npm链接；执行两次迁移，验证健康、未登录拒绝、合成管理员登录及主要接口。集成Cookie独立，全部真实同步关闭。应用初始化密码只保留在私有配置，不能写进日志。CI使用自己创建的临时数据库及非超级用户，结束仅清理自身资源。
+`--serve`在8800保留预览，Ctrl-C仅停止本次应用。校验摘要、版本、解包路径及受限npm链接；执行两次迁移，验证健康、未登录拒绝、合成管理员登录及主要接口。集成Cookie独立，全部真实同步关闭。应用初始化密码只保留在私有配置，不能写进日志。CI使用自己创建的临时数据库及非超级用户，结束仅清理自身资源。 CI和正式Release构建阶段还将解包后的发行树设为只读（保留执行位），以非root身份验证不可写；DB_PATH、UPLOAD_DIR和acceptance.json均置于独立私有运行目录，结算/维修生命周期验收照常执行。任何写入发行树的依赖均阻断发布。部署与回退的路径硬门在CI内用隔离夹具验证，实际腾讯云运行目录、服务身份和systemd配置仍需要受控维护单独验证。
 
 ## 数据库与业务验证
 

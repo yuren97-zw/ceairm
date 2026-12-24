@@ -285,11 +285,10 @@ test("maintenance hour rules are hidden from workers and dispatchers unless expl
   assert.equal((await request('/api/maintenance/nonroutine-options',{cookie:workerCookie})).res.statusCode,403);
   const formOptions=await request('/api/maintenance/nonroutine-options',{cookie:dispatcherCookie});
   assert.equal(formOptions.res.statusCode,200,JSON.stringify(formOptions.payload));
-  assert.deepEqual(Object.keys(formOptions.payload),['towDefaultHours']);
-  assert.ok(formOptions.payload.towDefaultHours>0);
+  assert.deepEqual(Object.keys(formOptions.payload),[]);
   const newFlight=await request('/api/maintenance/flights',{method:'POST',cookie:dispatcherCookie,body:{date:'2026-11-16',flightNo:'MUNONROUTINE',aircraftNo:'B-NRO',aircraftType:'A320',workKind:'短停'}});
   assert.equal(newFlight.res.statusCode,201,JSON.stringify(newFlight.payload));
-  const newWork=await request(`/api/maintenance/flights/${newFlight.payload.flight.id}/subtasks`,{method:'POST',cookie:dispatcherCookie,body:{cardNo:'05',title:'未提交工作',category:'其他',standardHours:1}});
+  const newWork=await request(`/api/maintenance/flights/${newFlight.payload.flight.id}/subtasks`,{method:'POST',cookie:dispatcherCookie,body:{cardNo:'05',title:'未提交工作',category:'单项工作',standardHours:1}});
   assert.equal(newWork.res.statusCode,201,JSON.stringify(newWork.payload));
   const initialAdmin=await login(template);
   const workHandover=await request('/api/handover',{method:'POST',cookie:initialAdmin,body:{fromTeamId:'TEAM-LINE-1',opportunities:[{flightId:newFlight.payload.flight.id,note:'未提交也可见'}]}});
@@ -312,8 +311,8 @@ test("maintenance hour rules are hidden from workers and dispatchers unless expl
   assignRole(worker.id, "addon_maintenance_rules");
   const authorizedCookie = await login(worker);
   assert.equal((await request("/api/maintenance/rules", { cookie: authorizedCookie })).res.statusCode, 200);
-  const authorizedRules = (await request("/api/maintenance/rules", { cookie: authorizedCookie })).payload.rules;
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: authorizedCookie, body: { rules: authorizedRules } })).res.statusCode, 200);
+  const authorizedRules = (await request("/api/maintenance/rules", { cookie: authorizedCookie })).payload;
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: authorizedCookie, body: { rules: authorizedRules.rules,ruleVersion:authorizedRules.ruleVersion,reason:"复验明确授权" } })).res.statusCode, 200);
 });
 
 test("read-only personnel authorization overview searches within current personnel scope", async () => {
@@ -409,7 +408,7 @@ test("self-scoped participants can report eligible people across teams without w
   const reports = await request(`/api/maintenance/flights/${flightId}/reports`, { cookie });
   assert.equal(reports.res.statusCode, 200, JSON.stringify(reports.payload));
   assert.equal(reports.payload.report.canSubmit, true);
-  assert.equal(reports.payload.report.defaults.towStandardHours, Number(db.prepare("select value from maintenance_hour_rules where rule_type='nonroutineCategoryHours' and name='拖机'").get().value));
+  assert.equal(reports.payload.report.defaults.towStandardHours,undefined);
   assert.equal((await request("/api/maintenance/rules", { cookie })).res.statusCode, 403);
   assert.ok(reports.payload.report.people.some(p => p.id === colleague.personId && p.employeeNo && !p.accountId));
   assert.ok(reports.payload.report.routine.people.some(p => p.id === colleague.personId && p.employeeNo && !p.accountId), JSON.stringify({ candidates: reports.payload.report.routine.people, colleague: db.prepare('select id,data_status,personnel_group_id from personnel where id=?').get(colleague.personId), permissions: login.payload.user.rbacPermissions, scopes: login.payload.user.dataScopes }));
@@ -447,6 +446,14 @@ test("self-scoped participants can report eligible people across teams without w
   assert.equal((await request(`/api/maintenance/flights/${flightId}/reports/routine/draft`, { method: "PUT", cookie: viewerCookie, body: { entries: [], version: 0 } })).res.statusCode, 403);
   assert.equal((await request(`/api/maintenance/flights/${flightId}/reports/routine`, { method: "PUT", cookie: viewerCookie, body: { entries: [] } })).res.statusCode, 403);
   const entries = [{ role: "接机", personId: worker.personId }, { role: "送机", personId: secondWorker.personId }, { role: "接机", personId: colleague.personId }];
+  // Historic short-turn assignments could still include a preflight service role.
+  const incompatible = await request(`/api/maintenance/flights/${flightId}/reports/routine/draft`, {method:"PUT",cookie,body:{entries,version:0}});
+  assert.equal(incompatible.res.statusCode,409);
+  assert.match(incompatible.payload.error,/派工工种/);
+  const repair = {method:"POST",body:{expectedUpdatedAt:viewerReport.payload.report.flight.updatedAt,assignments:[{role:"例行检查",personId:viewer.personId}],removedAssignmentIds:["candidate-viewer"]}};
+  assert.equal((await request(`/api/maintenance/flights/${flightId}/dispatch`,{...repair,cookie})).res.statusCode,403);
+  const repaired = await request(`/api/maintenance/flights/${flightId}/dispatch`,{...repair,cookie:adminCookie});
+  assert.equal(repaired.res.statusCode,200,JSON.stringify(repaired.payload.error));
   const saved = await request(`/api/maintenance/flights/${flightId}/reports/routine/draft`, { method: "PUT", cookie, body: { entries, feedback:"例行草稿说明", version: 0 } });
   assert.equal(saved.res.statusCode, 200, JSON.stringify(saved.payload));
   const routineHandover=await request('/api/handover',{method:'POST',cookie:adminCookie,body:{fromTeamId:'TEAM-LINE-1',opportunities:[{flightId,note:'例行说明同步测试'}]}});
@@ -477,7 +484,7 @@ test("self-scoped participants can report eligible people across teams without w
   const clearedRoutine=await request(`/api/handover/${routineHandover.payload.handover.id}`,{cookie:adminCookie});
   assert.equal(clearedRoutine.payload.opportunities[0].live.routineReport.feedback,'','正式说明清空后不回退到旧草稿');
 
-  const nonroutineItems = [{ temporary: true, title: "跨范围非例行", reportExplanation:"草稿工作内容需可查看", category: "其他", standardHours: 2, entries: [{ role: "主做", personId: colleague.personId }] }];
+  const nonroutineItems = [{ temporary: true, title: "跨范围非例行", reportExplanation:"草稿工作内容需可查看", category: "单项工作", standardHours: 2, entries: [{ role: "主做", personId: colleague.personId }] }];
   const draft = await request(`/api/maintenance/flights/${flightId}/reports/nonroutine/draft`, { method: "PUT", cookie: secondCookie, body: { items: nonroutineItems, version: 0 } });
   const handoverRead = await request('/api/handover', {method:'POST',cookie:adminCookie,body:{fromTeamId:'TEAM-LINE-1',opportunities:[{flightId,note:'保留交接说明'}]}});
   assert.equal(handoverRead.res.statusCode,200,JSON.stringify(handoverRead.payload));
@@ -524,7 +531,7 @@ test("every execution report dialog uses participant report data without loading
   const dialog = source.slice(start, end);
   assert.ok(start >= 0 && end > start);
   assert.match(dialog, /maintenanceService\.getReports\(flightId\)/);
-  assert.match(dialog, /report\.defaults\?\.towStandardHours/);
+  assert.doesNotMatch(dialog, /towStandardHours|towDefaultHours/);
   assert.doesNotMatch(dialog, /ensureMaintenanceRules\(|\/maintenance\/rules/);
   assert.match(source.slice(source.indexOf("const mainWorkHtml ="), source.indexOf("const flightCardHtml =")), /hasRbac\("maintenance\.execute\.submit"\)/);
 });
@@ -572,6 +579,50 @@ test("nonroutine-only participant sees peer dispatch in execution list and detai
   const outsiderLogin = await request("/api/login", { method: "POST", body: { username: outsider.username, password: "muc2026" } });
   const outsiderCookie = String(outsiderLogin.res.headers["Set-Cookie"]).split(";")[0];
   assert.equal((await request(`/api/maintenance/flights/${flightId}?scope=execute`, { cookie: outsiderCookie })).res.statusCode, 404);
+  const base = `/api/maintenance/flights/${flightId}`;
+  const assignments = () => db.prepare("select * from maintenance_assignments where flight_id=? order by id").all(flightId);
+  const original = assignments();
+  const routineLogin = await request("/api/login", {method:"POST", body:{username:routine.username,password:"muc2026"}});
+  const routineCookie = String(routineLogin.res.headers["Set-Cookie"]).split(";")[0];
+  for (const [actorCookie, personId] of [[cookie, nonroutine.personId], [routineCookie, routine.personId]]) {
+    const before = (await request(base+"/reports",{cookie:actorCookie})).payload.report;
+    assert.equal(before.canSubmit,true);
+    const routineSave = await request(base+"/reports/routine/draft",{method:"PUT",cookie:actorCookie,body:{
+      entries:[{role:"接机",personId}],version:before.routine.draft?.version ?? 0
+    }});
+    assert.equal(routineSave.res.statusCode,200,JSON.stringify(routineSave.payload));
+    const current = (await request(base+"/reports",{cookie:actorCookie})).payload.report;
+    const nonroutineSave = await request(base+"/reports/nonroutine",{method:"PUT",cookie:actorCookie,body:{
+      mode:"save",revision:current.nonroutine.revision,draftVersion:current.nonroutine.draft?.version,
+      items:[{id:subtaskId,title:"同机非例行",chapter:"99",category:"其他",standardHours:1,entries:[{role:"主做",personId}]}]
+    }});
+    assert.equal(nonroutineSave.res.statusCode,200,JSON.stringify(nonroutineSave.payload));
+    const reopened = (await request(base+"/reports",{cookie:actorCookie})).payload.report;
+    assert.ok(reopened.routine.entries.some(row=>row.personId===personId));
+    assert.deepEqual(reopened.nonroutine.items[0].entries.map(row=>row.personId),[personId]);
+    assert.deepEqual(assignments(),original,"report saves leave dispatch intact");
+  }
+  const savedDraft = db.prepare("select id,payload_json from maintenance_report_drafts where flight_id=? and report_type='nonroutine'").get(flightId);
+  const sharedItem = {clientId:"peer-shared-draft",title:"同机共享草稿",category:"其他",entries:[{role:"主做",personId:routine.personId}]};
+  db.prepare("update maintenance_report_drafts set payload_json=? where id=?").run(
+    JSON.stringify({...JSON.parse(savedDraft.payload_json),items:[sharedItem]}),savedDraft.id
+  );
+  for (const actorCookie of [cookie,routineCookie]) {
+    const reopened = await request(base+"/reports",{cookie:actorCookie});
+    assert.equal(reopened.res.statusCode,200);
+    assert.equal(reopened.payload.report.nonroutine.draft.items[0].title,sharedItem.title);
+    const listed = await request("/api/maintenance/flights?scope=execute&view=summary",{cookie:actorCookie});
+    assert.equal(listed.payload.flights.find(item=>item.id===flightId)?.nonroutineDraft?.items[0]?.title,sharedItem.title);
+  }
+  const version = (await request(base+"/reports",{cookie})).payload.report.routine.draft.version;
+  const removal = await request(`/api/maintenance/subtasks/${subtaskId}/dispatch`,{method:"POST",cookie:adminCookie,body:{
+    expectedUpdatedAt:db.prepare("select updated_at from maintenance_flights where id=?").get(flightId).updated_at,
+    assignments:[{role:"主做",personId:routine.personId}],removedAssignmentIds:["execute-peer-a3"]
+  }});
+  assert.equal(removal.res.statusCode,200,JSON.stringify(removal.payload));
+  const blocked = await request(base+"/reports/routine/draft",{method:"PUT",cookie,body:{version,entries:[]}});
+  assert.ok([400,403,404].includes(blocked.res.statusCode),JSON.stringify(blocked.payload));
+
 });
 
 test.after(async () => {
@@ -995,6 +1046,9 @@ test("cadres are dispatchable and reportable but remain outside capability and d
   const template = db.prepare("select * from users where id='54002010'").get();
   const dispatcher = createMaintenanceTestAccount(template, { id: "cadre-policy-dispatcher", name: "干部派工测试调度" });
   const cadre = createMaintenanceTestAccount(template, { id: "cadre-policy-worker", name: "干部派工测试人员" });
+  const peer = createMaintenanceTestAccount(template, {id:"weight-peer",name:"同班组成员"});
+  const other = createMaintenanceTestAccount(template, {id:"weight-other",name:"其他班组成员"});
+  db.prepare("update personnel set administrative_team_id=null where id=?").run(other.personId);
   let flightId = "";
   try {
     const stamp = new Date().toISOString();
@@ -1044,6 +1098,7 @@ test("cadres are dispatchable and reportable but remain outside capability and d
       values(?,'flight',?,?,?,?,?,?,?,?,?,'已确认',?,?)`).run(`cadre-hours-${flightId}`,flightId,flightId,`cadre-assignment-${flightId}`,cadre.personId,cadre.name,"干部","接机","维修机会",1.25,stamp,stamp);
     const cadreStats = await request("/api/maintenance/stats/personal?month=2026-10", { cookie:cadreLogin.cookie });
     assert.equal(cadreStats.res.statusCode, 200);
+    assert.equal(cadreStats.payload.teamWeights, null);
     assert.equal(cadreStats.payload.metrics.monthHours, 1.25);
     assert.equal(cadreStats.payload.departmentComparison.available, false);
     assert.equal(cadreStats.payload.departmentComparison.reason, "not_participant");
@@ -1062,9 +1117,28 @@ test("cadres are dispatchable and reportable but remain outside capability and d
     const partialStats = await request("/api/maintenance/stats/personal?month=2026-10", { cookie:dispatchLogin.cookie });
     assert.equal(partialStats.payload.departmentComparison.available, false);
     assert.equal(partialStats.payload.departmentComparison.reason, "incomplete_scope");
+    const emptyMonth = await request("/api/maintenance/stats/personal?month=2085-02", {cookie:dispatchLogin.cookie});
+    assert.deepEqual(emptyMonth.payload.teamWeights, {routine:null, nonroutine:null});
+    const addHours = db.prepare(`insert into maintenance_hour_results
+      (id,owner_type,owner_id,flight_id,assignment_id,person_id,user_name,team,role,source,hours,status,created_at,updated_at)
+      values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`);
+    for (const [type, hours, status] of [['flight',3,'已确认'],['subtask',1,'已确认'],['subtask',4,'待复核']]) {
+      const id = 'weight-'+type+status;
+      addHours.run(id,type,type==='flight'?flightId:id,flightId,id,dispatcher.personId,dispatcher.name,'一组','主做','维修机会',hours,status,stamp,stamp);
+    }
+    addHours.run('weight-peer-flight','flight',flightId,flightId,'peer-flight',peer.personId,peer.name,'一组','接机','维修机会',8,'已确认',stamp,stamp);
+    addHours.run('weight-peer-task','subtask','peer-task',flightId,'peer-task',peer.personId,peer.name,'一组','主做','维修机会',1,'已确认',stamp,stamp);
+    const categoryStats = await request('/api/maintenance/stats/personal?month=2026-10',{cookie:dispatchLogin.cookie});
+    const {teamWeights, monthlyHours} = categoryStats.payload;
+    assert.equal(monthlyHours.nonroutine.pending,4);
+    assert.equal(teamWeights.routine.contributionPercent,27.3);
+    assert.equal(teamWeights.routine.gapHours,5);
+    assert.equal(teamWeights.nonroutine.contributionPercent,50);
+    assert.equal(teamWeights.nonroutine.isHighest,true);
     db.prepare("update rbac_user_scopes set scope_type='self',scope_id='' where user_id=? and module='maintenance'").run(dispatcher.id);
     const selfStats = await request("/api/maintenance/stats/personal?month=2026-10", { cookie:dispatchLogin.cookie });
     assert.equal(selfStats.res.statusCode,200);
+    assert.equal(selfStats.payload.teamWeights, null);
     assert.equal(selfStats.payload.teamComparison.available,false);
     assert.equal(selfStats.payload.teamComparison.reason,'incomplete_scope');
     assert.equal(selfStats.payload.teamComparison.memberCount,undefined);
@@ -1088,7 +1162,7 @@ test("cadres are dispatchable and reportable but remain outside capability and d
       db.prepare("delete from maintenance_logs where flight_id=?").run(flightId);
       db.prepare("delete from maintenance_flights where id=?").run(flightId);
     }
-    for (const account of [dispatcher, cadre]) {
+    for (const account of [dispatcher, cadre, peer, other]) {
       db.prepare("delete from sessions where user_id=?").run(account.id);
       db.prepare("delete from rbac_user_scopes where user_id=?").run(account.id);
       db.prepare("delete from rbac_user_roles where user_id=?").run(account.id);
@@ -1522,9 +1596,13 @@ test("additional work import requires chapters, skips duplicate projects and rol
   const rows = [
     { ...base, externalWorkNo: "nr-001", chapter: "25", title: "工卡工作", category: "工卡指令", standardHours: 1.2 },
     { ...base, externalWorkNo: "NR-002", chapter: "26", title: "单项工作", category: "单项工作", standardHours: 0.5 },
-    { ...base, externalWorkNo: "NR-003", chapter: "09", title: "拖机", category: "拖机", standardHours: 3 },
-    { ...base, externalWorkNo: "NR-004", chapter: "27", title: "其他工作", category: "其他", standardHours: 0.4, reportExplanation: "说明", priority: "重要", remark: "备注" }
+    { ...base, externalWorkNo: "NR-003", chapter: "09", title: "拖机", category: "工卡指令", standardHours: 3 },
+    { ...base, externalWorkNo: "NR-004", chapter: "27", title: "其他工作", category: "单项工作", standardHours: 0.4, reportExplanation: "说明", priority: "重要", remark: "备注" }
   ];
+  const oldDirect=await request("/api/maintenance/subtasks/import",{method:"POST",cookie,body:{rows:[rows[0],{...rows[2],category:"工时平均分配"}]}});
+  assert.equal(oldDirect.res.statusCode,409);
+  assert.match(oldDirect.payload.errors[0].detail,/选择适用项目/);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_subtasks where flight_id=?").get(flightId).n),0);
   const imported = await request("/api/maintenance/subtasks/import", { method: "POST", cookie, body: { rows } });
   assert.equal(imported.res.statusCode, 200, JSON.stringify(imported.payload));
   assert.equal(imported.payload.created, 4);
@@ -1570,8 +1648,8 @@ test("additional work import requires chapters, skips duplicate projects and rol
 
   const atomic = await request("/api/maintenance/subtasks/import", {
     method: "POST", cookie, body: { rows: [
-      { ...base, chapter: "25", title: "应回滚", category: "其他", standardHours: 0.5 },
-      { ...base, chapter: "25", title: "非法工时", category: "其他", standardHours: 0.55 }
+      { ...base, chapter: "25", title: "应回滚", category: "单项工作", standardHours: 0.5 },
+      { ...base, chapter: "25", title: "非法工时", category: "单项工作", standardHours: 0.55 }
     ] }
   });
   assert.equal(atomic.res.statusCode, 400);
@@ -1579,7 +1657,7 @@ test("additional work import requires chapters, skips duplicate projects and rol
 
   db.prepare("update maintenance_flights set status='待复核' where id=?").run(flightId);
   const protectedImport = await request("/api/maintenance/subtasks/import", {
-    method: "POST", cookie, body: { rows: [{ ...base, chapter: "25", title: "状态保护", category: "其他", standardHours: 0.5 }] }
+    method: "POST", cookie, body: { rows: [{ ...base, chapter: "25", title: "状态保护", category: "单项工作", standardHours: 0.5 }] }
   });
   assert.equal(protectedImport.res.statusCode, 409);
   assert.equal(Number(db.prepare("select count(*) as total from maintenance_subtasks where flight_id=?").get(flightId).total), 5);
@@ -1913,7 +1991,7 @@ test("file import commits into the original shared draft, survives replay and ca
   const created = await request("/api/maintenance/flights", { method: "POST", cookie, body: identity });
   assert.equal(created.res.statusCode, 201);
   const flightId = created.payload.flight.id;
-  const manual = { clientId: "original-manual", category: "其他", title: "原人工项目", chapter: "25", standardHours: "", reportExplanation: "原文字", entries: [], legacyDetail: "保留" };
+  const manual = { clientId: "original-manual", category: "单项工作", title: "原人工项目", chapter: "25", standardHours: "", reportExplanation: "原文字", entries: [], legacyDetail: "保留" };
   const stamp = new Date().toISOString();
   db.prepare(`insert into maintenance_report_drafts(id,flight_id,report_type,payload_json,version,created_at,updated_at)
     values(?,?,'nonroutine',?,4,?,?)`).run(`import-commit-draft-${flightId}`, flightId, JSON.stringify({ items: [manual], legacyTopLevel: true }), stamp, stamp);
@@ -1962,7 +2040,7 @@ test("file import commits into the original shared draft, survives replay and ca
     } });
     assert.equal(dispatched.res.statusCode, 200, JSON.stringify(dispatched.payload));
     const manualAdded = await request(`/api/maintenance/flights/${flightId}/subtasks`, { method: "POST", cookie, body: {
-      title: "已有正式工作", category: "其他", chapter: "25", standardHours: 2
+      title: "已有正式工作", category: "单项工作", chapter: "25", standardHours: 2
     } });
     assert.equal(manualAdded.res.statusCode, 201, JSON.stringify(manualAdded.payload));
     assert.deepEqual(db.prepare("select * from maintenance_report_drafts where flight_id=?").get(flightId), originalSaved);
@@ -2120,7 +2198,7 @@ test("nonroutine shared draft keeps incomplete text, rejects stale saves and del
   const original = snapshot();
   const items = [
     { clientId: "manual-one", title: "液压管路检查", chapter: "", category: "单项工作", standardHours: "", reportExplanation: "", entries: [] },
-    { clientId: "manual-two", title: "客舱设备检查", chapter: "25", category: "其他", standardHours: "", reportExplanation: "检查范围待补充", entries: [] }
+    { clientId: "manual-two", title: "客舱设备检查", chapter: "25", category: "单项工作", standardHours: "", reportExplanation: "检查范围待补充", entries: [] }
   ];
   const save = body => request(url, { method: "PUT", cookie, body });
   const first = await save({ items, version: 0 });
@@ -2214,7 +2292,7 @@ async function supplementalWorkFixture(name) {
   }
   db.prepare("update maintenance_flights set status='已提报' where id=?").run(id);
   const user = maintenancePerson(login.payload.user);
-  const item = title => ({ temporary: true, title, category: "其他", standardHours: 2, entries: [{ personId: user.personId, role: "主作" }] });
+  const item = title => ({ temporary: true, title, category: "单项工作", standardHours: 2, entries: [{ personId: user.personId, role: "主作" }] });
   const report = body => request(`/api/maintenance/flights/${id}/report-confirmation`, { method: "POST", cookie, body });
   const getReview = async () => (await request(`/api/maintenance/flights/${id}/review`, { cookie })).payload.review;
   const putReview = async fields => {
@@ -2344,7 +2422,7 @@ test('manual source drafts save without formal work and submit through the origi
       const deleted=await call(`/api/maintenance/flights/${extra.id}`,{reason:'删除手工来源演练'},'DELETE');assert.equal(deleted.res.statusCode,200,JSON.stringify(deleted.payload));
       const tombstone=db.prepare('select * from maintenance_nonroutine_manual_sources where flight_id=?').get(extra.id);assert.equal(tombstone.state,'DELETED');assert.equal(tombstone.fingerprint,sourceBefore.fingerprint);assert.equal(tombstone.client_id,sourceBefore.client_id);
       const removalAudit=db.prepare("select detail from maintenance_logs where flight_id=? and action='delete_flight'").get(extra.id);assert.ok(removalAudit);assert.deepEqual(JSON.parse(removalAudit.detail).before.manualSources,[{fingerprint:sourceBefore.fingerprint,client_id:sourceBefore.client_id,subtask_id:sourceBefore.subtask_id,state:sourceBefore.state}]);
-      if(submitSource)assert.equal(db.prepare('select state from maintenance_nonroutine_review_cases where flight_id=?').get(extra.id).state,'CANCELLED');
+      if(submitSource)assert.equal(db.prepare('select state from maintenance_nonroutine_review_cases where flight_id=?').get(extra.id).state,'IN_REVIEW');
       assert.equal((await call(`/api/maintenance/flights/${extra.id}`,{reason:'重复删除'},'DELETE')).res.statusCode,404);
     }
   }finally{for(const [index,key]of flags.entries())if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];}
@@ -2356,7 +2434,7 @@ test('generic legacy content mutations roll back report invalidation on audit fa
  const task=db.prepare('select * from maintenance_subtasks where flight_id=?').get(f.id),snapshot=()=>Object.fromEntries(['maintenance_subtasks','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_sortie_results','maintenance_logs'].map(table=>[table,db.prepare(`select * from ${table} where flight_id=? order by id`).all(f.id)]));
  const variants=[{path:`/api/maintenance/flights/${f.id}/subtasks`,method:'POST',action:'create_subtask'},{path:`/api/maintenance/subtasks/${task.id}`,method:'PUT',action:'update_subtask'}];
  for(const variant of variants){
-  const before=snapshot(),flightBefore=db.prepare('select * from maintenance_flights where id=?').get(f.id),payload={title:'原内容维护事务测试',category:'其他',standardHours:2};
+  const before=snapshot(),flightBefore=db.prepare('select * from maintenance_flights where id=?').get(f.id),payload={title:'原内容维护事务测试',category:'单项工作',standardHours:2};
   const drop=installFailureTrigger('fail_content_audit','maintenance_logs','insert',`new.action='${variant.action}'`,'injected content audit failure');
   try{const result=await request(variant.path,{method:variant.method,cookie:f.cookie,body:payload});assert.equal(result.res.statusCode,500);assert.deepEqual(snapshot(),before);assert.deepEqual(db.prepare('select * from maintenance_flights where id=?').get(f.id),flightBefore);}finally{drop();}
   for(const change of ['actor','finalized']){
@@ -2453,7 +2531,7 @@ test("ordinary imported draft standard choices recheck catalog and execution per
 
 test("later exact standard requires explicit imported reference and invalidation rejects without changing the original draft", async () => {
   const f=await supplementalWorkFixture('MUUNIQUESTANDARD');db.prepare("update maintenance_flights set status='已派工',aircraft_type='A320' where id=?").run(f.id);
-  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'],previous=flags.map(k=>process.env[k]);
+  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_AIRCRAFT_ENABLED'],previous=flags.map(k=>process.env[k]);
   const api=(path,body,method='POST')=>request(path,{method,cookie:f.cookie,body});
   const snapshot=()=>Object.fromEntries(['maintenance_report_drafts','maintenance_nonroutine_import_sources','maintenance_subtasks','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_sortie_results','maintenance_nonroutine_review_cases','maintenance_nonroutine_assessments','maintenance_logs','maintenance_report_source_journal'].map(table=>[table,db.prepare(`select * from ${table} where flight_id=? order by ${table==='maintenance_nonroutine_import_sources'?'fingerprint':table==='maintenance_nonroutine_assessments'?'subtask_id':'id'}`).all(f.id)]));
   try{
@@ -2473,8 +2551,9 @@ test("later exact standard requires explicit imported reference and invalidation
     const savedFacts=snapshot();
     db.prepare("update maintenance_standard_versions set status='WITHDRAWN' where id='unique-import-late-standard-v1'").run();
     try{const rejected=await submit(chosen,saved.payload.draft.version);assert.equal(rejected.res.statusCode,409,JSON.stringify(rejected.payload));assert.deepEqual(snapshot(),savedFacts);}finally{db.prepare("update maintenance_standard_versions set status='PUBLISHED' where id='unique-import-late-standard-v1'").run();}
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
     db.prepare("update maintenance_flights set aircraft_type='B737' where id=?").run(f.id);
-    try{const rejected=await submit(chosen,saved.payload.draft.version);assert.equal(rejected.res.statusCode,409,JSON.stringify(rejected.payload));assert.deepEqual(snapshot(),savedFacts);}finally{db.prepare("update maintenance_flights set aircraft_type='A320' where id=?").run(f.id);}
+    try{const rejected=await submit(chosen,saved.payload.draft.version);assert.equal(rejected.res.statusCode,409,JSON.stringify(rejected.payload));assert.deepEqual(snapshot(),savedFacts);}finally{delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;db.prepare("update maintenance_flights set aircraft_type='A320' where id=?").run(f.id);}
     const account=db.prepare('select status from users where id=?').get(f.user.id);db.prepare("update users set status='inactive' where id=?").run(f.user.id);
     try{const rejected=await submit(chosen,saved.payload.draft.version);assert.equal(rejected.res.statusCode,403,JSON.stringify(rejected.payload));assert.deepEqual(snapshot(),savedFacts);}finally{db.prepare('update users set status=? where id=?').run(account.status,f.user.id);}
     db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,status,admission_decision,effective_at,published_by,published_at,created_at) values('unique-import-late-standard-v2','unique-import-late-standard',2,'试车','984','唯一后来发布标准','右侧独立范围',2.5,'["A320"]','PUBLISHED','INCLUDE',?,'54002010',?,?)`).run(stamp,stamp,stamp);
@@ -2619,8 +2698,8 @@ test("imported formal reports create one case and reserved channel per unlisted 
     process.env.MUC_NONROUTINE_SUBMISSION_ENABLED="1";
     const content = ["date,aircraftNo,workKind,flightNo,title,chapter,category,content,standardHours",
       `2026-09-04,BTEST,停场,MUNRFORMAL,新液压功能测试,991,单项工作,左侧独立测试,9999`,
-      `2026-09-04,BTEST,停场,MUNRFORMAL,新三方独立测试,992,三方附加,右侧独立测试,9999`,
-      `2026-09-04,BTEST,停场,MUNRFORMAL,新除冰独立测试,993,人工除冰,外侧独立测试,9999`].join("\n");
+      `2026-09-04,BTEST,停场,MUNRFORMAL,新试车独立测试,992,试车,右侧独立测试,9999`,
+      `2026-09-04,BTEST,停场,MUNRFORMAL,新工卡独立测试,993,工卡指令,外侧独立测试,9999`].join("\n");
     const preview = await call("/api/maintenance/subtasks/import/files/preview",{filename:"formal.csv",contentBase64:Buffer.from(content).toString("base64")});
     assert.equal(preview.res.statusCode,200,JSON.stringify(preview.payload));
     const commit = await call(`/api/maintenance/subtasks/import/batches/${preview.payload.batchId}/commit`,{requestId:"formal-commit-one",revision:preview.payload.revision,
@@ -2672,11 +2751,10 @@ test("imported formal reports create one case and reserved channel per unlisted 
     assertNoHours();
     const report = (await request(`/api/maintenance/flights/${f.id}/reports`,{cookie:f.cookie})).payload.report;
     assert.ok(report.nonroutine.items.every(item=>item.standardHours===null && item.hourAssessment.pending));
-    const equal = report.nonroutine.items.find(item=>item.category==='三方附加').hourAssessment;
+    const equal = report.nonroutine.items.find(item=>item.category==='试车').hourAssessment;
     assert.deepEqual(equal.personalEstimates,[{personId:f.user.personId,hours:3}]);
-    const undecided = report.nonroutine.items.find(item=>item.category==='人工除冰').hourAssessment;
-    assert.equal(undecided.estimateUnavailable,true);
-    assert.deepEqual(undecided.personalEstimates,[{personId:f.user.personId,hours:null}]);
+    const card = report.nonroutine.items.find(item=>item.category==='工卡指令').hourAssessment;
+    assert.deepEqual(card.personalEstimates,[{personId:f.user.personId,hours:4}]);
     const finalized = await f.report({nonroutineItems:report.nonroutine.items.map(item=>({...item,standardHours:item.hourAssessment.requestedHours}))});
     assert.equal(finalized.res.statusCode,200,JSON.stringify(finalized.payload));
     assert.equal(finalized.payload.flight.status,'待复核');
@@ -2708,7 +2786,7 @@ test("imported formal reports create one case and reserved channel per unlisted 
     assert.equal(invalidSource.res.statusCode,409);
   db.prepare("update maintenance_nonroutine_review_channels set state='WAITING_REVIEW' where case_id=?").run(cases[0].id);
     const cancellationBefore={flight:db.prepare('select * from maintenance_flights where id=?').get(f.id),tasks:db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id),cases:db.prepare('select * from maintenance_nonroutine_review_cases where flight_id=? order by id').all(f.id),channels:db.prepare('select * from maintenance_nonroutine_review_channels where case_id in (select id from maintenance_nonroutine_review_cases where flight_id=?) order by id').all(f.id)};
-    const cancelRollback=installFailureTrigger('fail_source_cancel_audit','maintenance_nonroutine_review_events','insert',"new.event_type='CANCELLED_BY_SOURCE_REMOVAL'",'injected cancellation audit failure');
+    const cancelRollback=installFailureTrigger('fail_source_cancel_audit','maintenance_nonroutine_review_events','insert',"new.event_type='REPORT_SOURCE_WITHDRAWN'",'injected cancellation audit failure');
     try{
       const failed=await request(`/api/maintenance/flights/${f.id}`,{method:'DELETE',cookie:f.cookie,body:{reason:'隔离库验证取消审计失败回滚'}});assert.equal(failed.res.statusCode,500);
       assert.deepEqual(db.prepare('select * from maintenance_flights where id=?').get(f.id),cancellationBefore.flight);
@@ -2719,7 +2797,7 @@ test("imported formal reports create one case and reserved channel per unlisted 
     const directCase=cases[0],directPath=`/api/maintenance/subtasks/${directCase.subtask_id}`,directReason='隔离库验证待审单项单独作废';
     db.prepare('update maintenance_nonroutine_assessments set effective_hours=0 where subtask_id=?').run(directCase.subtask_id);
     try{assert.equal((await request(directPath,{method:'DELETE',cookie:f.cookie,body:{reason:directReason}})).res.statusCode,409);assert.ok(db.prepare('select id from maintenance_subtasks where id=?').get(directCase.subtask_id));}finally{db.prepare('update maintenance_nonroutine_assessments set effective_hours=null where subtask_id=?').run(directCase.subtask_id);}
-    const directRollback=installFailureTrigger('fail_direct_cancel_audit','maintenance_nonroutine_review_events','insert',"new.event_type='CANCELLED_BY_SOURCE_REMOVAL'",'injected direct cancellation audit failure');
+    const directRollback=installFailureTrigger('fail_direct_cancel_audit','maintenance_nonroutine_review_events','insert',"new.event_type='REPORT_SOURCE_WITHDRAWN'",'injected direct cancellation audit failure');
     try{
       assert.equal((await request(directPath,{method:'DELETE',cookie:f.cookie,body:{reason:directReason}})).res.statusCode,500);
       assert.deepEqual(db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id),cancellationBefore.tasks);
@@ -2732,10 +2810,11 @@ test("imported formal reports create one case and reserved channel per unlisted 
     assert.equal(db.prepare('select state from maintenance_nonroutine_import_sources where subtask_id=?').get(directCase.subtask_id).state,'DELETED');
     const deleted = await request(`/api/maintenance/flights/${f.id}`,{method:'DELETE',cookie:f.cookie,body:{reason:'隔离库验证待审来源随机会作废'}});
     assert.equal(deleted.res.statusCode,200,JSON.stringify(deleted.payload));
-    assert.ok(db.prepare("select state from maintenance_nonroutine_review_cases where flight_id=?").all(f.id).every(item=>item.state==='CANCELLED'));
-    assert.ok(db.prepare("select state from maintenance_nonroutine_review_channels where case_id in (select id from maintenance_nonroutine_review_cases where flight_id=?)").all(f.id).every(item=>item.state==='CANCELLED_CLOSED'));
+    assert.ok(db.prepare("select state from maintenance_nonroutine_review_cases where flight_id=?").all(f.id).every(item=>item.state==='IN_REVIEW'));
+    assert.ok(db.prepare("select state from maintenance_nonroutine_review_channels where case_id in (select id from maintenance_nonroutine_review_cases where flight_id=?)").all(f.id).every(item=>item.state==='WAITING_REVIEW'));
     assert.ok(db.prepare("select state from maintenance_nonroutine_import_sources where flight_id=?").all(f.id).every(item=>item.state==='DELETED'));
-    for(const item of cases){const cancelled=db.prepare("select * from maintenance_nonroutine_review_events where case_id=? and event_type='CANCELLED_BY_SOURCE_REMOVAL'").all(item.id);assert.equal(cancelled.length,1);const detail=JSON.parse(cancelled[0].detail_json);assert.equal(detail.sourceAction,item.id===directCase.id?'SUBTASK_REMOVAL':'OPPORTUNITY_REMOVAL');assert.equal(detail.qualification.accountId,f.user.id);assert.equal(detail.reason,item.id===directCase.id?directReason:'隔离库验证待审来源随机会作废');assert.equal(detail.ledgerChanged,false);}
+    for(const item of cases){const cancelled=db.prepare("select * from maintenance_nonroutine_review_events where case_id=? and event_type='REPORT_SOURCE_WITHDRAWN'").all(item.id);assert.equal(cancelled.length,1);const detail=JSON.parse(cancelled[0].detail_json);assert.equal(detail.sourceAction,item.id===directCase.id?'SUBTASK_REMOVAL':'OPPORTUNITY_REMOVAL');assert.equal(cancelled[0].actor_id,f.user.id);assert.equal(detail.reason,item.id===directCase.id?directReason:'隔离库验证待审来源随机会作废');assert.equal(detail.facts.workItemId,item.subtask_id);
+      const retained=await request(`/api/maintenance/nonroutine-reviews/${item.id}`,{cookie:f.cookie});assert.equal(retained.res.statusCode,200);assert.equal(retained.payload.review.sourceFacts.detached,true);}
   } finally {
     flags.forEach((key,index)=>{if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];});
   }
@@ -2744,14 +2823,14 @@ test("imported formal reports create one case and reserved channel per unlisted 
 test("imported published standards keep frozen values, equal unique people and explicit zero alongside legacy work", async () => {
   const f = await supplementalWorkFixture("MUNRSTANDARD");
   db.prepare("update maintenance_flights set status='已派工',aircraft_type='A320' where id=?").run(f.id);
-  const legacy = await request(`/api/maintenance/flights/${f.id}/subtasks`,{method:'POST',cookie:f.cookie,body:{title:'原正式项目',category:'其他',standardHours:2}});
+  const legacy = await request(`/api/maintenance/flights/${f.id}/subtasks`,{method:'POST',cookie:f.cookie,body:{title:'原正式项目',category:'单项工作',standardHours:2}});
   assert.equal(legacy.res.statusCode,201,JSON.stringify(legacy.payload));
   const legacyTask = db.prepare("select * from maintenance_subtasks where flight_id=?").get(f.id);
   db.prepare("update maintenance_flights set status='已派工' where id=?").run(f.id);
   const other = createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:'nr-standard-other',name:'标准参与人'});
   const flags = ['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'];
   const previous = flags.map(key=>process.env[key]);
-  const standards = ['拖机','三方附加','试车'].map((category,index)=>({id:`formal-standard-${index}`,category,chapter:`99${index+5}`,title:`独立已收录项目${index}`,scope:`标准施工范围${index}`,hours:index===2?0:1.5}));
+  const standards = ['工卡指令','拖机','试车'].map((category,index)=>({id:`formal-standard-${index}`,category,chapter:`99${index+5}`,title:`独立已收录项目${index}`,scope:`标准施工范围${index}`,hours:index===2?0:1.5}));
   try {
     process.env.MUC_MAINTENANCE_V101='draft';process.env.MUC_NONROUTINE_REVIEW_ENABLED='1';process.env.MUC_NONROUTINE_SUBMISSION_ENABLED='1';
     const stamp='2026-01-01T00:00:00Z';
@@ -2767,8 +2846,8 @@ test("imported published standards keep frozen values, equal unique people and e
       rows:preview.payload.results.map(({rowNumber,flightId,expectedUpdatedAt,draftVersion,matchDigest})=>({rowNumber,flightId,expectedUpdatedAt,draftVersion,matchDigest}))}});
     assert.equal(commit.payload.summary.created,3,JSON.stringify(commit.payload));
     const report=(await request(`/api/maintenance/flights/${f.id}/reports`,{cookie:f.cookie})).payload.report;
-    const imported=report.nonroutine.draft.items.map(item=>({...item,temporary:true,entries:[{personId:f.user.personId,role:'主做'},{personId:other.personId,role:'主做'},...(item.category==='三方附加'?[{personId:f.user.personId,role:'检验'}]:[])]}));
-    const items=[{id:legacyTask.id,title:legacyTask.title,category:'其他',standardHours:2,entries:[{personId:f.user.personId,role:'主做'}]},...imported];
+    const imported=report.nonroutine.draft.items.map(item=>({...item,temporary:true,entries:[{personId:f.user.personId,role:'主做'},{personId:other.personId,role:'主做'}]}));
+    const items=[{id:legacyTask.id,title:legacyTask.title,category:'单项工作',standardHours:2,entries:[{personId:f.user.personId,role:'主做'}]},...imported];
     const submit=next=>request(`/api/maintenance/flights/${f.id}/reports/nonroutine`,{method:'PUT',cookie:f.cookie,body:{mode:'submit',items:next,draftVersion:report.nonroutine.draft.version,revision:report.nonroutine.revision}});
     assert.equal((await submit(items.map((item,index)=>index===1?{...item,standardHours:9999}:item))).res.statusCode,409);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_assessments where flight_id=?').get(f.id).n),0);
@@ -2778,7 +2857,7 @@ test("imported published standards keep frozen values, equal unique people and e
     assert.equal(Number(db.prepare("select count(*) n from maintenance_nonroutine_assessments where flight_id=? and source_kind='STANDARD'").get(f.id).n),3);
     const assertBudget=()=>assert.equal(Number(db.prepare('select sum(hours) hours from maintenance_hour_results where flight_id=?').get(f.id).hours),5);
     assertBudget();
-    const equalTask=db.prepare("select id from maintenance_subtasks where flight_id=? and category='三方附加'").get(f.id);
+    const equalTask=db.prepare("select id from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
     const personTotals=db.prepare("select person_id,sum(hours) hours from maintenance_hour_results where owner_type='subtask' and owner_id=? group by person_id").all(equalTask.id);
     assert.ok(personTotals.every(item=>Number(item.hours)===0.75));
     const current=(await request(`/api/maintenance/flights/${f.id}/reports`,{cookie:f.cookie})).payload.report;
@@ -2797,6 +2876,10 @@ test("imported published standards keep frozen values, equal unique people and e
 });
 
 test('standard management APIs default off and enforce full scope, immutable publication gates and request replay',async()=>{
+  const aircraftFlag=process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+  process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+  try {
+
   const flag=process.env.MUC_STANDARDS_MANAGEMENT_ENABLED;
   const rootLogin=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
   const cookie=String(rootLogin.res.headers['Set-Cookie']).split(';')[0];
@@ -2830,6 +2913,10 @@ test('standard management APIs default off and enforce full scope, immutable pub
     const withdrawn=await request(`${url}/${id}/withdraw`,{method:'POST',cookie:managerCookie,body:{clientId:'api-withdraw',revision:2,versionId,reason:'撤回隔离测试草稿'}});assert.equal(withdrawn.res.statusCode,200);assert.equal(withdrawn.payload.standard.status,'DISABLED');
     assert.equal(withdrawn.payload.history.length,3);assert.equal(withdrawn.payload.versions[0].status,'WITHDRAWN');
   }finally{if(flag===undefined)delete process.env.MUC_STANDARDS_MANAGEMENT_ENABLED;else process.env.MUC_STANDARDS_MANAGEMENT_ENABLED=flag;}
+  } finally {
+    if(aircraftFlag===undefined) delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    else process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED=aircraftFlag;
+  }
 });
 
 test('standard publication foundation uses explicit synthetic authority while publisher role remains unassigned and public writes default off',async t=>{
@@ -2852,6 +2939,10 @@ test('standard publication foundation uses explicit synthetic authority while pu
 });
 
 test('independent standard review APIs reuse private twelve-person rounds without opportunity or ledger writes or automatic publication',async()=>{
+  const aircraftFlag=process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+  process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+  try {
+
   const standardFlags=['MUC_STANDARDS_MANAGEMENT_ENABLED','MUC_STANDARDS_REVIEW_ENABLED','MUC_STANDARDS_NOTIFICATIONS_ENABLED','MUC_STANDARDS_PUBLICATION_ENABLED'],previous=standardFlags.map(key=>process.env[key]),template=db.prepare("select * from users where id='54002010'").get();
   const login=async username=>{const result=await request('/api/login',{method:'POST',body:{username,password:'muc2026'}});assert.equal(result.res.statusCode,200);return String(result.res.headers['Set-Cookie']).split(';')[0];};
   const cookie=await login('54002010');
@@ -2962,6 +3053,10 @@ test('independent standard review APIs reuse private twelve-person rounds withou
     assert.deepEqual(snapshot(),genericFacts);
 
   }finally{if(aircraftBefore)db.prepare("update settings set value=?,updated_at=? where key='maintenance_aircraft_hours_v1'").run(aircraftBefore.value,aircraftBefore.updated_at);else db.prepare("delete from settings where key='maintenance_aircraft_hours_v1'").run();for(const [index,key] of standardFlags.entries())if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];}
+  } finally {
+    if(aircraftFlag===undefined) delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    else process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED=aircraftFlag;
+  }
 });
 
 test("nonroutine review APIs enforce real account scopes, nominated seats and private opinions", async () => {
@@ -2985,7 +3080,7 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
   db.prepare(`insert into maintenance_nonroutine_review_cases(id,flight_id,subtask_id,report_batch_id,application_revision,application_json,participants_json,policy_json,applicant_account_id,state,revision,created_at,updated_at)
     values(?,?,?,?,1,?,?,?,?,'IN_REVIEW',1,?,?)`).run(caseId,f.id,task.id,batch.id,
       JSON.stringify({ category:"其他",chapter:"29",title:task.title,workScope:"隔离测试范围",requestedHours:2 }),
-      JSON.stringify([{personId:f.user.personId,role:"主做"}]),JSON.stringify(sourcePolicy),f.user.id,stamp,stamp);
+      JSON.stringify([{personId:f.user.personId,role:"主做"},{personId:f.user.personId,role:"检验"}]),JSON.stringify(sourcePolicy),f.user.id,stamp,stamp);
   const template = db.prepare("select * from users where id='54002010'").get();
   const assignRole = (account, code) => {
     const role = db.prepare("select id from rbac_roles where code=?").get(code);
@@ -3055,26 +3150,36 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
     assert.equal(suggested.payload.review.suggestions[0].proposedValue,"29-10");
     assert.equal(suggested.payload.review.application.chapter,"29");
     assert.equal((await request(`${url}/suggestions`,{method:"POST",cookie:reviewerCookie,body:{...suggestion,hours:2}})).res.statusCode,400);
+    const lastSuggestion = { ...suggestion, clientId:"real-api-before-seal", proposedValue:"29-11" };
     for (const [index, reviewer] of reviewers.entries()) {
       const cookie = await login(reviewer);
+      if (index === reviewers.length - 1) {
+        const saved = await request(`${url}/suggestions`,{method:"POST",cookie,body:lastSuggestion});
+        assert.equal(saved.res.statusCode,200,JSON.stringify(saved.payload));
+        assert.equal(saved.payload.review.state,"IN_REVIEW");
+        assert.ok(saved.payload.review.suggestions.some(entry=>entry.proposedValue===lastSuggestion.proposedValue));
+      }
       const result = await request(`${url}/opinion`,{method:"POST",cookie,body:{revision:0,hours:index+1,basis:`PRIVATE-REAL-${index}`}});
       assert.equal(result.res.statusCode,200,JSON.stringify(result.payload));
       assert.equal(result.payload.review.opinions.length,1);
       assert.equal(result.payload.review.statistics,undefined);
       if(index===0) {
+        assert.equal(result.payload.review.capabilities.submitOpinion,false);
+        assert.equal((await request(`${url}/opinion`,{method:"POST",cookie,body:{revision:1,hours:9,basis:"重复提交"}})).res.statusCode,409);
         const ownHistory = await request(`${url}/opinion-history`,{cookie});
         assert.equal(ownHistory.res.statusCode,200);
         assert.equal(ownHistory.payload.history.entries[0].basis,"PRIVATE-REAL-0");
         assert.equal((await request(`${url}/opinion-history?personId=${reviewer.personId}`,{cookie:finalizerCookie})).res.statusCode,403);
       }
       if(index===1) {
+        assert.deepEqual(result.payload.review.suggestions,[]);
         assert.equal((await request(`${url}/opinion-history?personId=${reviewers[0].personId}`,{cookie})).res.statusCode,403);
       }
     }
     const oldView = await request(url,{cookie:oldCookie});
     assert.equal(oldView.res.statusCode,200);
     assert.equal(oldView.payload.review.opinions.length,0);
-    assert.equal(oldView.payload.review.suggestions.length,1);
+    assert.deepEqual(oldView.payload.review.suggestions,[]);
     assert.ok(!JSON.stringify(oldView.payload).includes("PRIVATE-REAL"));
     const listed=await request(`/api/maintenance/nonroutine-reviews?search=${encodeURIComponent(task.title)}`,{cookie:f.cookie});
     assert.ok(listed.payload.items.some(item=>item.id===caseId));
@@ -3082,6 +3187,9 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
     const finalView = await request(url,{cookie:finalizerCookie});
     assert.equal(finalView.payload.review.state,"SEALED");
     assert.equal(finalView.payload.review.opinions.length,12);
+    assert.deepEqual(finalView.payload.review.suggestions.map(entry=>entry.proposedValue).sort(),["29-10","29-11"]);
+    const authorView=await request(url,{cookie:reviewerCookie});
+    assert.deepEqual(authorView.payload.review.suggestions.map(entry=>entry.proposedValue),["29-10"]);
     assert.deepEqual(finalView.payload.review.statistics,{trimmedMean:6.5,median:6.5});
     const finalHistory = await request(`${url}/opinion-history?personId=${reviewers[0].personId}`,{cookie:finalizerCookie});
     assert.equal(finalHistory.res.statusCode,200);
@@ -3101,7 +3209,7 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
     db.prepare("insert into maintenance_nonroutine_review_channels(id,case_id,subtask_id,state,created_at,updated_at) values(?,?,?,'WAITING_REVIEW',?,?)").run(`channel-${caseId}`,caseId,task.id,stamp,stamp);
     const sourceBefore=db.prepare('select * from maintenance_subtasks where id=?').get(task.id);
     const decision={revision:finalView.payload.review.revision,decision:{category:'单项工作',chapter:'29',title:task.title,workScope:'隔离测试范围',recognizedHours:0},
-      participantsVerified:true,participants:[{personId:f.user.personId,role:'检验'}],roleVerificationReason:'核实原参与人本次分配角色为检验',reason:'现场核对后认定零值',admissionDecision:'EXCLUDE'};
+      reason:'现场核对后认定零值',admissionDecision:'EXCLUDE'};
     const previewTables=['maintenance_nonroutine_review_finals','maintenance_nonroutine_review_events','maintenance_nonroutine_review_outbox','maintenance_nonroutine_review_channels','maintenance_nonroutine_assessments','maintenance_hour_results','maintenance_subtasks','maintenance_assignments'];
     const previewSnapshot=()=>previewTables.map(table=>JSON.stringify(db.prepare(`select * from ${table}`).all()));
     const beforePreview=previewSnapshot();
@@ -3109,7 +3217,7 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
     const terminalPreview=await request(`${url}/preview`,{method:'POST',cookie:finalizerCookie,body:decision});
     assert.equal(terminalPreview.res.statusCode,200,JSON.stringify(terminalPreview.payload));
     assert.equal(terminalPreview.payload.preview.allocation.available,true);
-    assert.equal(terminalPreview.payload.preview.allocation.allocations[0].role,'检验');
+    assert.deepEqual(terminalPreview.payload.preview.allocation.allocations.map(row=>row.role).sort(),['主做','检验']);
     const expandedPreview=await request(`${url}/preview`,{method:'POST',cookie:finalizerCookie,body:{...decision,participants:[{personId:f.user.personId,role:'主做'},{personId:f.user.personId,role:'检验'}]}});
     assert.equal(expandedPreview.res.statusCode,200,JSON.stringify(expandedPreview.payload));assert.equal(expandedPreview.payload.preview.allocation.available,true);assert.equal(expandedPreview.payload.preview.allocation.deliveryCompatible,true);assert.equal(expandedPreview.payload.preview.allocation.allocations.length,2);
     assert.ok(expandedPreview.payload.preview.allocation.allocations.every(row=>actualSourceExists(row.sourceAssignmentId,row.personId,task.id)));
@@ -3248,13 +3356,13 @@ test("nonroutine review APIs enforce real account scopes, nominated seats and pr
     const appendCase=`append-${caseId}`;
     const sourceCase=db.prepare('select * from maintenance_nonroutine_review_cases where id=?').get(caseId);
     const appendApplication=JSON.stringify({category:archivedTask.category,chapter:archivedTask.card_no||'',title:archivedTask.title,workScope:archivedTask.content||'',requestedHours:archivedTask.standard_hours});
-    clone('maintenance_nonroutine_review_cases',sourceCase,{id:appendCase,flight_id:archived.id,subtask_id:archivedTask.id,report_batch_id:archivedBatch.id,application_json:appendApplication});
+    clone('maintenance_nonroutine_review_cases',sourceCase,{id:appendCase,flight_id:archived.id,subtask_id:archivedTask.id,report_batch_id:archivedBatch.id,participants_json:JSON.stringify([{personId:archived.user.personId,role:'主做'}]),application_json:appendApplication});
     const originalFinal=db.prepare('select * from maintenance_nonroutine_review_finals where case_id=?').get(caseId);
     const appendDecision={...JSON.parse(originalFinal.decision_json),title:archivedTask.title,recognizedHours:1.5},appendParticipants=[{personId:archived.user.personId,role:'主做'},{personId:archived.user.personId,role:'检验'}];
     const appendDigest=createHash('sha256').update(JSON.stringify({decision:appendDecision,participants:appendParticipants,reason:originalFinal.reason,roleReason:originalFinal.role_verification_reason,admissionDecision:originalFinal.admission_decision})).digest('hex');
     clone('maintenance_nonroutine_review_finals',originalFinal,{id:`append-${originalFinal.id}`,case_id:appendCase,decision_json:JSON.stringify(appendDecision),participants_json:JSON.stringify(appendParticipants),input_digest:appendDigest,policy_json:JSON.stringify(expandedPreview.payload.preview.policy)});
     const originalAssessment=db.prepare('select * from maintenance_nonroutine_assessments where review_case_id=?').get(caseId);
-    clone('maintenance_nonroutine_assessments',originalAssessment,{subtask_id:archivedTask.id,flight_id:archived.id,report_batch_id:archivedBatch.id,review_case_id:appendCase,source_fingerprint:`append-${caseId}`,application_json:appendApplication,effective_hours:null});
+    clone('maintenance_nonroutine_assessments',originalAssessment,{subtask_id:archivedTask.id,flight_id:archived.id,report_batch_id:archivedBatch.id,review_case_id:appendCase,source_fingerprint:`append-${caseId}`,participants_json:JSON.stringify([{personId:archived.user.personId,role:'主做'}]),application_json:appendApplication,effective_hours:null});
     const originalChannel=db.prepare('select * from maintenance_nonroutine_review_channels where case_id=?').get(caseId);
     clone('maintenance_nonroutine_review_channels',originalChannel,{id:`append-${originalChannel.id}`,case_id:appendCase,subtask_id:archivedTask.id,state:'APPROVED_PENDING_SYNC'});
     const originalTables=['maintenance_flights','maintenance_subtasks','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_sortie_results'];
@@ -3358,14 +3466,14 @@ test('archive authority stays separate across the original pending sealed and un
   /* auto-review: 立案即 IN_REVIEW */await assertStage('IN_REVIEW',0);
   await call(base+'/review','PUT',treeBody((await call(base+'/review','GET',undefined,archive.cookie)).review,'save','检验'),archive.cookie);assert.equal(read().application_json,original.application_json);assert.equal(read().participants_json,original.participants_json);assert.equal(Number(db.prepare("select count(*) n from maintenance_nonroutine_review_events where case_id=? and event_type='SOURCE_FACTS_CHANGED'").get(caseId).n),1);
   /* auto-review */await call(url+'/opinion','POST',{revision:0,hours:1,basis:'LIFECYCLE-PRIVATE-0'},reviewers[0].cookie);await assertStage('IN_REVIEW',1);for(let i=1;i<12;i++)await call(url+'/opinion','POST',{revision:0,hours:i+1,basis:'LIFECYCLE-PRIVATE-'+i},reviewers[i].cookie);await assertStage('SEALED',12);
-  const decision={revision:Number(read().revision),decision:{category:'单项工作',chapter:'966',title:item.title,workScope:item.reportExplanation,recognizedHours:2.5},participants:[{personId:root.user.personId,role:'检验'}],participantsVerified:true,roleVerificationReason:'原复核已核实角色修订，本轮使用实际角色',reason:'LIFECYCLE-PRIVATE-FINAL，核对原申请与来源事实差异',admissionDecision:'PENDING'},preview=(await call(url+'/preview','POST',decision)).preview;assert.equal(preview.sourceFacts.changed,true);const unverified=await request(url+'/finalize',{method:'POST',cookie:root.cookie,body:decision});assert.equal(unverified.res.statusCode,409);const finalized=(await call(url+'/finalize','POST',{...decision,expectedPolicyToken:preview.policyToken,sourceFactsToken:preview.sourceFacts.token,sourceFactsReviewed:true})).finalization;assert.equal(finalized.channel.state,'NEEDS_ATTENTION');assert.equal(finalized.attempts.at(-1).detail.code,'PERIOD_STATUS_UNKNOWN');await assertStage('FINALIZED',12);
+  const decision={revision:Number(read().revision),decision:{category:'单项工作',chapter:'966',title:item.title,workScope:item.reportExplanation,recognizedHours:2.5},reason:'LIFECYCLE-PRIVATE-FINAL，核对原申请与来源事实差异',admissionDecision:'PENDING'},preview=(await call(url+'/preview','POST',decision)).preview;assert.equal(preview.sourceFacts.changed,true);const unverified=await request(url+'/finalize',{method:'POST',cookie:root.cookie,body:decision});assert.equal(unverified.res.statusCode,409);const finalized=(await call(url+'/finalize','POST',{...decision,expectedPolicyToken:preview.policyToken,sourceFactsToken:preview.sourceFacts.token,sourceFactsReviewed:true})).finalization;assert.equal(finalized.channel.state,'NEEDS_ATTENTION');assert.equal(finalized.attempts.at(-1).detail.code,'PERIOD_STATUS_UNKNOWN');await assertStage('FINALIZED',12);
   const finalRow=db.prepare('select * from maintenance_nonroutine_review_finals where case_id=?').get(caseId),opinions=db.prepare('select * from maintenance_nonroutine_review_opinions where case_id=? order by person_id').all(caseId);await call(base+'/review','PUT',treeBody((await call(base+'/review','GET',undefined,archive.cookie)).review,'save','主做'),archive.cookie);const retry=(await call(url+'/sync','POST',{})).finalization;assert.equal(retry.channel.state,'NEEDS_ATTENTION');assert.equal(retry.attempts.at(-1).detail.code,'SOURCE_FACTS_CHANGED_AFTER_FINALIZATION');assert.deepEqual(db.prepare('select * from maintenance_nonroutine_review_finals where case_id=?').get(caseId),finalRow);assert.deepEqual(db.prepare('select * from maintenance_nonroutine_review_opinions where case_id=? order by person_id').all(caseId),opinions);assert.equal(read().application_json,original.application_json);assert.equal(read().participants_json,original.participants_json);assert.equal(Number(db.prepare('select count(*) n from maintenance_effective_hour_results where flight_id=?').get(flight.id).n),0);assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_posting_receipts where case_id=?').get(caseId).n),0);
  }finally{for(const [i,k]of flags.entries())if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}
 });
 
 test("pending review supplemental work validates reason and signatures then follows the normal review lifecycle", async () => {
   const f = await supplementalWorkFixture("MUSUPPREVIEW");
-  const newSubtask = { title: "漏报已完成工作", category: "其他", standardHours: 2, assignments: [{ personId: f.user.personId, role: "主作" }] };
+  const newSubtask = { title: "漏报已完成工作", category: "单项工作", standardHours: 2, assignments: [{ personId: f.user.personId, role: "主作" }] };
   assert.equal((await f.putReview({ reason: "漏报", newSubtasks: [newSubtask] })).res.statusCode, 409);
   assert.equal((await f.report({})).res.statusCode, 200);
   const fields = { newSubtasks: [newSubtask] };
@@ -3403,7 +3511,7 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
   const f = await supplementalWorkFixture("MUTOW");
   const rules = await request("/api/maintenance/rules", { cookie: f.cookie });
   const towRule = rules.payload.rules.find(row => row.rule_type === "nonroutineCategoryHours" && row.name === "拖机");
-  assert.equal(towRule.value, 3);
+  assert.equal(towRule,undefined);
   assert.ok(rules.payload.rules.some(row => row.rule_type === "roleRatio" && row.name === "主做"));
   assert.ok(!rules.payload.rules.some(row => row.rule_type === "roleRatio" && row.name === "主作"));
 
@@ -3420,12 +3528,26 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
     standardHours: 1,
     assignments: people.map(person => ({ personId: person.personId, role: "主做" }))
   };
-  const invalid = await f.putReview({ reason: "拖机补录", newSubtasks: [{ ...base, assignments: [{ personId: people[0].personId, role: "检验" }] }] });
-  assert.equal(invalid.res.statusCode, 400);
-
-  const saved = await f.putReview({ reason: "拖机补录", newSubtasks: [base] });
-  assert.equal(saved.res.statusCode, 200, JSON.stringify(saved.payload));
-  const subtask = db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
+  const attempt=await f.putReview({reason:"旧接口不能新建",newSubtasks:[base]});
+  assert.equal(attempt.res.statusCode,409);
+  const stamp=new Date().toISOString(), standardId="tow-equal-source-"+f.id;
+  db.prepare("update maintenance_flights set aircraft_type='A320' where id=?").run(f.id);
+  db.prepare("insert into maintenance_standards(id,status,created_by,created_at,updated_at) values(?,'PUBLISHED',?,?,?)").run(standardId,f.user.id,stamp,stamp);
+  db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values(?,?,1,'拖机','09',?,'审批发布的工作',1,'[]',1,'PUBLISHED','INCLUDE',?,?,?,?)").run(standardId+'-v',standardId,base.title,stamp,f.user.id,stamp,stamp);
+  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SOURCE_SELECTION_ENABLED'];
+  const oldFlags=flags.map(k=>process.env[k]);
+  let subtask;
+  try{
+    for(const key of flags)process.env[key]=key==="MUC_MAINTENANCE_V101"?"draft":"1";
+    const selectionId="sel-"+"1".repeat(36);
+    const choice=await request("/api/maintenance/flights/"+f.id+"/nonroutine-selections",{method:"POST",cookie:f.cookie,body:{selectionId,entryPoint:"review",standardId,standardVersion:1}});
+    assert.ok([200,201].includes(choice.res.statusCode),JSON.stringify(choice.payload));
+    const invalid=await f.putReview({reason:"错误工种",newSubtasks:[{clientId:"no-tow",selectionId,assignments:[{personId:people[0].personId,role:"检验"}]}]});
+    assert.equal(invalid.res.statusCode,400,JSON.stringify(invalid.payload));
+    const saved=await f.putReview({reason:"从审核发布标准补录",newSubtasks:[{clientId:"valid-tow",selectionId,assignments:base.assignments}]});
+    assert.equal(saved.res.statusCode,200,JSON.stringify(saved.payload));
+    subtask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
+  }finally{flags.forEach((key,i)=>{if(oldFlags[i]===undefined)delete process.env[key];else process.env[key]=oldFlags[i];});}
   assert.equal(subtask.card_no, "09");
   const actualParticipants = db.prepare("select role from maintenance_report_entries where owner_type='subtask' and owner_id=?").all(subtask.id);
   assert.equal(actualParticipants.length,3);assert.deepEqual(new Set(actualParticipants.map(row => row.role)),new Set(['主做']));
@@ -3447,8 +3569,9 @@ test("tow nonroutine work uses main-do only and preserves total hours when share
 
 test("nonroutine combination rules allocate full task hours and preserve existing results", async () => {
   const f = await supplementalWorkFixture("MUCOMBORULE");
-  const initial = (await request("/api/maintenance/rules", { cookie: f.cookie })).payload.rules;
-  const combinations = initial.filter(row => row.rule_type === "nonroutineCombinationRatio");
+  const envelope=(await request("/api/maintenance/rules",{cookie:f.cookie})).payload;
+  const initial=envelope.rules;
+  const combinations = initial.filter(row => row.rule_type === "nonroutineCombinationRatio"&&row.category==="工卡指令");
   assert.equal(combinations.length, 12);
   for (const name of ["主做+检验+辅助", "主做+检验", "主做+辅助", "检验+辅助", "主做", "检验", "辅助"]) {
     assert.equal(Number(combinations.filter(row => row.combination === name).reduce((sum, row) => sum + row.value, 0).toFixed(2)), 1);
@@ -3456,7 +3579,7 @@ test("nonroutine combination rules allocate full task hours and preserve existin
   const admin = db.prepare("select * from users where id=?").get(f.user.id);
   const ids = ["combo-worker-1", "combo-worker-2", "combo-worker-3"].map(id => createMaintenanceTestAccount(admin, { id, name: id }).personId);
   assert.equal((await f.report({})).res.statusCode, 200);
-  const task = (title, roles) => ({ title, category: "其他", standardHours: 1, assignments: roles.map(([personId, role]) => ({ personId, role })) });
+  const task = (title, roles) => ({ title, category: "单项工作", standardHours: 1, assignments: roles.map(([personId, role]) => ({ personId, role })) });
   const added = await f.putReview({ reason: "核对组合", newSubtasks: [
     task("三工种", [[f.user.personId, "主做"], [ids[0], "检验"], [ids[1], "辅助"]]),
     task("主做检验", [[f.user.personId, "主做"], [ids[0], "检验"]]),
@@ -3473,13 +3596,15 @@ test("nonroutine combination rules allocate full task hours and preserve existin
   const before = results("主做检验");
   const changed = combinations.map(row => row.combination === "主做+检验" ? { ...row, value: row.role === "主做" ? 0.55 : 0.45 } : row);
   const invalid = changed.map(row => row.combination === "主做+检验" && row.role === "主做" ? { ...row, value: 0.56 } : row);
-  const withRules = items => initial.map(row => row.rule_type === "nonroutineCombinationRatio" ? items.find(item => item.id === row.id) : row);
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(invalid) } })).res.statusCode, 400);
-  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(changed) } })).res.statusCode, 200);
+  const withRules = items => initial.map(row => row.rule_type === "nonroutineCombinationRatio" && row.category==="工卡指令" ? items.find(item => item.id === row.id) : row);
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(invalid),ruleVersion:envelope.ruleVersion,reason:"组合分组验收" } })).res.statusCode, 400);
+  assert.equal((await request("/api/maintenance/rules", { method: "PUT", cookie: f.cookie, body: { rules: withRules(changed),ruleVersion:envelope.ruleVersion,reason:"组合分组验收" } })).res.statusCode, 200);
   assert.deepEqual(results("主做检验"), before);
   const after = await f.putReview({ reason: "新增使用新比例", newSubtasks: [task("更新后组合", [[f.user.personId, "主做"], [ids[0], "检验"]])] });
   assert.equal(after.res.statusCode, 200, JSON.stringify(after.payload));
-  assert.deepEqual(results("更新后组合").map(row => row.hours).sort(), [0.45, 0.55]);
+  assert.deepEqual(results("更新后组合").map(row => row.hours).sort(), [0.4, 0.6]);
+  const current=(await request("/api/maintenance/rules",{cookie:f.cookie})).payload;
+  assert.equal((await request("/api/maintenance/rules",{method:"PUT",cookie:f.cookie,body:{rules:combinations,ruleVersion:current.ruleVersion,reason:"恢复类别比例测试数据"}})).res.statusCode,200);
 });
 
 test('original rule updates journal actual versions, preserve old accounting, reject stale saves and roll audit or qualification failure back',async()=>{
@@ -3495,14 +3620,15 @@ test('original rule updates journal actual versions, preserve old accounting, re
   assert.deepEqual(db.prepare('select subtask_id,policy_json from maintenance_nonroutine_assessments order by subtask_id').all(),frozenPolicies);
   const after=snapshot();assert.equal((await write(original,initial.ruleVersion)).res.statusCode,409);assert.deepEqual(snapshot(),after);
   const noChange=await write(changed,saved.payload.ruleVersion);assert.equal(noChange.res.statusCode,200);assert.equal(noChange.payload.ruleVersion.revision,saved.payload.ruleVersion.revision);
-  const legacy=await write(original,undefined);assert.equal(legacy.res.statusCode,200);const latest=(await request('/api/maintenance/rules/history',{cookie})).payload;assert.equal(latest.items[0].writeMode,'LEGACY_UNVERSIONED');assert.ok(latest.items[0].changes.some(row=>row.name==='主做+检验::主做'&&row.beforeValue===0.51));
+  const legacy=await write(original,undefined);assert.equal(legacy.res.statusCode,400);const latest=(await request('/api/maintenance/rules/history',{cookie})).payload;assert.equal(latest.items[0].writeMode,'VERSIONED');assert.ok(latest.items[0].changes.some(row=>row.name.endsWith('::主做+检验::主做')&&row.value===0.51));
+  assert.equal((await write(original,(await get()).ruleVersion,'恢复初值供故障注入')).res.statusCode,200);
   for(const table of ['maintenance_rule_change_history','audit_logs']){
    const before=snapshot(),drop=installFailureTrigger('fail_rule_journal',table,'insert',table==='audit_logs'?"new.action='maintenance_update_rules'":'1=1','injected rule version audit failure');
    try{assert.equal((await write(changed,(await get()).ruleVersion)).res.statusCode,500);assert.deepEqual(snapshot(),before);}finally{drop();}
   }
   const originalExec=db.exec,before=snapshot(),oldStatus=db.prepare('select status from users where id=?').get(actor.id).status;let injected=false;
   db.exec=sql=>{if(!injected&&/^begin immediate$/i.test(String(sql).trim())){injected=true;db.prepare("update users set status='inactive' where id=?").run(actor.id);}return originalExec(sql);};
-  try{const blocked=await write(changed,legacy.payload.ruleVersion);assert.equal(injected,true);assert.equal(blocked.res.statusCode,403,JSON.stringify(blocked.payload));assert.deepEqual(snapshot(),before);}finally{db.exec=originalExec;db.prepare('update users set status=? where id=?').run(oldStatus,actor.id);}
+  try{const blocked=await write(changed,(await get()).ruleVersion);assert.equal(injected,true);assert.equal(blocked.res.statusCode,403,JSON.stringify(blocked.payload));assert.deepEqual(snapshot(),before);}finally{db.exec=originalExec;db.prepare('update users set status=? where id=?').run(oldStatus,actor.id);}
   const worker=createMaintenanceTestAccount(db.prepare('select * from users where id=?').get(actor.id),{id:'rule-history-worker',name:'规则历史无权人员'}),workerLogin=await request('/api/login',{method:'POST',body:{username:worker.username,password:'muc2026'}});assert.equal((await request('/api/maintenance/rules/history',{cookie:String(workerLogin.res.headers['Set-Cookie']).split(';')[0]})).res.statusCode,403);
  }finally{const current=await get();assert.equal((await write(original,current.ruleVersion,'恢复隔离验收原配置')).res.statusCode,200);}
 });
@@ -3516,7 +3642,7 @@ test("first temporary work may be finalized directly and pending supplements may
   const batch = db.prepare("select * from maintenance_report_batches where flight_id=? and report_type='nonroutine'").get(f.id);
   const confirmed = await f.putReview({
     mode: "confirm", reason: "复核补充遗漏工作", routineElectronicSigned: false, nonroutineElectronicSigned: false,
-    newSubtasks: [{ title: "复核新增", category: "其他", standardHours: 3, assignments: [{ personId: f.user.personId, role: "检验" }] }]
+    newSubtasks: [{ title: "复核新增", category: "单项工作", standardHours: 3, assignments: [{ personId: f.user.personId, role: "检验" }] }]
   });
   assert.equal(confirmed.res.statusCode, 200, JSON.stringify(confirmed.payload));
   const rows = db.prepare("select * from maintenance_hour_results where flight_id=?").all(f.id);
@@ -4028,10 +4154,10 @@ test('aircraft matrix saves atomically, freezes reported hours and blocks unmatc
     const create = async aircraftType => (await request('/api/maintenance/flights', { method: 'POST', cookie, body: { date: '2026-10-06', flightNo: `MU-${aircraftType || 'EMPTY'}`, aircraftNo: 'B-AIRHOUR', aircraftType, workKind: '短停' } })).payload.flight;
     const flight = await create('320');
     const config = { ...initial.aircraftHours, groups: [...initial.aircraftHours.groups, { id: 'multi-model', name: '同工时组', codes: '32n 320 32N 325', enabled: true, hours: { 短停: 4, 航前: 2 } }] };
-    const save = (aircraftHours, fields = {}) => request('/api/maintenance/rules', { method: 'PUT', cookie, body: { rules: initial.rules, aircraftHours, reason: '机型规则验收', ...fields } });
+    const save = (aircraftHours, fields = {}) => request('/api/maintenance/rules', { method: 'PUT', cookie, body: { rules: initial.rules.filter(row=>row.rule_type!=='nonroutineCombinationRatio'), aircraftHours, reason: '机型规则验收', ...fields } });
     const legacyBefore = db.prepare("select * from maintenance_hour_rules where rule_type='workType' and name='短停'").get();
     for (const key of ['rule_type', 'ruleType']) {
-      const rejected = await save(config, { rules: [...initial.rules, { [key]: 'workType', name: '短停', value: 999 }] });
+      const rejected = await save(config, { rules: [...initial.rules.filter(row=>row.rule_type!=='nonroutineCombinationRatio'), { [key]: 'workType', name: '短停', value: 999 }] });
       assert.equal(rejected.res.statusCode, 400);
       assert.match(rejected.payload.error, /旧标准工时已停止维护/);
       assert.deepEqual(db.prepare("select * from maintenance_hour_rules where rule_type='workType' and name='短停'").get(), legacyBefore);
@@ -4102,7 +4228,7 @@ test("work locations default to Qingdao, separate import identities and reject i
   assert.equal(imported.payload.created, 2);
   const rows = db.prepare("select location_id from maintenance_flights where flight_no=?").all(base.flightNo);
   assert.deepEqual(new Set(rows.map(row => row.location_id)), new Set([qingdao.id, yanji.id]));
-  const additional={...base,chapter:'27',title:'地点独立附加',category:'其他',standardHours:1};
+  const additional={...base,chapter:'27',title:'地点独立附加',category:'单项工作',standardHours:1};
   const both=await request('/api/maintenance/subtasks/import',{method:'POST',cookie,body:{rows:[additional,{...additional,locationName:'延吉'}]}});
   assert.equal(both.res.statusCode,200,JSON.stringify(both.payload));assert.equal(both.payload.created,2);assert.equal(both.payload.matchedFlights,2);
   const repeat=await request('/api/maintenance/subtasks/import',{method:'POST',cookie,body:{rows:[{...additional,locationName:'延吉'}]}});
@@ -4112,6 +4238,17 @@ test("work locations default to Qingdao, separate import identities and reject i
   const filtered = await request(`/api/maintenance/flights?scope=dispatch&dateFrom=${base.date}&dateTo=${base.date}&locationId=${encodeURIComponent(yanji.id)}&view=summary`, { cookie });
   assert.equal(filtered.payload.flights.length, 1);
   assert.equal(filtered.payload.flights[0].locationName, "延吉");
+  const countUrl = `/api/maintenance/flights?scope=dispatch&view=summary&includeCounts=1&limit=1&dateFrom=${base.date}&dateTo=${base.date}&search=${base.flightNo}`;
+  const firstPage = (await request(countUrl, {cookie})).payload;
+  assert.equal(firstPage.flights.length, 1);
+  assert.equal(firstPage.nextCursor, "1");
+  assert.deepEqual(firstPage.opportunityCounts, {"航后": 2});
+  const secondPage = (await request(countUrl + "&cursor=1", {cookie})).payload;
+  assert.deepEqual(secondPage.opportunityCounts, firstPage.opportunityCounts);
+  const singleSite = await request(countUrl + "&locationId=" + yanji.id, {cookie});
+  assert.deepEqual(singleSite.payload.opportunityCounts, {"航后": 1});
+  const noMatches = await request(countUrl + "&opportunity=" + encodeURIComponent("短停"), {cookie});
+  assert.deepEqual(noMatches.payload.opportunityCounts, {});
   const newLocation = await request("/api/maintenance/locations", { method: "POST", cookie, body: { name: "地点目录测试" } });
   assert.equal(newLocation.res.statusCode, 201);
   const custom = newLocation.payload.locations.find(item => item.name === "地点目录测试");
@@ -4363,7 +4500,7 @@ test("pure routine auto confirmation shares finalization, exclusions, rollback a
     assert.equal(db.prepare("select report_finalized_at from maintenance_flights where id=?").get(broken).report_finalized_at || "", "");
   } finally { db.prepare("update personnel set employment_status='在职' where id=?").run(person.personId); }
   const blocked = await create();
-  const sub = await request(`/api/maintenance/flights/${blocked}/subtasks`, { method: "POST", cookie, body: { title: "非例行", category: "其他", standardHours: 1 } });
+  const sub = await request(`/api/maintenance/flights/${blocked}/subtasks`, { method: "POST", cookie, body: { title: "非例行", category: "单项工作", standardHours: 1 } });
   assert.equal(sub.res.statusCode, 201, JSON.stringify(sub.payload));
   assert.equal((await submit(blocked, "release")).res.statusCode, 200);
   assert.equal((await submit(blocked, "routine")).payload.flight.status, "已提报");
@@ -4424,10 +4561,17 @@ async function verifyWorkStandardIntakeApi(caseId,rootCookie,finalizerCookie){
   const tables=['maintenance_flights','maintenance_subtasks','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_nonroutine_hour_adjustments','maintenance_nonroutine_role_results','maintenance_nonroutine_review_cases','maintenance_nonroutine_review_channels','maintenance_nonroutine_review_finals','maintenance_nonroutine_review_opinions','maintenance_nonroutine_review_events','maintenance_nonroutine_posting_receipts'];
   const facts=()=>tables.map(table=>JSON.stringify(db.prepare(`select * from ${table} order by ${table==='maintenance_nonroutine_posting_receipts'?'channel_id':table==='maintenance_nonroutine_review_opinions'?'case_id,person_id':'id'}`).all())),before=facts(),roundCount=Number(db.prepare('select count(*) n from maintenance_standard_review_cases').get().n);
   const url=`/api/maintenance/standard-publication-work-sources/${caseId}`;
+  const progress=async state=>{
+    const response=await request(`/api/maintenance/nonroutine-reviews/${caseId}/finalization`,{cookie:rootCookie});
+    assert.equal(response.res.statusCode,200,JSON.stringify(response.payload));
+    assert.equal(response.payload.finalization.standardProgress.state,state);
+    assert.ok(Object.keys(response.payload.finalization.standardProgress).every(key=>['state','effectiveAt'].includes(key)));
+  };
   try{
     process.env.MUC_STANDARDS_REVIEW_ENABLED='1';delete process.env.MUC_STANDARDS_PUBLICATION_ENABLED;
     assert.equal((await request(url,{cookie})).res.statusCode,404);process.env.MUC_STANDARDS_PUBLICATION_ENABLED='1';
     for(const blocked of [rootCookie,finalizerCookie]){assert.equal((await request(url,{cookie:blocked})).res.statusCode,403);assert.equal((await request(`${url}/intake`,{method:'POST',cookie:blocked,body:{}})).res.statusCode,403);}
+    await progress('NOT_PREPARED');
     const source=await request(url,{cookie});assert.equal(source.res.statusCode,200,JSON.stringify(source.payload));assert.equal(source.payload.workSource.canIntake,true);assert.equal(source.payload.workSource.source.decision.recognizedHours,0);assert.equal(source.payload.workSource.source.statistics,undefined);assert.equal(source.payload.workSource.source.participants,undefined);assert.equal(source.payload.workSource.source.reason,undefined);
     const body={finalId:source.payload.workSource.source.finalId,aircraftCodes:['A320'],genericAircraft:false,reason:'施工终审锁定五项作为独立标准候选',clientId:'work-intake-api-client'};
     assert.equal((await request(`${url}/intake`,{method:'POST',cookie,body:{...body,recognizedHours:99}})).res.statusCode,400);
@@ -4435,16 +4579,19 @@ async function verifyWorkStandardIntakeApi(caseId,rootCookie,finalizerCookie){
     try{assert.ok((await request(`${url}/intake`,{method:'POST',cookie,body})).res.statusCode>=400);assert.equal(Number(db.prepare('select count(*) n from maintenance_standards').get().n),count);assert.deepEqual(facts(),before);}finally{drop();}
     const created=await request(`${url}/intake`,{method:'POST',cookie,body});assert.equal(created.res.statusCode,200,JSON.stringify(created.payload));assert.equal(created.payload.result.source.kind,'WORK_FINAL');assert.equal(created.payload.result.admission,null);assert.equal(created.payload.result.publication,null);
     assert.equal((await request(`${url}/intake`,{method:'POST',cookie,body})).payload.replayed,true);assert.equal((await request(`${url}/intake`,{method:'POST',cookie,body:{...body,reason:'改变重试内容'}})).res.statusCode,409);assert.equal((await request(`${url}/intake`,{method:'POST',cookie,body:{...body,clientId:'work-intake-other'}})).res.statusCode,409);
+    await progress('DRAFT');
     const versionId=created.payload.result.version.id,standardId=created.payload.result.standard.id,pubUrl=`/api/maintenance/standard-publications/${standardId}/versions/${versionId}`;
     const list=await request(`/api/maintenance/standard-publication-work-sources?search=${encodeURIComponent(source.payload.workSource.source.decision.title)}`,{cookie});assert.ok(list.payload.items.some(item=>item.caseId===caseId&&item.prepared.versionId===versionId));
     let current=created.payload.result;
     for(const decision of ['PENDING','EXCLUDE','INCLUDE']){
       const admission=await request(`${pubUrl}/admit`,{method:'POST',cookie,body:{revision:current.standard.revision,versionId,decision,reason:`独立准入结论 ${decision}`,clientId:`work-intake-admit-${decision}`}});assert.equal(admission.res.statusCode,200,JSON.stringify(admission.payload));current=admission.payload.result;assert.equal(current.publication,null);
+      await progress(({PENDING:'ADMISSION_PENDING',EXCLUDE:'NOT_ADMITTED',INCLUDE:'AWAITING_PUBLICATION'})[decision]);
       if(decision!=='INCLUDE')assert.equal((await request(`${pubUrl}/publish`,{method:'POST',cookie,body:{revision:current.standard.revision,versionId,admissionId:current.admission.id,reason:'尚不能发布',clientId:`work-intake-reject-${decision}`,effectiveAt:'IMMEDIATE'}})).res.statusCode,409);
     }
     db.prepare("insert into settings(key,value,updated_at) values('maintenance_aircraft_hours_v1',?,?) on conflict(key) do update set value=excluded.value,updated_at=excluded.updated_at").run(JSON.stringify({version:9988,groups:[{id:'work-source-exact',name:'施工转标准核验',codes:['A320'],enabled:true,hours:{}}]}),new Date().toISOString());
     const publishBody={revision:current.standard.revision,versionId,admissionId:current.admission.id,reason:'负责人独立核验机型并发布',clientId:'work-intake-publish-api',effectiveAt:'IMMEDIATE'};
     const published=await request(`${pubUrl}/publish`,{method:'POST',cookie,body:publishBody});assert.equal(published.res.statusCode,200,JSON.stringify(published.payload));assert.equal(published.payload.result.version.status,'PUBLISHED');assert.equal(published.payload.result.source.decision.recognizedHours,0);assert.equal((await request(`${pubUrl}/publish`,{method:'POST',cookie,body:publishBody})).payload.replayed,true);
+    await progress('PUBLISHED');
     assert.equal(db.prepare('select final_id from maintenance_standard_work_publications where version_id=?').get(versionId).final_id,body.finalId);assert.equal(Number(db.prepare('select count(*) n from maintenance_standard_review_cases').get().n),roundCount);assert.deepEqual(facts(),before);
   }finally{for(const [index,key] of keys.entries())if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];if(configBefore)db.prepare("update settings set value=?,updated_at=? where key='maintenance_aircraft_hours_v1'").run(configBefore.value,configBefore.updated_at);else db.prepare("delete from settings where key='maintenance_aircraft_hours_v1'").run();}
 }
@@ -4491,6 +4638,10 @@ async function verifyPublishedStandardRevisionApi({standardId,versionId,cookie,m
 }
 
 test('standard file maintenance is separate, source-idempotent and atomic per row without work, review or publication writes',async()=>{
+  const aircraftFlag=process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+  process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+  try {
+
  const keys=['MUC_STANDARDS_MANAGEMENT_ENABLED','MUC_STANDARDS_IMPORT_ENABLED'],previous=keys.map(key=>process.env[key]),template=db.prepare("select * from users where id='54002010'").get();
  const login=async username=>{const result=await request('/api/login',{method:'POST',body:{username,password:'muc2026'}});assert.equal(result.res.statusCode,200);return String(result.res.headers['Set-Cookie']).split(';')[0];};
  const makeManager=id=>{const account=createMaintenanceTestAccount(template,{id,name:'标准文件维护'+id});db.prepare('insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)').run(account.id,db.prepare("select id from rbac_roles where code='addon_maintenance_standard_manager'").get().id,new Date().toISOString());db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(account.id);return account;};
@@ -4519,9 +4670,17 @@ test('standard file maintenance is separate, source-idempotent and atomic per ro
   const person=db.prepare('select employment_status from personnel where id=?').get(manager.personId);db.prepare("update personnel set employment_status='停职' where id=?").run(manager.personId);try{assert.equal((await request(url,{cookie})).res.statusCode,403);}finally{db.prepare('update personnel set employment_status=? where id=?').run(person.employment_status,manager.personId);}
   delete process.env.MUC_STANDARDS_IMPORT_ENABLED;assert.equal((await request(url,{cookie})).res.statusCode,404);assert.deepEqual(facts(),before);
  }finally{for(const [index,key]of keys.entries())if(previous[index]===undefined)delete process.env[key];else process.env[key]=previous[index];}
+  } finally {
+    if(aircraftFlag===undefined) delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    else process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED=aircraftFlag;
+  }
 });
 
 test('standard catalog filters, deduplicated references and live withdrawal guards preserve historical work and source audits',async()=>{
+  const aircraftFlag=process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+  process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+  try {
+
  const prior=process.env.MUC_STANDARDS_MANAGEMENT_ENABLED;process.env.MUC_STANDARDS_MANAGEMENT_ENABLED='1';const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}}),cookie=String(login.res.headers['Set-Cookie']).split(';')[0],url='/api/maintenance/standard-management';
  try{
   const query=new URLSearchParams({search:'独立标准API样例',category:'单项工作',chapter:'29',aircraftCode:'A320',lifecycle:'SUPERSEDED',references:'HAS_WORK'}),filtered=await request(url+'?'+query,{cookie});assert.equal(filtered.res.statusCode,200,JSON.stringify(filtered.payload));assert.equal(filtered.payload.items.length,1);const item=filtered.payload.items[0];assert.ok(item.matchedVersions.some(row=>row.version===1));assert.equal(item.references.workItems,1);assert.equal(item.references.formalWorkItems,1);assert.equal(item.references.draftWorkItems,0);assert.equal((await request(url+'?category='+encodeURIComponent('不存在的类别'),{cookie})).res.statusCode,400);
@@ -4536,6 +4695,10 @@ test('standard catalog filters, deduplicated references and live withdrawal guar
   db.prepare("delete from maintenance_report_drafts where id='standard-reference-guard-draft'").run();const drop=installFailureTrigger('reference_guard_withdraw_failure','maintenance_standard_management_events','insert',`new.standard_id='${id}' and new.action='WITHDRAWN'`,'withdraw audit must survive');try{assert.ok((await request(url+'/'+id+'/withdraw',{method:'POST',cookie,body:withdraw})).res.statusCode>=400);assert.equal(db.prepare('select status from maintenance_standard_versions where id=?').get(version).status,'DRAFT');}finally{drop();}
   const done=await request(url+'/'+id+'/withdraw',{method:'POST',cookie,body:withdraw});assert.equal(done.res.statusCode,200,JSON.stringify(done.payload));assert.equal(done.payload.versions[0].status,'WITHDRAWN');assert.equal((await request(url+'/'+id+'/withdraw',{method:'POST',cookie,body:withdraw})).payload.operation.replayed,true);
  }finally{db.prepare("delete from maintenance_report_drafts where id='standard-reference-guard-draft'").run();if(prior===undefined)delete process.env.MUC_STANDARDS_MANAGEMENT_ENABLED;else process.env.MUC_STANDARDS_MANAGEMENT_ENABLED=prior;}
+  } finally {
+    if(aircraftFlag===undefined) delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    else process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED=aircraftFlag;
+  }
 });
 
 test('correction foundation overlays a posted reversal in original statistics and protects its original source without reopening the channel',async()=>{
@@ -4672,25 +4835,26 @@ test('tow monetary retirement preserves legacy work, rejects new legacy bypasses
  const beforeStandards=db.prepare("select count(*) n from maintenance_standards").get().n,standardId='tow-transition-standard';
  try{
   delete process.env.MUC_TOW_STANDARD_ONLY_ENABLED;
-  const initial=await request('/api/maintenance/rules',{cookie:f.cookie}),oldRule=initial.payload.rules.find(row=>row.rule_type==='nonroutineCategoryHours'&&row.name==='拖机');assert.equal(initial.payload.towTransition.mode,'LEGACY');assert.deepEqual(initial.payload.categoryStrategies,{'工卡指令':'ROLE_COMBINATION','单项工作':'ROLE_COMBINATION','拖机':'EQUAL','三方附加':'EQUAL','试车':'EQUAL','其他':'UNDECIDED','人工除冰':'UNDECIDED','联合除冰':'UNDECIDED'});
-  assert.equal((await call('/api/maintenance/rules',{rules:initial.payload.rules},'PUT')).res.statusCode,200);
+  const initial=await request('/api/maintenance/rules',{cookie:f.cookie}),oldRule={rule_type:'nonroutineCategoryHours',name:'拖机',value:3};
+  assert.equal(initial.payload.towTransition,undefined);assert.equal(initial.payload.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
   const oldBody={title:'切换前原拖机',chapter:'09',category:'拖机',standardHours:3,reportExplanation:'原合法在途来源'};
-  const original=await call(`/api/maintenance/flights/${f.id}/subtasks`,oldBody);assert.equal(original.res.statusCode,201,JSON.stringify(original.payload));
+  const original=await call(`/api/maintenance/flights/${f.id}/subtasks`,oldBody);assert.equal(original.res.statusCode,409,JSON.stringify(original.payload));
+  const seeded='historical-tow-'+f.id,stamp0=new Date().toISOString();
+  db.prepare("insert into maintenance_subtasks(id,flight_id,card_no,title,content,category,standard_hours,priority,status,remark,created_by,updated_by,created_at,updated_at) values(?,?,?,?,?,'拖机',3,'普通','未派工','',?,?,?,?)").run(seeded,f.id,'09',oldBody.title,oldBody.reportExplanation,f.user.id,f.user.id,stamp0,stamp0);
   const oldTask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='拖机'").get(f.id);
   const otherBody={title:'切换前其他工作',chapter:'27',category:'单项工作',standardHours:1,reportExplanation:'原其他来源'};
   assert.equal((await call(`/api/maintenance/flights/${f.id}/subtasks`,otherBody)).res.statusCode,201);
   const otherTask=db.prepare("select * from maintenance_subtasks where flight_id=? and category='单项工作'").get(f.id);
   const ruleSnapshot=()=>JSON.stringify(db.prepare('select * from maintenance_hour_rules order by id').all()),rulesBefore=ruleSnapshot();
   process.env.MUC_TOW_STANDARD_ONLY_ENABLED='1';delete process.env.MUC_NONROUTINE_MANUAL_ENABLED;
-  const notReady=(await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition;assert.equal(notReady.mode,'STANDARD_ONLY');assert.equal(notReady.ready,false);assert.equal(notReady.legacyAmountWritable,false);
+  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition,undefined);
   const ratio=initial.payload.rules.find(row=>row.rule_type==='roleRatio'&&row.name!=='放行');
   assert.equal((await call('/api/maintenance/rules',{rules:[{...ratio,value:0.9},{...oldRule,value:4}]},'PUT')).res.statusCode,409);assert.equal(ruleSnapshot(),rulesBefore);
   assert.equal((await call('/api/maintenance/rules',{rules:[{ruleType:' nonroutineCategoryHours ',name:' 拖机 ',value:oldRule.value}]},'PUT')).res.statusCode,409);assert.equal(ruleSnapshot(),rulesBefore);
   process.env.MUC_MAINTENANCE_V101='draft';for(const key of flags.slice(2))process.env[key]='1';
   const stamp='2026-01-01T00:00:00Z';db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'PUBLISHED',1,?,?,?)").run(standardId,f.user.id,stamp,stamp);
   db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values(?,?,1,'拖机','09','切换后标准拖机','标准拖机范围',1.2,'[\"A320\"]',0,'PUBLISHED','INCLUDE',?,?,?,?)").run(standardId+'-v1',standardId,stamp,f.user.id,stamp,stamp);
-  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.towTransition.ready,true);
-  assert.equal((await call('/api/maintenance/rules',{rules:initial.payload.rules.filter(row=>!(row.rule_type==='nonroutineCategoryHours'&&row.name==='拖机'))},'PUT')).res.statusCode,200);assert.deepEqual(db.prepare("select value from maintenance_hour_rules where rule_type='nonroutineCategoryHours' and name='拖机'").get().value,oldRule.value);
+  assert.equal((await request('/api/maintenance/rules',{cookie:f.cookie})).payload.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
   const sourceBefore=JSON.stringify(db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id));
   assert.equal((await call(`/api/maintenance/flights/${f.id}/subtasks`,{...oldBody,title:'不得创建新旧拖机'})).res.statusCode,409);
   assert.equal((await call(`/api/maintenance/subtasks/${otherTask.id}`,{...otherBody,category:'拖机'},'PUT')).res.statusCode,409);assert.equal(JSON.stringify(db.prepare('select * from maintenance_subtasks where flight_id=? order by id').all(f.id)),sourceBefore);
@@ -4707,7 +4871,7 @@ test('tow monetary retirement preserves legacy work, rejects new legacy bypasses
   assert.equal((await f.putReview({reason:'不能新增旧金额拖机',newSubtasks:[{...oldBody,assignments:[{personId:f.user.personId,role:'主做'}]}]})).res.statusCode,409);assert.deepEqual(db.prepare('select * from maintenance_hour_results where owner_id=? order by id').all(oldTask.id),oldHours);
   const g=await supplementalWorkFixture('MUTOWNEWSOURCE');db.prepare("update maintenance_flights set status='已派工',aircraft_type='A320' where id=?").run(g.id);
   const reportUrl=`/api/maintenance/flights/${g.id}/reports`,submitUrl=reportUrl+'/nonroutine',report=(await request(reportUrl,{cookie:g.cookie})).payload.report;
-  assert.equal(report.defaults.towTransition.mode,'STANDARD_ONLY');assert.equal(report.nonroutine.manualDraftSubmissionReady,true);
+  assert.equal(report.defaults.towTransition,undefined);assert.equal(report.nonroutine.manualDraftSubmissionReady,true);
   const items=[{clientId:'tow-new-standard',temporary:true,manualManaged:true,standardId,standardVersion:1,category:'拖机',chapter:'09',title:'切换后标准拖机',reportExplanation:'标准拖机范围',standardHours:1.2,entries:[{personId:g.user.personId,role:'主做'}]},
    {clientId:'tow-new-unlisted',temporary:true,manualManaged:true,standardId:'',category:'拖机',chapter:'09',title:'同ATA下尚未收录的独立拖机',reportExplanation:'全新独立施工范围',standardHours:2.3,entries:[{personId:g.user.personId,role:'主做'}]}];
   const submitted=await request(submitUrl,{method:'PUT',cookie:g.cookie,body:{mode:'submit',items,draftVersion:0,revision:report.nonroutine.revision}});assert.equal(submitted.res.statusCode,200,JSON.stringify(submitted.payload));
@@ -4993,9 +5157,35 @@ test('explicit dispatch removal previews one association, rechecks impact and pr
  const denied=await request(url,{method:'DELETE',cookie:workerCookie,body});assert.ok([403,404].includes(denied.res.statusCode));assert.deepEqual(rows(),before);
  await call(url,'DELETE',body);assert.deepEqual(rows(),before.filter(row=>row.id!==target.id));assert.deepEqual(draftRows(),savedDrafts);
  const audit=db.prepare("select detail from maintenance_logs where flight_id=? and action='dispatch_assignment_removed'").all(flight.id);assert.equal(audit.length,1);assert.equal(JSON.parse(audit[0].detail).removed.id,target.id);assert.equal(JSON.parse(audit[0].detail).reason,body.reason);
+ const addedBack=await call(base+'/dispatch','POST',{expectedUpdatedAt:await version(),assignments:[{role:'接机',personId:peer.personId}]});
+ const currentPeer=addedBack.flight.assignments.find(row=>row.personId===peer.personId);
+ const snapshot=rows(),change={expectedUpdatedAt:await version(),assignments:[{role:'送机',personId:peer.personId}],removedAssignmentIds:[currentPeer.id]};
+ // 航后不含送机，改为该机会支持的工种。
+ change.assignments[0].role='勤务';
+ const staleSave=await request(base+'/dispatch',{method:'POST',cookie,body:{...change,expectedUpdatedAt:openedVersion}});
+ assert.equal(staleSave.res.statusCode,409);assert.deepEqual(rows(),snapshot);
+ const failAudit=installFailureTrigger('dispatch_delta_rollback','maintenance_logs','insert',
+   "new.action='dispatch'",'dispatch delta audit failure');
+ try {
+   const failed=await request(base+'/dispatch',{method:'POST',cookie,body:change});
+   assert.equal(failed.res.statusCode,500);
+   assert.deepEqual(rows(),snapshot);
+   assert.deepEqual(draftRows(),savedDrafts);
+   assert.equal(await version(),change.expectedUpdatedAt);
+ } finally {failAudit();}
+ const combined=await call(base+'/dispatch','POST',change);
+ assert.equal(combined.flight.dispatchDraftReviewRequired,true);
+ assert.ok(rows().some(row=>row.role==='勤务'&&row.person_id===peer.personId));
+ assert.deepEqual(rows().filter(row=>row.person_id!==peer.personId),snapshot.filter(row=>row.person_id!==peer.personId));
+ assert.deepEqual(draftRows(),savedDrafts);
+ assert.deepEqual((await call(base+'/reports')).report.dispatchDraftReviewTypes,['routine']);
  await call(base+'/reports/routine','PUT',{expectedUpdatedAt:await version(),draftVersion:draft.draft.version,entries:[{role:'接机',personId}]});
  const locked=rows().find(row=>row.role==='接机'),facts=JSON.stringify({rows:rows(),hours:db.prepare('select * from maintenance_hour_results where flight_id=? order by id').all(flight.id)});
  const blocked=await request(`/api/maintenance/assignments/${locked.id}/removal-preview`,{method:'POST',cookie,body:{expectedUpdatedAt:await version()}});assert.equal(blocked.res.statusCode,409);assert.equal(JSON.stringify({rows:rows(),hours:db.prepare('select * from maintenance_hour_results where flight_id=? order by id').all(flight.id)}),facts);
+ const lockedSave=await request(base+'/dispatch',{method:'POST',cookie,body:{expectedUpdatedAt:await version(),assignments:[],removedAssignmentIds:[locked.id]}});
+ assert.equal(lockedSave.res.statusCode,409);
+ assert.equal(JSON.stringify({rows:rows(),hours:db.prepare('select * from maintenance_hour_results where flight_id=? order by id').all(flight.id)}),facts);
+
 });
 
 test('archive addition client identities survive refresh retries and reject reuse for different facts',async()=>{
@@ -5156,6 +5346,11 @@ test('mixed report keeps cancelled pending legitimate zero and positive recogniz
   assert.equal(pending.hourAssessment.reviewPending,true);assert.equal(pending.actualHours,null);assert.equal(pending.hasResults,false);
   assert.equal(zero.standardHours,0);assert.equal(zero.actualHours,0);assert.equal(zero.hasResults,true);assert.equal(positive.standardHours,2);assert.equal(positive.actualHours,2);assert.equal(positive.hasResults,true);
   assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where flight_id=?').get(flight.id).n),2);const after=(await call(`/api/maintenance/stats/personal?month=${month}`)).metrics;assert.equal(after.monthHours-beforeStats.monthHours,2);assert.equal(after.monthSorties-beforeStats.monthSorties,1);
+  const personal = await call(`/api/maintenance/stats/personal?month=${month}`);
+  assert.deepEqual(personal.reviewProgress.filter(item => item.flightId === flight.id).map(item => item.reviewCaseId), [cases[1].id]);
+  const confirmed = await call(`/api/maintenance/stats/personal/details?month=${month}&type=nonroutine&period=month&status=confirmed`);
+  assert.equal(confirmed.rows.find(row => row.subtaskId === cases[2].subtask_id).hours, 0);
+  assert.equal(personal.monthlyHours.nonroutine.confirmed, confirmed.total);
   const exported=await requestRaw('/api/maintenance/report/export.xlsx?'+query+'&sections=nonroutine',{cookie});assert.equal(exported.statusCode,200);assert.ok(exported.body.includes(Buffer.from('评议已取消')));assert.ok(exported.body.includes(Buffer.from('评议中')));assert.ok(exported.body.includes(Buffer.from('工时认定状态')));
   const sheets=new Map();for(let offset=0;exported.body.readUInt32LE(offset)===0x04034b50;){const size=exported.body.readUInt32LE(offset+18),nameLength=exported.body.readUInt16LE(offset+26),extraLength=exported.body.readUInt16LE(offset+28),name=exported.body.subarray(offset+30,offset+30+nameLength).toString(),start=offset+30+nameLength+extraLength;assert.equal(exported.body.readUInt16LE(offset+8),0);sheets.set(name,exported.body.subarray(start,start+size).toString());offset=start+size;}
   const sheet=sheets.get('xl/worksheets/sheet1.xml');assert.ok(sheet);const exportedRows=[...sheet.matchAll(/<row [^>]*>([\s\S]*?)<\/row>/g)].map(m=>m[1]);
@@ -5254,7 +5449,7 @@ test('nonroutine saved participants retain formal subtask identity without rewri
  const call=async(path,method='GET',body)=>{const r=await request(path,{method,cookie,body});assert.ok(r.res.statusCode>=200&&r.res.statusCode<300,JSON.stringify(r.payload));return r.payload;};
  const made=(await call('/api/maintenance/flights','POST',{date:'2026-11-14',flightNo:'NR-DRAFT-PROBE',aircraftNo:'B-NRPROBE',aircraftType:'A320',workKind:'停场'})).flight,base=`/api/maintenance/flights/${made.id}`;
  await call(base+'/dispatch','POST',{expectedUpdatedAt:made.updatedAt,assignments:[{role:'放行',personId}]});
- const item={temporary:true,title:'既有未提报单项',category:'其他',standardHours:2,entries:[{role:'主做',personId}]};
+ const item={temporary:true,title:'既有未提报单项',category:'单项工作',standardHours:2,entries:[{role:'主做',personId}]};
  await call(base+'/reports/nonroutine','PUT',{mode:'save',items:[item],revision:(await call(base+'/reports')).report.nonroutine.revision});
  const formal=db.prepare('select * from maintenance_subtasks where flight_id=?').get(made.id);assert.ok(formal);
  await call(`/api/maintenance/subtasks/${formal.id}/dispatch`,'POST',{expectedUpdatedAt:(await call(base)).flight.updatedAt,assignments:[{role:'主做',personId}]});
@@ -5271,7 +5466,7 @@ test('nonroutine mutations recheck current account personnel and permissions aft
  for(const action of ['save','draft','submit','delete'])for(const change of ['account','personnel','permissions']){
   const actor=createMaintenanceTestAccount(template,{id:`nr-auth-${action}-${change}`,name:'非例行当前资格验收'}),made=await request('/api/maintenance/flights',{method:'POST',cookie:rootCookie,body:{date:'2026-11-14',flightNo:`NR-AUTH-${action}-${change}`,aircraftNo:'B-NRAUTH',aircraftType:'A320',workKind:'停场'}});assert.equal(made.res.statusCode,201);const flight=made.payload.flight,base=`/api/maintenance/flights/${flight.id}`;
   assert.equal((await request(base+'/dispatch',{method:'POST',cookie:rootCookie,body:{expectedUpdatedAt:flight.updatedAt,assignments:[{role:'放行',personId:actor.personId}]}})).res.statusCode,200);
-  const signed=await request('/api/login',{method:'POST',body:{username:actor.username,password:'muc2026'}}),cookie=String(signed.res.headers['Set-Cookie']).split(';')[0],item={clientId:'current-actor-work',temporary:true,title:'资格变化不得保存',category:'其他',standardHours:2,entries:[{role:'主做',personId:actor.personId}]};
+  const signed=await request('/api/login',{method:'POST',body:{username:actor.username,password:'muc2026'}}),cookie=String(signed.res.headers['Set-Cookie']).split(';')[0],item={clientId:'current-actor-work',temporary:true,title:'资格变化不得保存',category:'单项工作',standardHours:2,entries:[{role:'主做',personId:actor.personId}]};
   const first=await request(base+'/reports/nonroutine/draft',{method:'PUT',cookie,body:{version:0,items:[item]}});assert.equal(first.res.statusCode,200,JSON.stringify(first.payload));
   const tables=['maintenance_flights','maintenance_subtasks','maintenance_assignments','maintenance_report_drafts','maintenance_report_draft_versions','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_sortie_results','maintenance_logs'];
   const facts=()=>JSON.stringify(tables.map(table=>db.prepare(`select * from ${table} where ${table==='maintenance_flights'?'id':'flight_id'}=? order by ${table==='maintenance_report_draft_versions'?'report_type':'id'}`).all(flight.id))),before=facts(),roles=db.prepare('select * from rbac_user_roles where user_id=?').all(actor.id),original=db.exec.bind(db);let injected=false;
@@ -5449,15 +5644,20 @@ test('nonroutine actual report participants keep dispatch identity through whole
  const call=async(path,method='GET',body)=>{const r=await request(path,{method,cookie,body});assert.ok(r.res.statusCode>=200&&r.res.statusCode<300,JSON.stringify(r.payload));return r.payload;};
  const made=(await call('/api/maintenance/flights','POST',{date:'2026-11-15',flightNo:'NR-ACTUAL-INDEPENDENT',aircraftNo:'B-NRAI',aircraftType:'A320',workKind:'停场'})).flight,base=`/api/maintenance/flights/${made.id}`,version=async()=>(await call(base)).flight.updatedAt;
  await call(base+'/dispatch','POST',{expectedUpdatedAt:await version(),assignments:[{role:'放行',personId}]});
- const item={temporary:true,title:'非例行实际人员分离验收',chapter:'29',reportExplanation:'实际工作范围',category:'其他',standardHours:2,entries:[{role:'主做',personId}]};await call(base+'/reports/nonroutine','PUT',{mode:'save',items:[item],revision:(await call(base+'/reports')).report.nonroutine.revision});
- const subtask=db.prepare('select * from maintenance_subtasks where flight_id=?').get(made.id);await call(`/api/maintenance/subtasks/${subtask.id}/dispatch`,'POST',{expectedUpdatedAt:await version(),assignments:[{role:'主做',personId}]});
+ const item={temporary:true,title:'非例行实际人员分离验收',chapter:'29',reportExplanation:'实际工作范围',category:'单项工作',standardHours:2,entries:[{role:'主做',personId}]};await call(base+'/reports/nonroutine','PUT',{mode:'save',items:[item],revision:(await call(base+'/reports')).report.nonroutine.revision});
+ const subtask=db.prepare('select * from maintenance_subtasks where flight_id=?').get(made.id);
+ const originalRemark='历史作业备注：交接记录保留';
+ db.prepare('update maintenance_subtasks set remark=? where id=?').run(originalRemark,subtask.id);
+ const checkRemark=()=>assert.equal(db.prepare('select remark from maintenance_subtasks where id=?').get(subtask.id).remark,originalRemark);
+ await call(`/api/maintenance/subtasks/${subtask.id}/dispatch`,'POST',{expectedUpdatedAt:await version(),assignments:[{role:'主做',personId}]});
  const dispatch=()=>db.prepare('select id,owner_type,owner_id,person_id,user_name,team,role,assigned_by,assigned_at from maintenance_assignments where flight_id=? order by id').all(made.id),before=dispatch(),actualItem={...item,id:subtask.id,temporary:false,entries:[{role:'主做',personId:actual.personId}]};
- await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[actualItem],revision:(await call(base+'/reports')).report.nonroutine.revision,draftVersion:Number(db.prepare('select version from maintenance_report_drafts where flight_id=?').get(made.id).version)});assert.deepEqual(dispatch(),before,'nonroutine submit must preserve formal dispatch');
+ await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[actualItem],revision:(await call(base+'/reports')).report.nonroutine.revision,draftVersion:Number(db.prepare('select version from maintenance_report_drafts where flight_id=?').get(made.id).version)});assert.deepEqual(dispatch(),before,'nonroutine submit must preserve formal dispatch');checkRemark();
  let hours=db.prepare("select * from maintenance_hour_results where owner_type='subtask' and owner_id=?").all(subtask.id);assert.equal(hours.length,1);assert.equal(hours[0].person_id,actual.personId);assert.equal(Number(hours[0].hours),2);
- await call(base+'/reports/release','PUT',{expectedUpdatedAt:await version()});await call(base+'/report-confirmation','POST',{expectedUpdatedAt:await version(),routineEntries:[],nonroutineItems:[actualItem],releasePersonId:personId});assert.deepEqual(dispatch(),before);
+ await call(base+'/reports/release','PUT',{expectedUpdatedAt:await version()});await call(base+'/report-confirmation','POST',{expectedUpdatedAt:await version(),routineEntries:[],nonroutineItems:[actualItem],releasePersonId:personId});assert.deepEqual(dispatch(),before);checkRemark();
  let tree=(await call(base+'/review')).review;const task=tree.tasks.find(row=>row.ownerId===subtask.id);assert.equal(task.assignments[0].personId,actual.personId);assert.equal(task.assignments[0].reportedHours,2);
  const body=(mode,review)=>({mode,expectedUpdatedAt:review.flight.updatedAt,routineElectronicSigned:false,nonroutineElectronicSigned:false,tasks:review.tasks.map(row=>({ownerType:row.ownerType,ownerId:row.ownerId,assignments:row.assignments.map(person=>({role:person.role,personId:row.ownerId===subtask.id?corrected.personId:person.personId}))}))});
  await call(base+'/review','PUT',body('save',tree));tree=(await call(base+'/review')).review;assert.equal(tree.tasks.find(row=>row.ownerId===subtask.id).assignments[0].personId,corrected.personId);await call(base+'/review','PUT',body('confirm',tree));assert.deepEqual(dispatch(),before);assert.equal((await call(base)).flight.status,'已确认');hours=db.prepare("select * from maintenance_hour_results where owner_type='subtask' and owner_id=?").all(subtask.id);assert.equal(hours.length,1);assert.equal(hours[0].person_id,corrected.personId);assert.equal(Number(hours[0].hours),2);assert.equal(hours[0].status,'已确认');assert.equal(db.prepare('select status from maintenance_subtasks where id=?').get(subtask.id).status,'已确认');
+ checkRemark();
  const audit=(await call(`/api/maintenance/subtasks/${subtask.id}/hour-audit`)).detail;assert.equal(audit.people.length,1);assert.equal(audit.people[0].personId,corrected.personId);assert.equal(audit.people[0].assignmentRole,'主做');assert.equal(audit.people[0].finalHours,2);assert.equal(audit.assignedCount,1);assert.equal(audit.participantCount,1);
  const query='/api/maintenance/report?view=nonroutine&dateFrom=2026-11-15&dateTo=2026-11-15&status='+encodeURIComponent('已确认');assert.ok((await call(query+'&personId='+corrected.personId)).rows.some(row=>row.id===subtask.id));assert.ok(!(await call(query+'&personId='+personId)).rows.some(row=>row.id===subtask.id),'formal dispatch alone must not match the actual participant report filter');
  assert.ok((await call(query+'&search='+encodeURIComponent(corrected.name))).rows.some(row=>row.id===subtask.id));assert.ok(!(await call(query+'&search='+encodeURIComponent(login.payload.user.name))).rows.some(row=>row.id===subtask.id),'formal-only names must not match actual work participant search');
@@ -5517,7 +5717,7 @@ test('partial-scope review is redacted read-only and cannot erase hidden partici
  const read=await request(base+'/review',{cookie});assert.equal(read.res.statusCode,200,JSON.stringify(read.payload));assert.equal(read.payload.review.canEditEntireTree,false);assert.equal(read.payload.review.defaults,undefined);assert.ok(!JSON.stringify(read.payload.review).includes(rootId));assert.equal(read.payload.review.tasks[0].assignments.length,1);assert.equal(read.payload.review.tasks[0].assignments[0].personId,reviewer.personId);assert.equal((await request(base+'/review',{cookie:outsideCookie})).res.statusCode,404);
  const tables=['maintenance_flights','maintenance_assignments','maintenance_report_batches','maintenance_report_entries','maintenance_hour_results','maintenance_sortie_results','maintenance_report_source_journal','maintenance_logs'],facts=()=>JSON.stringify(tables.map(table=>db.prepare(`select * from ${table} where ${table==='maintenance_flights'?'id':'flight_id'}=? order by id`).all(made.id))),before=facts(),payload=tree=>({mode:'confirm',expectedUpdatedAt:tree.flight.updatedAt,routineElectronicSigned:false,nonroutineElectronicSigned:false,tasks:tree.tasks.map(task=>({ownerType:task.ownerType,ownerId:task.ownerId,assignments:task.assignments.map(row=>({personId:row.personId,role:row.role}))}))});
  assert.ok([403,404].includes((await request(base+'/review',{method:'PUT',cookie,body:payload(read.payload.review)})).res.statusCode));assert.equal(facts(),before);
- db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(reviewer.id);const full=await request(base+'/review',{cookie});assert.equal(full.res.statusCode,200);assert.equal(full.payload.review.canEditEntireTree,true);assert.ok(Number(full.payload.review.defaults.towStandardHours)>0);assert.deepEqual(Object.keys(full.payload.review.defaults),['towStandardHours']);assert.equal((await request('/api/maintenance/rules',{cookie})).res.statusCode,403,'review authority does not grant global rule viewing');assert.equal(full.payload.review.tasks[0].assignments.length,2);assert.equal((await request(base+'/review',{method:'PUT',cookie,body:payload(full.payload.review)})).res.statusCode,200);assert.equal((await call(base)).flight.status,'已确认');assert.equal(Number(db.prepare('select sum(hours) n from maintenance_hour_results where flight_id=?').get(made.id).n),5);assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(made.id).n),1);
+ db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(reviewer.id);const full=await request(base+'/review',{cookie});assert.equal(full.res.statusCode,200);assert.equal(full.payload.review.canEditEntireTree,true);assert.deepEqual(full.payload.review.defaults,{});assert.equal((await request('/api/maintenance/rules',{cookie})).res.statusCode,403,'review authority does not grant global rule viewing');assert.equal(full.payload.review.tasks[0].assignments.length,2);assert.equal((await request(base+'/review',{method:'PUT',cookie,body:payload(full.payload.review)})).res.statusCode,200);assert.equal((await call(base)).flight.status,'已确认');assert.equal(Number(db.prepare('select sum(hours) n from maintenance_hour_results where flight_id=?').get(made.id).n),5);assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(made.id).n),1);
 });
 
 test('release sorties stay unit-independent while nonroutine totals combine normal and review-posted channels',async()=>{
@@ -5580,6 +5780,8 @@ test('release sorties stay unit-independent while nonroutine totals combine norm
     const detailsQuery=(type,status,useCookie)=>`/api/maintenance/stats/personal/details?type=${type}&status=${status}&month=2026-11`;
     const workerConfirmed=(await call(detailsQuery('nonroutine','confirmed'),undefined,undefined,workerCookie));
     assert.equal(workerConfirmed.unit,'小时');assert.equal(workerConfirmed.total,2);assert.equal(workerConfirmed.rows.length,1);
+    const workerStats = await call('/api/maintenance/stats/personal?month=2026-11', 'GET', undefined, workerCookie);
+    assert.deepEqual(workerStats.monthlyHours, {routine:{confirmed:0,pending:0},nonroutine:{confirmed:2,pending:2.5}});
     const workerPending=(await call(detailsQuery('nonroutine','pending'),undefined,undefined,workerCookie));
     assert.equal(workerPending.total,2.5);assert.equal(workerPending.rows.length,1);
     const both=[...workerConfirmed.rows,...workerPending.rows];
@@ -5599,7 +5801,10 @@ test('release sorties stay unit-independent while nonroutine totals combine norm
 });
 
 test('review finalization around opportunity confirmation posts once through stage-matched channels with month-preserving receipts',async()=>{
-  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SOURCE_SELECTION_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_FINALIZATION_ENABLED','MUC_MAINTENANCE_PERIODS_ENABLED'],previous=flags.map(k=>process.env[k]);
+  // Run this variant in a separate process with only this scenario selected.
+  const performanceMode=process.env.MUC_TEST_LEDGER_SCENARIO==='1';
+  const workMonth=performanceMode?'2025-01':'2027-01';
+  const flags=['MUC_STANDARDS_REVIEW_ENABLED','MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SOURCE_SELECTION_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_FINALIZATION_ENABLED','MUC_MAINTENANCE_PERIODS_ENABLED'],previous=flags.map(k=>process.env[k]);
   const template=db.prepare("select * from users where id='54002010'").get(),stamp=new Date().toISOString();
   const loginAs=async account=>{const r=await request('/api/login',{method:'POST',body:{username:account.username||account.id,password:'muc2026'}});assert.equal(r.res.statusCode,200);return String(r.res.headers['Set-Cookie']).split(';')[0];};
   const assignRole=(account,code)=>{const id=typeof account==='string'?account:account.id;const roleId=db.prepare('select id from rbac_roles where code=?').get(code).id;db.prepare('insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)').run(id,roleId,stamp);};
@@ -5613,32 +5818,64 @@ test('review finalization around opportunity confirmation posts once through sta
     const periodResponsible=createMaintenanceTestAccount(template,{id:'finalization-timing-period',name:'三时点账期负责人'});assignRole(periodResponsible,'addon_maintenance_period_responsible');
     db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=?").run(periodResponsible.id);
     const finalizerCookie=await loginAs(finalizer);
-    const seatReview=async caseId=>{const url=`/api/maintenance/nonroutine-reviews/${caseId}`;/* auto-review */for(const [index,reviewer] of reviewers.entries())await call(url+'/opinion','POST',{revision:0,hours:index+1,basis:'TIMING-PRIVATE-'+index},await loginAs(reviewer));return (await call(url,undefined,undefined,finalizerCookie)).review;};
-    const decide=(review,item,hours)=>({revision:review.revision,decision:{category:'单项工作',chapter:item.chapter,title:item.title,workScope:item.reportExplanation,recognizedHours:hours},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'}],reason:'三时点终审认定',admissionDecision:'PENDING'});
+    db.prepare("insert into maintenance_hour_rules(id,rule_type,name,value,created_at,updated_at) values('timing-rule','nonroutineUnlistedHours','单项工作',2.5,?,?)").run(stamp,stamp);
+    const seatReview=async caseId=>{const url=`/api/maintenance/nonroutine-reviews/${caseId}`;/* auto-review */for(const [index,reviewer] of reviewers.entries())await call(url+'/opinion','POST',{revision:0,hours:3,basis:'TIMING-PRIVATE-'+index},await loginAs(reviewer));return (await call(url,undefined,undefined,finalizerCookie)).review;};
+    const decide=(review,item)=>({revision:review.revision,decision:{category:'单项工作',chapter:item.chapter,title:item.title,workScope:item.reportExplanation,recognizedHours:2.5},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'}],reason:'三时点终审认定',admissionDecision:'EXCLUDE'});
     const selectUnlisted=async(base,input)=>{
       const selectionId='sel-'+randomBytes(18).toString('hex');
       const selection=await call(base+'/nonroutine-selections','POST',{selectionId,entryPoint:'execute',
-        category:input.category,chapter:input.chapter,title:input.title,workScope:input.reportExplanation,requestedHours:input.standardHours});
+        category:input.category,chapter:input.chapter,title:input.title,workScope:input.reportExplanation,requestedHours:input.standardHours??3});
       assert.equal(selection.selectionId,selectionId);
-      return {...input,clientId:selectionId,selectionId};
+      return {...input,standardHours:input.standardHours??3,clientId:selectionId,selectionId};
     };
+    const path='/api/maintenance/performance/'+workMonth;
+    if(performanceMode){
+      const denied=await call(path);assert.equal(denied.permissions.close,false);
+      assignRole(template,'addon_performance_close');assignRole(template,'addon_performance_reopen');
+      const v=await call(path);
+      assert.equal(v.active,false);
+      assert.equal(v.initial.length,0);
+      await call(path+'/activate','POST',{checked:true,reason:'隔离测试，无历史',token:v.token});
+      const open=await call(path);
+      assert.equal(open.state,'OPEN');
+      await call(path+'/close','POST',{token:open.token});
+      assert.equal((await call(path)).state,'CLOSED');
+      assert.equal((await request(path+'/reopen',{method:'POST',cookie:await loginAs(periodResponsible),body:{reason:'越权'}})).res.statusCode,403);
+    }
     // ---- Case A: finalization completes BEFORE opportunity confirmation (flight stays 待复核). ----
-    const flightA=(await call('/api/maintenance/flights','POST',{date:'2027-01-04',flightNo:'TIMING-BEFORE-CONFIRM',aircraftNo:'B-TBA',aircraftType:'A320',workKind:'停场'})).flight,baseA=`/api/maintenance/flights/${flightA.id}`,versionA=async()=>(await call(baseA)).flight.updatedAt;
+    const flightA=(await call('/api/maintenance/flights','POST',{date:workMonth+'-04',flightNo:'TIMING-BEFORE-CONFIRM',aircraftNo:'B-TBA',aircraftType:'A320',workKind:'停场'})).flight,baseA=`/api/maintenance/flights/${flightA.id}`,versionA=async()=>(await call(baseA)).flight.updatedAt;
     await call(baseA+'/dispatch','POST',{expectedUpdatedAt:flightA.updatedAt,assignments:[{role:'放行',personId}]});
-    const itemA=await selectUnlisted(baseA,{clientId:'timing-before-item',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'971',title:'三时点未收录项甲',reportExplanation:'确认前终审场景',standardHours:3,entries:[{personId:worker.personId,role:'主做'}]}),draftA=(await call(baseA+'/reports/nonroutine/draft','PUT',{version:0,items:[itemA]})).draft;
-    await call(baseA+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draftA.version,items:[itemA]});
+    const itemA=await selectUnlisted(baseA,{clientId:'timing-before-item',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'971',title:'三时点未收录项甲',reportExplanation:'确认前终审场景',standardHours:3,entries:[{personId:worker.personId,role:'主做'}]}),draftA=(await call(baseA+'/reports/nonroutine/draft','PUT',{syncRoster:true,revision:await versionA(),version:0,items:[itemA]})).draft;
+    await call(baseA+'/reports/nonroutine','PUT',{syncRoster:true,revision:await versionA(),mode:'submit',draftVersion:draftA.version,items:[itemA]});
     await call(baseA+'/reports/release','PUT',{expectedUpdatedAt:await versionA()});
     const reportA=(await call(baseA+'/reports')).report;
     await call(baseA+'/report-confirmation','POST',{expectedUpdatedAt:await versionA(),routineEntries:[],nonroutineItems:reportA.nonroutine.items,releasePersonId:personId});
     assert.equal((await call(baseA)).flight.status,'待复核');
     const caseA=db.prepare('select id from maintenance_nonroutine_review_cases where flight_id=?').get(flightA.id).id,urlA=`/api/maintenance/nonroutine-reviews/${caseA}`;
+    const statsCookie = await loginAs(worker);
+    const ownStats = (month = workMonth) => call('/api/maintenance/stats/personal?month='+month,'GET',undefined,statsCookie);
+    assert.equal((await ownStats()).reviewProgress[0].state, 'IN_REVIEW');
+    assert.deepEqual((await ownStats('2026-12')).reviewProgress, []);
     const sealedA=await seatReview(caseA);assert.equal(sealedA.state,'SEALED');
-    const decisionA=decide(sealedA,itemA,2.5);
+    assert.equal((await ownStats()).reviewProgress[0].state, 'SEALED');
+    const decisionA=decide(sealedA,itemA);
     const previewA=(await call(urlA+'/preview','POST',decisionA,finalizerCookie)).preview;
+    if(performanceMode){
+      const result=await call(urlA+'/finalize','POST',{...decisionA,expectedPolicyToken:previewA.policyToken},finalizerCookie);
+      assert.equal(result.finalization.channel.state,'MERGED_CLOSED');
+      assert.equal((await call('/api/maintenance/performance/2025-02')).totals.total,0);
+      assert.equal((await ownStats()).reviewOutcomes[0].resultState,'待确认');
+    }else{
     // Unknown period must suspend legitimately: finalized, channel attention, zero postings, retry stays suspended.
     const suspended=(await call(urlA+'/finalize','POST',{...decisionA,expectedPolicyToken:previewA.policyToken},finalizerCookie)).finalization;
     assert.equal(suspended.channel.state,'NEEDS_ATTENTION');assert.equal(suspended.attempts.at(-1).detail.code,'PERIOD_STATUS_UNKNOWN');
     assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').get(flightA.id).n),0);
+    const waiting = (await ownStats()).reviewProgress;
+    assert.equal(waiting.length,1);
+    assert.equal(waiting[0].state,'FINALIZED');
+    assert.equal(waiting[0].recognizedHours,2.5);
+    assert.match(waiting[0].settlementReason,/账期/);
+    assert.ok(!(await call('/api/maintenance/stats/personal?month=2027-01')).reviewProgress.some(item=>item.reviewCaseId===caseA));
     const suspendedRetry=(await call(urlA+'/sync','POST',{},finalizerCookie)).finalization;
     assert.equal(suspendedRetry.attempts.at(-1).detail.code,'PERIOD_STATUS_UNKNOWN');
     assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').get(flightA.id).n),0);
@@ -5648,14 +5885,17 @@ test('review finalization around opportunity confirmation posts once through sta
     await call(periodUrl+'/confirm','POST',{revision:1,state:'OPEN',reason:'三时点开放当月'},await loginAs(periodResponsible));
     assert.equal(pumpNonroutineSettlement(),1,'open period should resume the previously approved source in the background');
     assert.equal(pumpNonroutineSettlement(),0);
+    }
     const concurrentSync=await Promise.all([request(urlA+'/sync',{method:'POST',cookie:finalizerCookie,body:{}}),request(urlA+'/sync',{method:'POST',cookie:finalizerCookie,body:{}})]);
     for(const r of concurrentSync){assert.equal(r.res.statusCode,200,JSON.stringify(r.payload));assert.equal(r.payload.finalization.channel.state,'MERGED_CLOSED');}
     const postedA=db.prepare('select * from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').all(flightA.id);
     assert.equal(postedA.length,1,'concurrent double-click sync must yield exactly one effective posting');
     assert.equal(Number(postedA[0].hours),2.5);assert.equal(postedA[0].person_id,worker.personId);
     assert.equal(postedA[0].status,'待复核','P0-12: pre-confirmation finalization enters 待复核, never 已确认 directly');
+    assert.deepEqual((await ownStats()).reviewProgress,[]);
+    assert.equal((await ownStats()).monthlyHours.nonroutine.pending,2.5);
     const receiptA=db.prepare('select * from maintenance_nonroutine_posting_receipts where case_id=?').get(caseA);
-    assert.equal(receiptA.work_month,'2027-01');assert.equal(receiptA.handling_month,'2027-01');assert.equal(receiptA.statistical_month,'2027-01');assert.equal(receiptA.policy,'ORIGINAL_WORK_MONTH');
+    assert.equal(receiptA.work_month,workMonth);assert.equal(receiptA.handling_month,workMonth);assert.equal(receiptA.statistical_month,workMonth);assert.equal(receiptA.policy,'ORIGINAL_WORK_MONTH');
     const settledSync=(await call(urlA+'/sync','POST',{},finalizerCookie)).finalization;
     assert.equal(settledSync.channel.state,'MERGED_CLOSED');
     assert.deepEqual(db.prepare('select * from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').all(flightA.id),postedA,'settled-channel replay must not post again');
@@ -5665,11 +5905,11 @@ test('review finalization around opportunity confirmation posts once through sta
     const promotedA=db.prepare('select * from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').all(flightA.id);
     assert.equal(promotedA.length,1);assert.equal(promotedA[0].status,'已确认');assert.equal(promotedA[0].id,postedA[0].id);
     // ---- Case B: finalization completes AFTER opportunity confirmation (one-shot adjustment channel). ----
-    const flightB=(await call('/api/maintenance/flights','POST',{date:'2027-01-05',flightNo:'TIMING-AFTER-CONFIRM',aircraftNo:'B-TBB',aircraftType:'A320',workKind:'航后'})).flight,baseB=`/api/maintenance/flights/${flightB.id}`,versionB=async()=>(await call(baseB)).flight.updatedAt;
+    const flightB=(await call('/api/maintenance/flights','POST',{date:workMonth+'-05',flightNo:'TIMING-AFTER-CONFIRM',aircraftNo:'B-TBB',aircraftType:'A320',workKind:'航后'})).flight,baseB=`/api/maintenance/flights/${flightB.id}`,versionB=async()=>(await call(baseB)).flight.updatedAt;
     await call(baseB+'/dispatch','POST',{expectedUpdatedAt:flightB.updatedAt,assignments:[{role:'放行',personId},{role:'接机',personId:worker.personId}]});
     db.prepare('update maintenance_flights set routine_hours_snapshot=? where id=?').run(JSON.stringify({baseHours:5,ratios:{接机:1},aircraftCode:'A320',opportunity:'航后',version:1}),flightB.id);
-    const itemB=await selectUnlisted(baseB,{clientId:'timing-after-item',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'972',title:'三时点未收录项乙',reportExplanation:'确认后终审场景',standardHours:3,entries:[{personId:worker.personId,role:'主做'}]}),draftB=(await call(baseB+'/reports/nonroutine/draft','PUT',{version:0,items:[itemB]})).draft;
-    await call(baseB+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draftB.version,items:[itemB]});
+    const itemB=await selectUnlisted(baseB,{clientId:'timing-after-item',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'972',title:'三时点未收录项乙',reportExplanation:'确认后终审场景',standardHours:3,entries:[{personId:worker.personId,role:'主做'}]}),draftB=(await call(baseB+'/reports/nonroutine/draft','PUT',{syncRoster:true,revision:await versionB(),version:0,items:[itemB]})).draft;
+    await call(baseB+'/reports/nonroutine','PUT',{syncRoster:true,revision:await versionB(),mode:'submit',draftVersion:draftB.version,items:[itemB]});
     const routineEntries=[{role:'接机',personId:worker.personId}];
     await call(baseB+'/reports/routine','PUT',{expectedUpdatedAt:await versionB(),entries:routineEntries});
     await call(baseB+'/reports/release','PUT',{expectedUpdatedAt:await versionB()});
@@ -5682,7 +5922,8 @@ test('review finalization around opportunity confirmation posts once through sta
     assert.equal(originalB.hours.length,1);assert.equal(Number(originalB.hours[0].hours),5);assert.equal(originalB.hours[0].status,'已确认');
     const caseB=db.prepare('select id from maintenance_nonroutine_review_cases where flight_id=?').get(flightB.id).id,urlB=`/api/maintenance/nonroutine-reviews/${caseB}`;
     const sealedB=await seatReview(caseB);assert.equal(sealedB.state,'SEALED');
-    const decisionB=decide(sealedB,itemB,2.5);
+    const decisionB=decide(sealedB,itemB);
+    if(performanceMode)decisionB.admissionDecision='INCLUDE';
     const previewB=(await call(urlB+'/preview','POST',decisionB,finalizerCookie)).preview;
     const concurrentFinalize=await Promise.all([request(urlB+'/finalize',{method:'POST',cookie:finalizerCookie,body:{...decisionB,expectedPolicyToken:previewB.policyToken}}),request(urlB+'/finalize',{method:'POST',cookie:finalizerCookie,body:{...decisionB,expectedPolicyToken:previewB.policyToken}})]);
     for(const r of concurrentFinalize){assert.equal(r.res.statusCode,200,JSON.stringify(r.payload));assert.equal(r.payload.finalization.channel.state,'ADJUSTED_CLOSED');}
@@ -5692,7 +5933,7 @@ test('review finalization around opportunity confirmation posts once through sta
     assert.deepEqual(db.prepare('select * from maintenance_hour_results where flight_id=? order by id').all(flightB.id),originalB.hours,'P0-13: original reporting must stay byte-identical');
     assert.deepEqual(db.prepare('select * from maintenance_sortie_results where flight_id=? order by id').all(flightB.id),originalB.sorties);
     const receiptB=db.prepare('select * from maintenance_nonroutine_posting_receipts where case_id=?').get(caseB);
-    assert.equal(receiptB.work_month,'2027-01');assert.equal(receiptB.handling_month,'2027-01');assert.equal(receiptB.statistical_month,'2027-01');assert.equal(receiptB.policy,'ORIGINAL_WORK_MONTH');
+    assert.equal(receiptB.work_month,workMonth);assert.equal(receiptB.handling_month,workMonth);assert.equal(receiptB.statistical_month,workMonth);assert.equal(receiptB.policy,'ORIGINAL_WORK_MONTH');
     const sameBodyRetry=await request(urlB+'/finalize',{method:'POST',cookie:finalizerCookie,body:{...decisionB,expectedPolicyToken:previewB.policyToken}});
     assert.equal(sameBodyRetry.res.statusCode,200);assert.equal(sameBodyRetry.payload.finalization.channel.state,'ADJUSTED_CLOSED');
     const rewritten=await request(urlB+'/finalize',{method:'POST',cookie:finalizerCookie,body:{...decisionB,reason:'尝试改写已锁定终审'}});
@@ -5702,7 +5943,209 @@ test('review finalization around opportunity confirmation posts once through sta
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_hour_adjustments where case_id=?').get(caseB).n),1);
     assert.equal(Number(db.prepare("select count(*) n from maintenance_effective_hour_results where person_id=? and owner_type='subtask' and status='已确认'").get(worker.personId).n),2,'confirmed-flight contribution: one matched-free posting plus one adjustment for this worker');
     assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where owner_id in (select id from maintenance_subtasks where flight_id=?)').get(flightB.id).n),0,'confirmed-flight finalization must not reopen the MERGED channel');
-  } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
+    if(performanceMode){
+      const target='/api/maintenance/performance/2025-02';
+      const v=await call(target);
+      assert.equal(v.totals.total,1000,JSON.stringify(v.issues));
+      assert.equal(v.totals.cross,1000);
+      assert.equal(v.rows.length,3);
+      assert.equal((await ownStats()).reviewOutcomes.length,2);
+      assert.equal((await ownStats()).monthlyHours.nonroutine.confirmed,5);
+      assert.equal((await request(target,{cookie:statsCookie})).res.statusCode,403);
+      const file=await requestRaw(target+'/export',{cookie});
+      assert.equal(file.body.slice(0,2).toString(),'PK');
+      const report=await requestRaw('/api/maintenance/report/export.xlsx?view=nonroutine&dateFrom=2025-01-04&dateTo=2025-01-05&sections=nonroutine',{cookie});
+      assert.equal(report.statusCode,200,report.body.toString().slice(0,180));
+      const {inflateRawSync}=await import('node:zlib');
+      const sheet='xl/worksheets/sheet1.xml';
+      const xml=inflateRawSync(file.body.subarray(file.body.indexOf(sheet)+sheet.length)).toString();
+      assert.equal((xml.match(/<v>2.5<\/v>/g)||[]).length,4);
+      for(const title of [itemA.title,itemB.title]){
+        assert.ok(report.body.includes(Buffer.from(title)));
+        assert.ok(xml.includes(title));
+      }
+      const corrector=createMaintenanceTestAccount(template,{id:'performance-corrector',name:'工时更正'});
+      assignRole(corrector,'addon_archive_modify');
+      db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=?").run(corrector.id);
+      process.env.MUC_NONROUTINE_CORRECTIONS_ENABLED='1';
+      const approver=await loginAs(corrector);
+      const src='/api/maintenance/nonroutine-corrections/sources/'+postedA[0].owner_id;
+      const source=(await call(src,'GET',undefined,approver)).source;
+      const amount={recognizedHours:2,participants:source.participants,participantsVerified:true};
+      const preview=(await call(src+'/preview','POST',amount,approver)).preview;
+      const correction={...amount,clientId:'performance-correction-001',expectedToken:preview.token,expectedNumber:preview.number,reason:'核对冲减'};
+      assert.equal((await call(src+'/approve','POST',correction,approver)).correction.state,'POSTED');
+      assert.equal((await call(src+'/approve','POST',correction,approver)).replayed,true);
+      assert.equal((await call(target)).totals.total,950);
+      assert.equal((await ownStats()).monthlyHours.nonroutine.confirmed,4.5);
+      const closed=await call(path);
+      assert.equal(closed.totals.total,0);
+      await call(path+'/reopen','POST',{token:closed.token,reason:'核对差异'});
+      const again=await call(path);
+      assert.equal(again.state,'OPEN');
+      assert.equal(again.totals.total,0);
+      assert.equal((await call(target)).totals.total,950);
+      await call(path+'/close','POST',{token:again.token});
+      assert.equal((await call(path)).history.length,3);
+      assert.equal((await request(path+'/close',{method:'POST',cookie,body:{token:again.token}})).res.statusCode,409);
+      assert.ok((await call(target)).notices.some(n=>n.kind==='跨期调整'));
+      return;
+    }
+    const other=(await call('/api/maintenance/flights','POST',{date:'2027-01-06',flightNo:'TIMING-DETACH',aircraftNo:'B-TBC',aircraftType:'A320',workKind:'停场'})).flight;
+    const extraBase=`/api/maintenance/flights/${other.id}`;
+    await call(extraBase+'/dispatch','POST',{expectedUpdatedAt:other.updatedAt,assignments:[{role:'放行',personId}]});
+    const itemC=await selectUnlisted(extraBase,{temporary:true,category:'单项工作',chapter:'973',title:'撤销后继续评议',reportExplanation:'应保留评议快照',entries:[{personId:worker.personId,role:'主做'}]});
+    await call(extraBase+'/reports/nonroutine','PUT',{mode:'submit',items:[itemC]});
+    const caseC=db.prepare('select * from maintenance_nonroutine_review_cases where flight_id=?').get(other.id),urlC=`/api/maintenance/nonroutine-reviews/${caseC.id}`;
+    const deletion=await request(`/api/maintenance/subtasks/${caseC.subtask_id}`,{method:'DELETE',cookie,body:{reason:'尝试删除正式报工'}});
+    assert.equal(deletion.res.statusCode,409);
+    const sealedC=await seatReview(caseC.id);
+    const published=(await call(urlC+'/finalize','POST',{...decide(sealedC,itemC),admissionDecision:'INCLUDE'},finalizerCookie)).finalization;
+    assert.equal(published.decision.recognizedHours,2.5);
+    const library=await call('/api/maintenance/nonroutine-library','GET',undefined,finalizerCookie);
+    assert.ok(library.items.some(x=>x.caseId===caseC.id&&x.status==='启用'));
+    const source=library.items.find(x=>x.caseId===caseC.id);
+    const libPath='/api/maintenance/nonroutine-library';
+    const def={category:source.category,chapter:source.chapter,title:source.title,workScope:source.workScope,standardHours:3};
+    const payload={id:source.id,action:'revise',revision:source.revision,version:source.version,definition:def,reason:'修订工时'};
+    const {reviewId}=await call(libPath,'POST',payload,finalizerCookie);
+    const round='/api/maintenance/standard-reviews/'+reviewId;
+    assert.equal((await call(round,'GET',undefined,finalizerCookie)).review.state,'IN_REVIEW');
+    for(const [index,actor] of reviewers.entries()){
+      const token=await loginAs(actor);
+      const fieldChoices=Object.fromEntries(['category','title','workScope','chapter','hours'].map(k=>[k,{choice:'accept'}]));
+      if(!index)fieldChoices.title={choice:'change',value:'修订名称',clientId:'proposal-revision'};
+      const body={revision:0,hours:3,basis:'测试',fieldChoices};
+      const {review}=await call(round+'/opinion','POST',body,token);
+      assert.equal(review.opinions.length,1);
+      if(!index)assert.equal((await request(round+'/opinion',{method:'POST',body,cookie:token})).res.statusCode,409);
+    }
+    const sealed=(await call(round,'GET',undefined,finalizerCookie)).review;
+    assert.equal(sealed.state,'SEALED');
+    assert.equal(sealed.suggestions.length,1);
+    const {standardHours,...fields}=def;
+    await call(round+'/finalize','POST',{revision:sealed.revision,decision:{...fields,recognizedHours:standardHours},admissionDecision:'INCLUDE',reason:'新版本'},finalizerCookie);
+    const updated=(await call(libPath,'GET',undefined,finalizerCookie)).items.find(x=>x.id===source.id);
+    assert.equal(updated.version,2);
+    assert.equal(updated.standardHours,3);
+    assert.equal((await call(urlC+'/finalization','GET',undefined,finalizerCookie)).finalization.decision.recognizedHours,2.5);
+
+    const cancelFlight=(await call('/api/maintenance/flights','POST',{date:'2027-01-07',flightNo:'TIMING-CANCEL',aircraftNo:'B-TBD',aircraftType:'A320',workKind:'停场'})).flight;
+    const cancelBase=`/api/maintenance/flights/${cancelFlight.id}`;
+    await call(cancelBase+'/dispatch','POST',{expectedUpdatedAt:cancelFlight.updatedAt,assignments:[{role:'放行',personId}]});
+    const itemD=await selectUnlisted(cancelBase,{temporary:true,category:'单项工作',chapter:'976',title:'重复报工',reportExplanation:'作废不计工时',entries:[{personId:worker.personId,role:'主做'}]});
+    await call(cancelBase+'/reports/nonroutine','PUT',{mode:'submit',items:[itemD]});
+    const caseD=db.prepare('select * from maintenance_nonroutine_review_cases where flight_id=?').get(cancelFlight.id);
+
+    const cancelPath=`/api/maintenance/nonroutine-reviews/${caseD.id}/cancel`;
+    const cancelRequest={revision:Number(caseD.revision),clientId:'timing-cancel-rule',reason:'重复报工，作废'};
+    await call(cancelPath,'POST',cancelRequest,finalizerCookie);
+    pumpNonroutineSettlement();
+    assert.equal(pumpNonroutineSettlement(),0);
+    await call(cancelPath,'POST',cancelRequest,finalizerCookie);
+    assert.equal(db.prepare('select hours from maintenance_effective_hour_results where owner_id=?').get(caseD.subtask_id),undefined);
+    assert.ok(db.prepare('select 1 from maintenance_subtasks where id=?').get(caseD.subtask_id));
+    assert.equal(db.prepare('select state from maintenance_nonroutine_review_cases where id=?').get(caseD.id).state,'CANCELLED');
+
+    const tree=(await call(baseB+'/review')).review;
+    const supplement=await call(baseB+'/nonroutine-selections','POST',{selectionId:'sel-'+randomBytes(18).toString('hex'),entryPoint:'review',requestedHours:3,category:'单项工作',chapter:'975',title:'待审补录',workScope:'复核补录走同一选择来源'});
+    const addition={clientId:'qa-review-supplement',selectionId:supplement.selectionId,assignments:[{personId:worker.personId,role:'主做'}]};
+    const reviewed=await call(baseB+'/review','PUT',{mode:'save',reason:'验证补录未收录来源',expectedUpdatedAt:tree.flight.updatedAt,tasks:tree.tasks.map(t=>({ownerType:t.ownerType,ownerId:t.ownerId,assignments:t.assignments.map(x=>({personId:x.personId,role:x.role}))})),newSubtasks:[addition]});
+    assert.equal(reviewed.review.flight.status,'已确认');
+    const supplemented=db.prepare("select * from maintenance_nonroutine_review_cases where flight_id=? and id<>?").get(flightB.id,caseB);
+    assert.equal(JSON.parse(supplemented.application_json).requestedHours,3);
+    assert.equal(Number(db.prepare('select count(*) n from maintenance_effective_hour_results where owner_id=?').get(supplemented.subtask_id).n),0);
+  } finally { db.prepare("delete from maintenance_hour_rules where id='timing-rule'").run(); flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
+});
+
+test("release and routine reports can submit from two previously opened views in either order", async () => {
+  const loginAs = async username => {
+    const response = await request("/api/login", { method: "POST", body: { username, password: "muc2026" } });
+    assert.equal(response.res.statusCode, 200);
+    return String(response.res.headers["Set-Cookie"]).split(";")[0];
+  };
+  const rootCookie = await loginAs("54002010");
+  const template = db.prepare("select * from users where id='54002010'").get();
+  const releaser = createMaintenanceTestAccount(template, { id: "report-concurrency-release", name: "并发验收放行员" });
+  const mechanic = createMaintenanceTestAccount(template, { id: "report-concurrency-mechanic", name: "并发验收例行员" });
+  const releaseCookie = await loginAs(releaser.username);
+  const routineCookie = await loginAs(mechanic.username);
+  const create = async suffix => {
+    const response = await request("/api/maintenance/flights", { method: "POST", cookie: rootCookie, body: {
+      date: "2026-12-13", flightNo: "MU-CONCURRENT-" + suffix, departureFlightNo: "MU-OUT-" + suffix,
+      aircraftNo: "B-REPORT", aircraftType: "A320", workKind: "短停"
+    } });
+    assert.equal(response.res.statusCode, 201, JSON.stringify(response.payload));
+    const flight = response.payload.flight;
+    db.prepare("update maintenance_flights set routine_hours_snapshot=? where id=?").run(JSON.stringify({
+      baseHours: 5, ratios: { 接机: 1 }, aircraftCode: "A320", opportunity: "短停", version: 1
+    }), flight.id);
+    const base = `/api/maintenance/flights/${flight.id}`;
+    const dispatch = await request(base + "/dispatch", { method: "POST", cookie: rootCookie, body: {
+      expectedUpdatedAt: flight.updatedAt,
+      assignments: [{ role: "放行", personId: releaser.personId }, { role: "接机", personId: mechanic.personId }]
+    } });
+    assert.equal(dispatch.res.statusCode, 200, JSON.stringify(dispatch.payload));
+    const report = (await request(base + "/reports", { cookie: routineCookie })).payload.report;
+    const list = (await request("/api/maintenance/flights?scope=execute&view=summary", { cookie: releaseCookie })).payload;
+    const execution = list.flights.find(item => item.id === flight.id);
+    assert.match(report.routine.reportRevision, /^[a-f0-9]{64}$/);
+    assert.match(execution.releaseReportRevision, /^[a-f0-9]{64}$/);
+    const releaseAssignment = execution.assignments.find(item => item.role === "放行");
+    const routineBody = {
+      expectedUpdatedAt: report.flight.updatedAt, reportRevision: report.routine.reportRevision,
+      assignmentChanges: { added: [], removedAssignmentIds: [] }, draftVersion: 0, feedback: "并发验收"
+    };
+    return {
+      flight, base, routineBody,
+      submitRoutine: () => request(base + "/reports/routine", { method: "PUT", cookie: routineCookie, body: routineBody }),
+      submitRelease: () => request(`/api/maintenance/assignments/${releaseAssignment.id}/complete`, {
+        method: "POST", cookie: releaseCookie,
+        body: { expectedUpdatedAt: execution.updatedAt, reportRevision: execution.releaseReportRevision }
+      })
+    };
+  };
+
+  for (const first of ["release", "routine"]) {
+    const { flight, routineBody, submitRoutine, submitRelease } = await create(first);
+    const submissions = first === "release" ? [submitRelease, submitRoutine] : [submitRoutine, submitRelease];
+    const initial = await submissions[0]();
+    assert.equal(initial.res.statusCode, 200, JSON.stringify(initial.payload));
+    assert.notEqual(initial.payload.flight.updatedAt, routineBody.expectedUpdatedAt);
+    const second = await submissions[1]();
+    assert.equal(second.res.statusCode, 200, JSON.stringify(second.payload));
+    assert.equal(second.payload.flight.status, "待复核");
+    assert.equal((await submitRoutine()).res.statusCode, 409);
+    assert.equal((await submitRelease()).res.statusCode, 409);
+    assert.deepEqual(db.prepare("select report_type from maintenance_report_batches where flight_id=? order by report_type").all(flight.id).map(row => row.report_type), ["release", "routine"]);
+    assert.equal(Number(db.prepare("select count(*) n from maintenance_sortie_results where flight_id=?").get(flight.id).n), 1);
+  }
+
+  const changed = await create("changed");
+  const saved = await request(changed.base + "/reports/routine/draft", { method: "PUT", cookie: routineCookie,
+    body: { ...changed.routineBody, version: 0, feedback: "其他人已更新的草稿" }
+  });
+  assert.equal(saved.res.statusCode, 200, JSON.stringify(saved.payload));
+  assert.equal((await changed.submitRoutine()).res.statusCode, 409);
+  assert.equal((await changed.submitRelease()).res.statusCode, 200);
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=? and report_type='routine'").get(changed.flight.id).n), 0);
+  assert.equal(db.prepare("select payload_json from maintenance_report_drafts where flight_id=? and report_type='routine'").get(changed.flight.id).payload_json.includes("其他人已更新"), true);
+
+  const ruleChanged = await create("rule");
+  db.prepare("update maintenance_flights set routine_hours_snapshot=? where id=?").run(JSON.stringify({ baseHours: 8, ratios: { 接机: 1 } }), ruleChanged.flight.id);
+  const staleRule = await ruleChanged.submitRoutine();
+  assert.equal(staleRule.res.statusCode, 409);
+  assert.equal(staleRule.payload.code, "MAINTENANCE_REPORT_CONFLICT");
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(ruleChanged.flight.id).n), 0);
+
+  const rosterChanged = await create("roster");
+  const redispatch = await request(rosterChanged.base + "/dispatch", { method: "POST", cookie: rootCookie, body: {
+    expectedUpdatedAt: rosterChanged.routineBody.expectedUpdatedAt,
+    assignments: [{ role: "放行", personId: releaser.personId }, { role: "送机", personId: mechanic.personId }]
+  } });
+  assert.equal(redispatch.res.statusCode, 200, JSON.stringify(redispatch.payload));
+  assert.equal((await rosterChanged.submitRoutine()).payload.code, "MAINTENANCE_REPORT_CONFLICT");
+  assert.equal(Number(db.prepare("select count(*) n from maintenance_report_batches where flight_id=?").get(rosterChanged.flight.id).n), 0);
 });
 
 test('release reporting and confirmation reject actors without release authority on the server side',async()=>{
@@ -5771,10 +6214,10 @@ test('legacy pre-batch confirmed rows stay readable and untouched by current flo
   assert.ok(afterNeighbor.rows.some(row=>row.id==='legacy-hour-row'));
 });
 
-test('eight nonroutine categories keep the legacy four inputs and never leak into dispatch roles',async()=>{
+test('four active categories reject new reserved work and never leak categories into dispatch roles',async()=>{
   const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}}),rootCookie=String(login.res.headers['Set-Cookie']).split(';')[0],template=db.prepare("select * from users where id='54002010'").get(),personId=login.payload.user.personId,stamp=new Date().toISOString();
   const {NONROUTINE_CATEGORY_STRATEGIES}=await import('../maintenance-standards.mjs');
-  assert.deepEqual(Object.keys(NONROUTINE_CATEGORY_STRATEGIES),['工卡指令','单项工作','拖机','三方附加','试车','其他','人工除冰','联合除冰']);
+  assert.deepEqual(Object.keys(NONROUTINE_CATEGORY_STRATEGIES),['工卡指令','单项工作','拖机','三方附加','试车','人工除冰','联合除冰','其他']);
   assert.equal(NONROUTINE_CATEGORY_STRATEGIES['三方附加'],'EQUAL');assert.equal(NONROUTINE_CATEGORY_STRATEGIES['试车'],'EQUAL');
   assert.equal(NONROUTINE_CATEGORY_STRATEGIES['人工除冰'],'UNDECIDED');assert.equal(NONROUTINE_CATEGORY_STRATEGIES['联合除冰'],'UNDECIDED');
   const worker=createMaintenanceTestAccount(template,{id:'category-compat-worker',name:'类别兼容验收工人'}),peer=createMaintenanceTestAccount(template,{id:'category-compat-peer',name:'类别兼容验收同伴'});
@@ -5783,25 +6226,47 @@ test('eight nonroutine categories keep the legacy four inputs and never leak int
     db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values(?,?,1,?,?,?, ?,?,'[\"A320\"]',0,'PUBLISHED','INCLUDE','2026-01-01','fixture','2026-01-01',?)").run(id+'-v1',id,category,chapter,id+'标准',id+'范围',hours,stamp);};
   publish('category-compat-test-drive','试车','995',1.5);
   publish('category-compat-third-party','三方附加','996',2);
+  publish('category-compat-avg','拖机','996A',2);
   const flight=(await call('/api/maintenance/flights','POST',{date:'2026-11-06',flightNo:'CATEGORY-COMPAT-QA',aircraftNo:'B-CTG',aircraftType:'A320',workKind:'停场'})).flight,base=`/api/maintenance/flights/${flight.id}`,version=async()=>(await call(base)).flight.updatedAt;
   await call(base+'/dispatch','POST',{expectedUpdatedAt:flight.updatedAt,assignments:[{role:'放行',personId}]});
   const driveItem={clientId:'category-compat-drive',temporary:true,manualManaged:true,standardId:'category-compat-test-drive',standardVersion:1,category:'试车',chapter:'995',title:'category-compat-test-drive标准',reportExplanation:'category-compat-test-drive范围',standardHours:1.5,entries:[{personId:worker.personId,role:'主做'}]};
   const thirdItem={clientId:'category-compat-third',temporary:true,manualManaged:true,standardId:'category-compat-third-party',standardVersion:1,category:'三方附加',chapter:'996',title:'category-compat-third-party标准',reportExplanation:'category-compat-third-party范围',standardHours:2,entries:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'主做'}]};
-  const legacyItem={clientId:'category-compat-legacy',temporary:true,manualManaged:true,standardId:'',category:'其他',chapter:'997',title:'类别兼容旧四类录入项',reportExplanation:'旧四类手工录入',standardHours:1,entries:[{personId:worker.personId,role:'主做'}]};
+  const averageItem={...thirdItem,clientId:'category-compat-avg-item',standardId:'category-compat-avg',category:'拖机',chapter:'996A',title:'category-compat-avg标准',reportExplanation:'category-compat-avg范围'};
+  const legacyItem={clientId:'category-compat-legacy',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'997',title:'类别兼容旧四类录入项',reportExplanation:'旧四类手工录入',standardHours:1,entries:[{personId:worker.personId,role:'主做'}]};
   const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'],previous=flags.map(k=>process.env[k]);
   try{
     for(const k of flags)process.env[k]=k==='MUC_MAINTENANCE_V101'?'draft':'1';
-    const draft=(await call(base+'/reports/nonroutine/draft','PUT',{version:0,items:[driveItem,thirdItem,legacyItem]})).draft;
-    await call(base+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draft.version,items:[driveItem,thirdItem,legacyItem]});
+    for(const category of ['三方附加','人工除冰','联合除冰','其他']){
+      const blocked=await request(base+'/reports/nonroutine/draft',{method:'PUT',cookie:rootCookie,body:{version:0,items:[{...legacyItem,category}]}});
+      assert.equal(blocked.res.statusCode,409,JSON.stringify(blocked.payload));
+      assert.match(blocked.payload.error,/暂不开放/);
+    }
+    assert.equal((await request(base+'/reports/nonroutine/draft',{method:'PUT',cookie:rootCookie,body:{version:0,items:[thirdItem]}})).res.statusCode,409);
+    assert.equal(db.prepare("select category from maintenance_standard_versions where standard_id='category-compat-third-party'").get().category,'三方附加');
+    const draft=(await call(base+'/reports/nonroutine/draft','PUT',{version:0,items:[driveItem,averageItem,legacyItem]})).draft;
+    await call(base+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draft.version,items:[driveItem,averageItem,legacyItem]});
   } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
   const subtasks=db.prepare('select category from maintenance_subtasks where flight_id=? order by title').all(flight.id);
-  assert.deepEqual(subtasks.map(row=>row.category),['试车','三方附加','其他']);
+  assert.deepEqual(subtasks.map(row=>row.category),['拖机','试车','单项工作']);
   const hourRows=db.prepare('select person_id,role,hours,status from maintenance_hour_results where flight_id=? order by person_id,hours').all(flight.id);
-  assert.equal(hourRows.length,3,'test-drive 1.5h plus third-party equal split 1h+1h');
+  assert.equal(hourRows.length,3,'test-drive 1.5h plus single-role equal split 1h+1h');
   assert.deepEqual(hourRows.map(row=>row.hours).sort((a,b)=>a-b),[1,1,1.5]);
   assert.ok(hourRows.every(row=>row.role==='主做'));
-  const caseRow=db.prepare("select count(*) n from maintenance_nonroutine_review_cases c join maintenance_subtasks s on s.id=c.subtask_id where c.flight_id=? and s.category='其他'").get(flight.id);
-  assert.equal(Number(caseRow.n),1,'legacy UNDECIDED input defers to review instead of inventing allocation');
+  const workerLogin=await request('/api/login',{method:'POST',body:{username:worker.username,password:'muc2026'}});
+  const workerCookie=String(workerLogin.res.headers['Set-Cookie']).split(';')[0];
+  const personal=await request('/api/maintenance/stats/personal?month=2026-11',{cookie:workerCookie});
+  assert.equal(personal.res.statusCode,200,JSON.stringify(personal.payload));
+  const breakdown=Object.fromEntries(personal.payload.composition.month.items.map(row=>[row.category,row.pendingHours]));
+  assert.equal(breakdown['试车'],1.5);
+  assert.equal(breakdown['拖机'],1);
+  assert.equal(breakdown['单项工作']??0,0);
+  const categoryDetails=await request('/api/maintenance/stats/personal/details?month=2026-11&period=month&type=nonroutine&status=pending&category='+encodeURIComponent('试车'),{cookie:workerCookie});
+  assert.equal(categoryDetails.res.statusCode,200,JSON.stringify(categoryDetails.payload));
+  assert.equal(categoryDetails.payload.rows.length,1);
+  assert.equal(categoryDetails.payload.rows[0].category,'试车');
+  assert.equal(categoryDetails.payload.total,1.5);
+  const caseRow=db.prepare("select count(*) n from maintenance_nonroutine_review_cases c join maintenance_subtasks s on s.id=c.subtask_id where c.flight_id=? and s.category='单项工作'").get(flight.id);
+  assert.equal(Number(caseRow.n),1,'unlisted active input defers to review instead of inventing allocation');
   const roleValues=new Set(db.prepare('select role from maintenance_assignments where flight_id=?').all(flight.id).map(row=>row.role).concat(hourRows.map(row=>row.role)));
   for(const category of Object.keys(NONROUTINE_CATEGORY_STRATEGIES))assert.ok(!roleValues.has(category),'category must never be stored as a dispatch/report role: '+category);
 });
@@ -5851,24 +6316,23 @@ test('finalization compares real policy content across category changes with rol
     const caseB=await openCase(flightB,itemB);
     const sealedB=await seat(caseB.id);
     const frozenB=JSON.parse(caseB.policy_json);
-    assert.equal(frozenB.strategy,'EQUAL');assert.ok(frozenB.roleCombinationSnapshot?.combinations['主做+检验'],'tow snapshot must carry the full combination bank');
+    assert.equal(frozenB.strategy,'EQUAL');assert.ok(frozenB.categoryPolicies?.['工卡指令']?.combinations['主做+检验'],'tow snapshot must carry the full combination bank');
     const decisionB={revision:sealedB.revision,decision:{category:'单项工作',chapter:'982',title:'策略比对拖机项',workScope:'拖机转单项策略比对',recognizedHours:3},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'检验'}],reason:'类别与角色核实后调整',admissionDecision:'PENDING'};
-    const missingRoleReason={...decisionB,roleVerificationReason:undefined};
-    delete missingRoleReason.roleVerificationReason;
-    const rejected=await request(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,{method:'POST',cookie:finalizerCookie,body:{...missingRoleReason,expectedPolicyToken:'irrelevant-but-blocked-earlier'}});
-    assert.ok([400,409].includes(rejected.res.statusCode),'changed roles without verification reason must be rejected: '+rejected.res.statusCode);
-    assert.ok(String(rejected.payload.error).includes('核实'),'rejection must cite the verification requirement: '+rejected.payload.error);
-    const previewB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/preview`,'POST',{...decisionB,roleVerificationReason:'线下核实peer本次为检验'},finalizerCookie)).preview;
+    const rejected=await request(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,{method:'POST',cookie:finalizerCookie,body:{...decisionB,roleVerificationReason:'试图改写报工角色'}});
+    assert.equal(rejected.res.statusCode,400);
+    assert.match(rejected.payload.error,/不能修改/);
+    delete decisionB.participants;
+    const previewB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/preview`,'POST',{...decisionB},finalizerCookie)).preview;
     assert.equal(previewB.policyChanged,true,'category switch must surface a real policy identity change');
-    assert.equal(previewB.policy.strategy,'ROLE_COMBINATION');assert.equal(previewB.policy.combination,'主做+检验');
-    assert.equal(previewB.policy.ratios['主做'],frozenB.roleCombinationSnapshot.combinations['主做+检验']['主做'],'ratios must come from the frozen bank, not current config');
-    assert.equal(previewB.rolesChanged,true);assert.equal(previewB.allocation.available,true);
+    assert.equal(previewB.policy.strategy,'ROLE_COMBINATION');assert.equal(previewB.policy.combination,'主做');
+    assert.equal(previewB.policy.ratios['主做'],frozenB.categoryPolicies['工卡指令'].combinations['主做']['主做'],'ratios must come from the frozen bank, not current config');
+    assert.equal(previewB.rolesChanged,false);assert.equal(previewB.allocation.available,true);
     const sumRatios=Object.values(previewB.policy.ratios).reduce((s,v)=>s+v,0);assert.ok(Math.abs(sumRatios-1)<1e-8);
-    const finalB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,'POST',{...decisionB,roleVerificationReason:'线下核实peer本次为检验',expectedPolicyToken:previewB.policyToken},finalizerCookie)).finalization;
+    const finalB=(await call(`/api/maintenance/nonroutine-reviews/${caseB.id}/finalize`,'POST',{...decisionB,expectedPolicyToken:previewB.policyToken},finalizerCookie)).finalization;
     assert.equal(finalB.channel.state,'MERGED_CLOSED',JSON.stringify(finalB));
     const rowsB=db.prepare('select role,hours from maintenance_hour_results where owner_id=? order by role').all(caseB.subtask_id);
-    assert.equal(rowsB.length,2);assert.equal(rowsB[0].role,'主做');assert.equal(rowsB[1].role,'检验');
-    assert.ok(Math.abs(rowsB[0].hours-3*previewB.policy.ratios['主做'])<1e-6&&Math.abs(rowsB[1].hours-3*previewB.policy.ratios['检验'])<1e-6);
+    assert.equal(rowsB.length,2);assert.equal(rowsB[0].role,'主做');assert.equal(rowsB[1].role,'主做');
+    assert.equal(rowsB.reduce((sum,row)=>sum+row.hours,0),3);
     assert.deepEqual(JSON.parse(db.prepare('select participants_json from maintenance_nonroutine_review_cases where id=?').get(caseB.id).participants_json).map(p=>p.role),['主做','主做'],'original participant snapshot keeps tow-era roles');
     // ---- C (P0-66): confirmed opportunity finalizes a category/strategy change through the one-shot adjustment channel. ----
     const flightC=(await call('/api/maintenance/flights','POST',{date:'2027-02-03',flightNo:'POLICY-CONFIRMED-SWITCH',aircraftNo:'B-PFC',aircraftType:'A320',workKind:'航后'})).flight,baseC=`/api/maintenance/flights/${flightC.id}`,versionC=async()=>(await call(baseC)).flight.updatedAt;
@@ -5903,15 +6367,13 @@ test('finalization compares real policy content across category changes with rol
     // ---- D: undecidable target category suspends legitimately instead of inventing allocation. ----
     const flightD=(await call('/api/maintenance/flights','POST',{date:'2027-02-04',flightNo:'POLICY-UNDECIDED-SUSPEND',aircraftNo:'B-PFD',aircraftType:'A320',workKind:'停场'})).flight;
     await call(`/api/maintenance/flights/${flightD.id}/dispatch`,'POST',{expectedUpdatedAt:flightD.updatedAt,assignments:[{role:'放行',personId}]});
-    const itemD={clientId:'policy-undecided-item',temporary:true,manualManaged:true,standardId:'',category:'其他',chapter:'984',title:'策略比对待定项',reportExplanation:'待定类别挂起比对',standardHours:2,entries:[{personId:worker.personId,role:'主做'}]};
+    const itemD={clientId:'policy-undecided-item',temporary:true,manualManaged:true,standardId:'',category:'单项工作',chapter:'984',title:'策略比对待定项',reportExplanation:'待定类别挂起比对',standardHours:2,entries:[{personId:worker.personId,role:'主做'}]};
     const caseD=await openCase(flightD,itemD);
     const sealedD=await seat(caseD.id);
     const decisionD={revision:sealedD.revision,decision:{category:'联合除冰',chapter:'984',title:'策略比对待定项',workScope:'待定类别挂起比对',recognizedHours:2},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'}],reason:'类别暂定联合除冰',admissionDecision:'PENDING'};
-    const previewD=(await call(`/api/maintenance/nonroutine-reviews/${caseD.id}/preview`,'POST',decisionD,finalizerCookie)).preview;
-    assert.equal(previewD.policy.strategy,'UNDECIDED');
-    const finalD=(await call(`/api/maintenance/nonroutine-reviews/${caseD.id}/finalize`,'POST',{...decisionD,expectedPolicyToken:previewD.policyToken},finalizerCookie)).finalization;
-    assert.equal(finalD.channel.state,'NEEDS_ATTENTION');
-    assert.equal(finalD.attempts.at(-1).detail.code,'ALLOCATION_INPUTS_UNRESOLVED','missing rule must suspend, not invent allocation');
+    const blockedD=await request(`/api/maintenance/nonroutine-reviews/${caseD.id}/preview`,{method:'POST',cookie:finalizerCookie,body:decisionD});
+    assert.equal(blockedD.res.statusCode,409,JSON.stringify(blockedD.payload));
+    assert.match(blockedD.payload.error,/暂不开放/);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where owner_id=?').get(caseD.subtask_id).n),0);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_hour_adjustments where case_id=?').get(caseD.id).n),0);
   } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
@@ -6209,7 +6671,7 @@ test('review finalization at the submitted stage posts into the original chain a
   } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
 });
 
-test('same-strategy category switch reuses frozen roles while undecided standards stay draft-only',async()=>{
+test('same-strategy category switch reuses frozen roles while reserved standards block new drafts',async()=>{
   const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_FINALIZATION_ENABLED','MUC_MAINTENANCE_PERIODS_ENABLED'],previous=flags.map(k=>process.env[k]);
   const template=db.prepare("select * from users where id='54002010'").get(),stamp=new Date().toISOString();
   const loginAs=async account=>{const r=await request('/api/login',{method:'POST',body:{username:account.username||account.id,password:'muc2026'}});assert.equal(r.res.statusCode,200);return String(r.res.headers['Set-Cookie']).split(';')[0];};
@@ -6255,12 +6717,13 @@ test('same-strategy category switch reuses frozen roles while undecided standard
     await call(baseB+'/dispatch','POST',{expectedUpdatedAt:flightB.updatedAt,assignments:[{role:'放行',personId}]});
     const itemB={clientId:'deice-draft-item',temporary:true,manualManaged:true,standardId,standardVersion:1,category:'人工除冰',chapter:'997',title:'除冰待定标准',reportExplanation:'除冰待定范围',standardHours:1.5,entries:[{personId:worker.personId,role:'主做'}]};
     const draftB=await request(baseB+'/reports/nonroutine/draft',{method:'PUT',cookie,body:{version:0,items:[itemB]}});
-    assert.equal(draftB.res.statusCode,200,JSON.stringify(draftB.payload));
+    assert.equal(draftB.res.statusCode,409,JSON.stringify(draftB.payload));
+    assert.match(draftB.payload.error,/暂不开放/);
     assert.equal((await call(baseB)).flight.status,'已派工','draft save must not move the opportunity');
     assert.equal(Number(db.prepare('select count(*) n from maintenance_report_batches where flight_id=?').get(flightB.id).n),0);
-    const blocked=await request(baseB+'/reports/nonroutine',{method:'PUT',cookie,body:{mode:'submit',draftVersion:draftB.payload.draft.version,items:[itemB]}});
+    const blocked=await request(baseB+'/reports/nonroutine',{method:'PUT',cookie,body:{mode:'submit',draftVersion:0,items:[itemB]}});
     assert.equal(blocked.res.statusCode,409,'undecided standard must block formal reporting: '+JSON.stringify(blocked.payload));
-    assert.ok(String(blocked.payload.error).includes('策略尚未就绪'));
+    assert.ok(String(blocked.payload.error).includes('暂不开放'));
     assert.equal(Number(db.prepare('select count(*) n from maintenance_hour_results where flight_id=?').get(flightB.id).n),0);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(flightB.id).n),0);
     assert.equal((await call(baseB)).flight.status,'已派工','blocked submission keeps the opportunity state separate');
@@ -6313,13 +6776,13 @@ test('finalization preview surfaces read-only config version drift while allocat
     const sealed=(await call(url,undefined,undefined,finalizerCookie)).review;
     const frozenPolicy=JSON.parse(reviewCase.policy_json),frozenRatios=frozenPolicy.combinations?.['主做+检验']||frozenPolicy.ratios;
     const decision={revision:sealed.revision,decision:{category:'单项工作',chapter:'999',title:item.title,workScope:item.reportExplanation,recognizedHours:2},participantsVerified:true,participants:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'检验'}],reason:'',admissionDecision:'PENDING'};
-    const ruleRow=db.prepare("select value,updated_at from maintenance_hour_rules where name='主做+检验::主做'").get();
+    const ruleRow=db.prepare("select value,updated_at from maintenance_hour_rules where name='单项工作::主做+检验::主做'").get();
     try{
       const preview0=(await call(url+'/preview','POST',decision,finalizerCookie)).preview;
       assert.equal(preview0.configDrift,false,'no rule change yet → no drift');
       assert.ok(preview0.allocation.available);
       // 模拟后台有权调比发布新版本（直接改规则行，仅测试用）
-      db.prepare("update maintenance_hour_rules set value=? where name='主做+检验::主做'").run(String(Number(ruleRow.value)+0.05));
+      db.prepare("update maintenance_hour_rules set value=? where name='单项工作::主做+检验::主做'").run(String(Number(ruleRow.value)+0.05));
       const preview1=(await call(url+'/preview','POST',decision,finalizerCookie)).preview;
       assert.equal(preview1.configDrift,true,'independent rule change must surface read-only drift');
       assert.equal(preview1.policyChanged,false,'drift hint must not alter policyChanged semantics');
@@ -6332,7 +6795,7 @@ test('finalization preview surfaces read-only config version drift while allocat
       assert.equal(rows.length,2);
       for(const row of rows)assert.ok(Math.abs(Number(row.hours)-2*frozenRatios[row.role])<1e-9,'posted hours must use frozen ratios, not the drifted current rule');
     } finally {
-      db.prepare("update maintenance_hour_rules set value=?,updated_at=? where name='主做+检验::主做'").run(ruleRow.value,ruleRow.updated_at);
+      db.prepare("update maintenance_hour_rules set value=?,updated_at=? where name='单项工作::主做+检验::主做'").run(ruleRow.value,ruleRow.updated_at);
     }
   } finally { flags.forEach((k,i)=>{if(previous[i]===undefined)delete process.env[k];else process.env[k]=previous[i];}); }
 });
@@ -6529,9 +6992,10 @@ test('standard effective reference auto-refresh recomputes only unconfirmed proj
     return {flight,base};
   };
   const matchedItem=std=>({clientId:'effective-refresh-item-'+std,temporary:true,manualManaged:true,standardId:'effective-refresh-std',standardVersion:std,category:'单项工作',chapter:'990',title:'生效引用验收标准',reportExplanation:'生效引用验收范围',standardHours:std===1?2:3,entries:[{personId:worker.personId,role:'主做'},{personId:peer.personId,role:'检验'}]});
-  const flags=['MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'],previous=flags.map(k=>process.env[k]);
+  const flags=['MUC_NONROUTINE_AIRCRAFT_ENABLED','MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'],previous=flags.map(k=>process.env[k]);
   try{
     for(const k of flags)process.env[k]=k==='MUC_MAINTENANCE_V101'?'draft':'1';
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='0';
     const {flight,base}=await setupFlight('EFFECTIVE-REFRESH-QA');
     const draft=(await request(base+'/reports/nonroutine/draft',{method:'PUT',cookie,body:{version:0,items:[matchedItem(1)]}})).payload.draft;
     assert.equal((await request(base+'/reports/nonroutine',{method:'PUT',cookie,body:{mode:'submit',draftVersion:draft.version,items:[matchedItem(1)]}})).res.statusCode,200);
@@ -6568,8 +7032,15 @@ test('standard effective reference auto-refresh recomputes only unconfirmed proj
     // V4 aircraft not applicable → skipped; V5 future effective → skipped (latest applicable remains v2)
     publish('effective-refresh-std',4,'单项工作','990','生效引用验收标准','生效引用验收范围',5,['B738'],stamp);
     publish('effective-refresh-std',5,'单项工作','990','生效引用验收标准','生效引用验收范围',6,['A320'],'2030-01-01T00:00:00Z');
-    const guardActions=refreshMaintenanceStandardEffectiveReferences(login.payload.user);
+    const previousAircraftFlag=process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+    let guardActions;
+    try { guardActions=refreshMaintenanceStandardEffectiveReferences(login.payload.user); }
+    finally { if(previousAircraftFlag===undefined)delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;else process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED=previousAircraftFlag; }
     assert.ok(!guardActions.some(a=>a.subtaskId===subtask));
+    assert.equal(Number(db.prepare('select effective_hours from maintenance_nonroutine_assessments where subtask_id=?').get(subtask).effective_hours),3);
+    const unfilteredActions=refreshMaintenanceStandardEffectiveReferences(login.payload.user);
+    assert.ok(!unfilteredActions.some(action=>action.subtaskId===subtask), 'pausing the picker filter must not permit cross-aircraft refresh');
     assert.equal(Number(db.prepare('select effective_hours from maintenance_nonroutine_assessments where subtask_id=?').get(subtask).effective_hours),3);
     // confirmed opportunity bound to V1 of another standard → never refreshed
     const {flight:confirmed}=await setupFlight('EFFECTIVE-REFRESH-CONFIRMED');
@@ -6897,7 +7368,7 @@ test('attendance person API returns the confirmed points behind the missing-punc
 
 test('selected nonroutine projects keep a single locked origin and only-subtask dispatch appears in execution',async()=>{
   const flags={MUC_MAINTENANCE_V101:'draft',MUC_NONROUTINE_REVIEW_ENABLED:'1',MUC_NONROUTINE_SUBMISSION_ENABLED:'1',
-    MUC_NONROUTINE_MANUAL_ENABLED:'1',MUC_NONROUTINE_SOURCE_SELECTION_ENABLED:'1'};
+    MUC_NONROUTINE_MANUAL_ENABLED:'1',MUC_NONROUTINE_SOURCE_SELECTION_ENABLED:'1',MUC_NONROUTINE_AIRCRAFT_ENABLED:'0'};
   const previous=Object.fromEntries(Object.keys(flags).map(key=>[key,process.env[key]]));
   Object.assign(process.env,flags);
   try{
@@ -6921,10 +7392,17 @@ test('selected nonroutine projects keep a single locked origin and only-subtask 
     const first=await createFlight('SOURCE-QA-A'),second=await createFlight('SOURCE-QA-B');
     const flightUrl=flight=>'/api/maintenance/flights/'+flight.id;
     const base=flightUrl(first);
-    const def={category:'三方附加',chapter:'971',title:'来源登记验收',workScope:'仅供隔离验收且未收录',requestedHours:2};
+    const def={category:'单项工作',chapter:'971',title:'来源登记验收',workScope:'仅供隔离验收且未收录'};
     const selectionId='sel-'+randomBytes(18).toString('hex');
-    const selectionInput={...def,entryPoint:'dispatch',selectionId};
+    const selectionInput={...def,entryPoint:'dispatch',selectionId,requestedHours:'2.5'};
+    for(const requestedHours of [undefined,'',0,-1,1.25,10001,true,null]){
+      await call(base+'/nonroutine-selections','POST',{...selectionInput,requestedHours},root,400);
+    }
+    await call(base+'/nonroutine-selections','POST',{...selectionInput,standardHours:2},root,400);
+    await call(base+'/nonroutine-selections','POST',{...selectionInput,workScope:''},root,400);
     const selected=await call(base+'/nonroutine-selections','POST',selectionInput);
+    assert.equal(selected.requestedHours,2.5);
+    assert.equal(selected.ruleBasedHours,false);
     assert.deepEqual(await call(base+'/nonroutine-selections','POST',selectionInput),selected);
     await call(base+'/nonroutine-selections','POST',{...selectionInput,title:'企图改写'},root,409);
     await call(flightUrl(second)+'/subtasks','POST',{selectionId},root,409);
@@ -6946,9 +7424,12 @@ test('selected nonroutine projects keep a single locked origin and only-subtask 
     await call(base+'?scope=execute','GET',undefined,outside,404);
     await call(base+'/reports/release','PUT',{},own,400);
     const report=await call(base+'/reports','GET',undefined,own);
-    assert.equal(report.report.nonroutine.items[0].selectedRequestedHours,2);
+    assert.equal(report.report.nonroutine.items[0].selectedRequestedHours,2.5);
+    assert.equal(report.report.nonroutine.items[0].standardHours,2.5);
     assert.equal(report.report.nonroutine.sourceSelectionRequired,true);
-    assert.equal((await call(base+'/standards','GET',undefined,own)).categories.length,8);
+    const catalog=await call(base+'/standards','GET',undefined,own);
+    assert.deepEqual(catalog.categories,['工卡指令','单项工作','拖机','试车']);
+    assert.equal(catalog.aircraftFilterEnabled,false);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(first.id).n),0);
 
     await call(base+'/dispatch','POST',{expectedUpdatedAt:(await call(base)).flight.updatedAt,assignments:[{personId:template.person_id,role:'放行'}]});
@@ -6957,25 +7438,630 @@ test('selected nonroutine projects keep a single locked origin and only-subtask 
     db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,
       aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at)
       values(?,?,1,'试车','972','隔离标准试车','标准试车范围',1.5,'["A320"]',0,'PUBLISHED','INCLUDE','2026-01-01','fixture','2026-01-01',?)`).run(standardId+'-v1',standardId,stamp);
-    const configured=await call(base+'/nonroutine-selections','POST',{
-      selectionId:'sel-'+randomBytes(18).toString('hex'),entryPoint:'execute',standardId,standardVersion:1
-    },own);
+    const otherAircraftId='selection-standard-a350';
+    db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values(?,'PUBLISHED',1,'fixture',?,?)").run(otherAircraftId,stamp,stamp);
+    db.prepare(`insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,
+      aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at)
+      values(?,?,1,'试车','973','其他机型试车','其他机型试车范围',4.5,'["A350"]',0,'PUBLISHED','INCLUDE','2026-01-01','fixture','2026-01-01',?)`).run(otherAircraftId+'-v1',otherAircraftId,stamp);
+    const batchFlight=await createFlight('MULTI-QA');
+    const endpoint=flightUrl(batchFlight)+'/nonroutine-selections';
+    const makeBatch=()=>[standardId,otherAircraftId].map(standardId=>({standardId,standardVersion:1,selectionId:'sel-'+randomBytes(18).toString('hex')}));
+    const batch={entryPoint:'dispatch',items:makeBatch()};
+    const count=table=>Number(db.prepare('select count(*) n from maintenance_'+table+' where flight_id=?').get(batchFlight.id).n);
+    await call(endpoint,'POST',{...batch,items:[batch.items[0],batch.items[0]]},root,400);
+    await call(endpoint,'POST',{...batch,items:[batch.items[0],{...batch.items[1],standardVersion:99}]},root,409);
+    assert.equal(count('nonroutine_selections'),0);
+    assert.equal(count('subtasks'),0);
+    assert.equal((await call(endpoint,'POST',batch)).created,true);
+    assert.equal((await call(endpoint,'POST',batch)).replayed,true);
+    assert.equal(count('subtasks'),2);
+    const repeated={...batch,items:makeBatch()};
+    const warning=await call(endpoint,'POST',repeated,root,409);
+    assert.equal(warning.code,'DUPLICATE_STANDARD');
+    assert.equal(count('nonroutine_selections'),2);
+    await call(endpoint,'POST',{...repeated,confirmedDuplicates:warning.issues});
+    assert.equal(count('subtasks'),4);
+    const executeBatch=await call(base+'/nonroutine-selections','POST',{entryPoint:'execute',items:makeBatch()},own);
+    assert.equal(executeBatch.projects.length,2);
+    assert.equal(executeBatch.created,false);
+    assert.equal(count('subtasks'),4);
+    const candidates=await call(base+'/standards?projectPicker=1','GET',undefined,own);
+    assert.ok(candidates.items.some(item=>item.id===standardId));
+    assert.ok(candidates.items.some(item=>item.id===otherAircraftId));
+    const crossAircraftInput={
+      selectionId:'sel-'+randomBytes(18).toString('hex'),entryPoint:'execute',standardId:otherAircraftId,standardVersion:1
+    };
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+    const restored=await call(base+'/standards?projectPicker=1','GET',undefined,own);
+    assert.ok(!restored.items.some(item=>item.id===otherAircraftId));
+    const rejected=await call(base+'/nonroutine-selections','POST',crossAircraftInput,own,409);
+    assert.match(rejected.error,/不适用当前机型/);
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='0';
+    const crossAircraft=await call(base+'/nonroutine-selections','POST',crossAircraftInput,own);
+    assert.equal(crossAircraft.standard.standardHours,4.5);
+    assert.deepEqual(crossAircraft.standard.aircraftCodes,['A350']);
+    const configured=executeBatch.projects[0],secondProject=executeBatch.projects[1];
     const entries=[{personId:worker.personId,role:'主做'}];
     const standard={selectionId:configured.selectionId,clientId:configured.selectionId,temporary:true,entries};
-    const bound={id:task.id,selectionId,entries};
+    const crossStandard={selectionId:secondProject.selectionId,clientId:secondProject.selectionId,temporary:true,entries};
+    const bound={id:task.id,selectionId,entries,standardHours:report.report.nonroutine.items[0].selectedRequestedHours};
+    await call(base+'/reports/nonroutine','PUT',{mode:'save',items:[bound]},own);
+    await call(base+'/reports/nonroutine','PUT',{mode:'save',items:[{...bound,standardHours:0}]},own,409);
     await call(base+'/reports/nonroutine/draft','PUT',{items:[{...standard,category:'其他'}],version:0},own,409);
     await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[bound,{...standard,selectionId:undefined,clientId:'free'}]},own,409);
-    const draft=(await call(base+'/reports/nonroutine/draft','PUT',{items:[standard],version:0},own)).draft;
+    const version=(await call(base+'/reports','GET',undefined,own)).report.nonroutine.draft?.version ?? 0;
+    const draft=(await call(base+'/reports/nonroutine/draft','PUT',{items:[standard,crossStandard],version},own)).draft;
     assert.equal(draft.items[0].selectionId,configured.selectionId);
+    assert.equal(draft.items[1].selectionId,secondProject.selectionId);
+    assert.equal(draft.items[1].standardSnapshot.standardHours,4.5);
+    const draftWarning=await call(base+'/nonroutine-selections','POST',{entryPoint:'execute',items:makeBatch()},own,409);
+    assert.equal(draftWarning.code,'DUPLICATE_STANDARD');
     assert.equal(draft.items[0].standardSnapshot.standardHours,1.5);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(first.id).n),0);
-    await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[bound,standard],draftVersion:draft.version},own);
+    await call(base+'/reports/nonroutine','PUT',{syncRoster:true,revision:(await call(base)).flight.updatedAt,mode:'submit',items:[bound,standard,crossStandard],draftVersion:draft.version},own);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(first.id).n),1);
+    const application=db.prepare('select id,application_json from maintenance_nonroutine_review_cases where subtask_id=?').get(task.id);
+    assert.equal(JSON.parse(application.application_json).workScope,def.workScope);
+    assert.equal(JSON.parse(application.application_json).requestedHours,2.5);
+    assert.ok(!JSON.parse(application.application_json).ruleBasedHours);
+    const {review}=await call('/api/maintenance/nonroutine-reviews/'+application.id);
+    assert.equal(review.application.requestedHours,2.5);
+    assert.equal(review.application.ruleBasedHours,false);
     assert.equal(db.prepare('select effective_hours from maintenance_nonroutine_assessments where subtask_id=?').get(task.id).effective_hours,null);
-    assert.deepEqual(db.prepare('select hours from maintenance_hour_results where flight_id=?').all(first.id).map(row=>Number(row.hours)),[1.5]);
-    await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[bound,standard],draftVersion:draft.version},own,409);
+    assert.deepEqual(db.prepare('select hours from maintenance_hour_results where flight_id=?').all(first.id).map(row=>Number(row.hours)).sort((a,b)=>a-b),[1.5,4.5]);
+    await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[bound,standard,crossStandard],draftVersion:draft.version},own,409);
     assert.equal(Number(db.prepare('select count(*) n from maintenance_nonroutine_review_cases where flight_id=?').get(first.id).n),1);
   }finally{
     for(const [key,value] of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  }
+});
+
+test('approved standard import allows super administrator and explicit role grants, retaining saved selections',async()=>{
+  const flags={MUC_APPROVED_STANDARDS_IMPORT_ENABLED:'1',MUC_STANDARDS_MANAGEMENT_ENABLED:'1',MUC_MAINTENANCE_V101:'draft',
+    MUC_NONROUTINE_REVIEW_ENABLED:'1',MUC_NONROUTINE_SUBMISSION_ENABLED:'1',MUC_NONROUTINE_MANUAL_ENABLED:'1',MUC_NONROUTINE_SOURCE_SELECTION_ENABLED:'1'};
+  const previous=Object.fromEntries(Object.keys(flags).map(key=>[key,process.env[key]]));
+  Object.assign(process.env,flags);
+  try{
+    const root=db.prepare("select * from users where id='54002010'").get();
+    const publisher=createMaintenanceTestAccount(root,{id:'approved-batch-publisher',name:'已审定清单发布验收'});
+    const role=db.prepare("select id from rbac_roles where code='addon_maintenance_standard_publisher'").get().id;
+    db.prepare('insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)').run(publisher.id,role,new Date().toISOString());
+    db.prepare("update rbac_user_scopes set scope_type='all',scope_id='' where user_id=? and module='maintenance'").run(publisher.id);
+    const login=async account=>String((await request('/api/login',{method:'POST',body:{username:account.username,password:'muc2026'}})).res.headers['Set-Cookie']).split(';')[0];
+    const rootCookie=await login(root),publisherCookie=await login(publisher);
+    const call=async(path,method='GET',body,cookie=publisherCookie,status=200)=>{
+      const result=await request(path,{method,body,cookie});
+      assert.equal(result.res.statusCode,status,JSON.stringify(result.payload));
+      return result.payload;
+    };
+    const route='/api/maintenance/approved-standard-batches';
+    const capabilities=await call('/api/maintenance/standard-management-capabilities','GET',undefined,rootCookie);
+    assert.equal(capabilities.approvedImportEnabled,true);
+    await call('/api/maintenance/standard-management-capabilities','GET',undefined,publisherCookie,403);
+    const file=(issue,hours,action='新增')=>({filename:'已审定.csv',issue,approvalReference:'验收审定依据',
+      contentBase64:Buffer.from('操作,类别,ATA,标题,工作描述,标准工时,适用机型,通用适用\n'
+        +action+',试车,991,已审定导入标准,已审定描述,'+hours+',,是').toString('base64')});
+    const confirm=(batch,target)=>({issue:batch.issue,approvalReference:batch.approval_reference,rows:[{rowNumber:2,digest:batch.items[0].digest,
+      ...(target?{standardId:target.id,versionId:target.versionId,revision:target.revision}:{})}]});
+    await call(route+'/preview','POST',file('第一期','1.5'),publisherCookie,403);
+    const initial=await call(route+'/preview','POST',file('第一期','1.5'),rootCookie);
+    const initialResult=await call(route+'/'+initial.id+'/commit','POST',confirm(initial),rootCookie);
+    const permission=db.prepare("select id from rbac_permissions where code='maintenance.standard.approved_import'").get().id;
+    db.prepare('insert into rbac_role_permissions(role_id,permission_id) values(?,?)').run(role,permission);
+    try{
+      assert.equal((await call('/api/maintenance/standard-management-capabilities')).approvedImportEnabled,true);
+    }catch(error){
+      db.prepare('delete from rbac_role_permissions where role_id=? and permission_id=?').run(role,permission);
+      throw error;
+    }
+    const standardId=initialResult.results[0].standardId;
+    const flight=(await call('/api/maintenance/flights','POST',{date:'2027-04-01',flightNo:'APPROVED-QA',aircraftNo:'B-QA',aircraftType:'A320',workKind:'停场'},rootCookie,201)).flight;
+    const base='/api/maintenance/flights/'+flight.id;
+    const selectionId='sel-'+randomBytes(18).toString('hex');
+    await call(base+'/nonroutine-selections','POST',{selectionId,entryPoint:'dispatch',standardId,standardVersion:1},rootCookie);
+    const made=(await call(base+'/subtasks','POST',{selectionId},rootCookie,201)).flight;
+    const item=made.subtasks[0];
+    await call('/api/maintenance/subtasks/'+item.id+'/dispatch','POST',{expectedUpdatedAt:made.updatedAt,assignments:[{personId:root.person_id,role:'主做'}]},rootCookie);
+    const revision=await call(route+'/preview','POST',file('第二期','2','修订'));
+    const confirmation=confirm(revision,revision.catalog.find(row=>row.id===standardId));
+    db.prepare('delete from rbac_role_permissions where role_id=? and permission_id=?').run(role,permission);
+    await call(route+'/'+revision.id+'/commit','POST',confirmation,publisherCookie,403);
+    db.prepare('insert into rbac_role_permissions(role_id,permission_id) values(?,?)').run(role,permission);
+    try{await call(route+'/'+revision.id+'/commit','POST',confirmation);}
+    finally{db.prepare('delete from rbac_role_permissions where role_id=? and permission_id=?').run(role,permission);}
+    const catalog=await call(base+'/standards?projectPicker=1','GET',undefined,rootCookie);
+    assert.equal(catalog.items.find(row=>row.id===standardId).standardHours,2);
+    await call(base+'/reports/nonroutine','PUT',{mode:'submit',items:[{id:item.id,selectionId,standardHours:1.5,entries:[{personId:root.person_id,role:'主做'}]}]},rootCookie);
+    const saved=db.prepare('select effective_hours,standard_json from maintenance_nonroutine_assessments where subtask_id=?').get(item.id);
+    assert.equal(Number(saved.effective_hours),1.5);
+    assert.equal(JSON.parse(saved.standard_json).version,1);
+    assert.equal(Number(db.prepare('select count(*) as n from maintenance_standard_review_cases where standard_id=?').get(standardId).n),0);
+  }finally{
+    for(const [key,value] of Object.entries(previous))if(value===undefined)delete process.env[key];else process.env[key]=value;
+  }
+});
+
+test('paused standard aircraft management rejects applicability edits and preserves stored aircraft', async () => {
+  const flags=['MUC_STANDARDS_MANAGEMENT_ENABLED','MUC_NONROUTINE_AIRCRAFT_ENABLED'];
+  const before=flags.map(key=>process.env[key]);
+  try {
+    process.env.MUC_STANDARDS_MANAGEMENT_ENABLED='1';
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+    const signed=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+    const cookie=String(signed.res.headers['Set-Cookie']).split(';')[0];
+    const url='/api/maintenance/standard-management';
+    const definition={category:'单项工作',chapter:'29',title:'机型停用隔离验证',workScope:'原范围',standardHours:1};
+    const scoped={...definition,aircraftCodes:['A320'],genericAircraft:false};
+    const create=async (suffix,definition)=>request(url,{method:'POST',cookie,body:{clientId:'v11-aircraft-'+suffix,reason:'隔离验证',definition}});
+    const existing=await create('existing',scoped);
+    assert.equal(existing.res.statusCode,200,JSON.stringify(existing.payload));
+    const {standard,versions:[version]}=existing.payload;
+    delete process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED;
+    assert.equal((await create('reject',scoped)).res.statusCode,409);
+    const pending=await create('pending',{...definition,title:'机型待核实标准'});
+    assert.equal(pending.res.statusCode,200,JSON.stringify(pending.payload));
+    assert.deepEqual(pending.payload.versions[0].aircraftCodes,[]);
+    assert.equal(Number(pending.payload.versions[0].generic_aircraft),0);
+    const edits=await request(url+'/'+standard.id+'/update',{method:'POST',cookie,body:{
+      clientId:'v11-aircraft-update',reason:'只改范围',revision:standard.revision,versionId:version.id,definition:{...definition,workScope:'新范围'}
+    }});
+    assert.equal(edits.res.statusCode,200,JSON.stringify(edits.payload));
+    assert.deepEqual(edits.payload.versions[0].aircraftCodes,['A320']);
+    const query=url+'?search='+encodeURIComponent(definition.title)+'&aircraftCode=A350';
+    assert.ok((await request(query,{cookie})).payload.items.some(row=>row.id===standard.id));
+    process.env.MUC_NONROUTINE_AIRCRAFT_ENABLED='1';
+    assert.ok(!(await request(query,{cookie})).payload.items.some(row=>row.id===standard.id));
+    assert.equal((await create('required',definition)).res.statusCode,400);
+  } finally {
+    for(const [index,key] of flags.entries()){
+      if(before[index]===undefined)delete process.env[key];
+      else process.env[key]=before[index];
+    }
+  }
+});
+
+
+test('nonroutine direct edit preserves an existing remark when the new form omits it',async()=>{
+  const signed=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(signed.res.headers['Set-Cookie']).split(';')[0];
+  const flight=await request('/api/maintenance/flights',{method:'POST',cookie,body:{
+    date:'2026-11-15',flightNo:'NR-V11-LEGACY-REMARK',aircraftNo:'B-NRR',aircraftType:'A320',workKind:'停场'
+  }});
+  assert.equal(flight.res.statusCode,201,JSON.stringify(flight.payload));
+  const definition={chapter:'29',title:'原工作名称',category:'单项工作',standardHours:2,reportExplanation:'原工作范围'};
+  const created=await request(`/api/maintenance/flights/${flight.payload.flight.id}/subtasks`,{
+    method:'POST',cookie,body:{...definition,remark:'历史备注'}
+  });
+  assert.equal(created.res.statusCode,201,JSON.stringify(created.payload));
+  const task=db.prepare('select id from maintenance_subtasks where flight_id=?').get(flight.payload.flight.id);
+  const edited=await request(`/api/maintenance/subtasks/${task.id}`,{
+    method:'PUT',cookie,body:{...definition,reportExplanation:'更新后的范围'}
+  });
+  assert.equal(edited.res.statusCode,200,JSON.stringify(edited.payload));
+  const {remark,content}=db.prepare('select remark,content from maintenance_subtasks where id=?').get(task.id);
+  assert.equal(remark,'历史备注');
+  assert.equal(content,'更新后的范围');
+});
+
+test('account editing independently grants and revokes nonroutine duties while preserving existing roles and scope',async()=>{
+  const login=username=>request('/api/login',{method:'POST',body:{username,password:'muc2026'}});
+  const cookieOf=response=>String(response.res.headers['Set-Cookie']).split(';')[0];
+  const admin=await login('54002010');
+  assert.equal(admin.res.statusCode,200);
+  const account=createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{
+    id:'v11-permission-set-account',name:'非例行权限组合测试'
+  });
+  const base=['worker','addon_fixed_readonly'];
+  const reviewer='addon_nonroutine_reviewer';
+  const finalizer='addon_nonroutine_review_finalizer';
+  const edit=async roles=>{
+    const result=await request(`/api/admin/accounts/${account.id}`,{
+      method:'PUT',cookie:cookieOf(admin),body:{personId:account.personId,username:account.username,status:'active',
+        roles,scopes:[{module:'maintenance',scopeType:'self'}]}
+    });
+    assert.equal(result.res.statusCode,200,JSON.stringify(result.payload));
+    assert.deepEqual(result.payload.account.rbacRoles.map(role=>role.code).sort(),[...roles].sort());
+  };
+  const prefix='maintenance.nonroutine.review.';
+  let lastSession;
+  for(const [roles,review,final] of [
+    [[...base,reviewer],true,false],
+    [[...base,reviewer,finalizer],true,true],
+    [[...base,finalizer],false,true],
+    [base,false,false]
+  ]){
+    await edit(roles);
+    if(lastSession)assert.equal((await request('/api/me',{cookie:lastSession})).res.statusCode,401);
+    const signed=await login(account.username);
+    assert.equal(signed.res.statusCode,200);
+    lastSession=cookieOf(signed);
+    const user=signed.payload.user;
+    assert.equal(user.rbacPermissions.includes(prefix+'opinion.submit'),review);
+    assert.equal(user.rbacPermissions.includes(prefix+'finalize'),final);
+    for(const permission of [prefix+'assign',prefix+'opinions.view','maintenance.standard.publish']){
+      assert.ok(!user.rbacPermissions.includes(permission),permission);
+    }
+    assert.ok(user.dataScopes.some(scope=>scope.module==='maintenance'&&scope.scopeType==='self'));
+  }
+});
+
+test('ordinary workers can read only their own submissions even within the same maintenance scope',async()=>{
+  const template=db.prepare("select * from users where id='54002010'").get();
+  const applicant=createMaintenanceTestAccount(template,{id:'v11-own-submitter',name:'本人提报测试'});
+  const colleague=createMaintenanceTestAccount(template,{id:'v11-other-submitter',name:'同范围提报测试'});
+  const reviewer=createMaintenanceTestAccount(template,{id:'v11-scope-reviewer',name:'评议测试'});
+  const stamp=new Date().toISOString();
+  const createCase=(id,owner,title)=>db.prepare(`insert into maintenance_nonroutine_review_cases
+    (id,flight_id,subtask_id,report_batch_id,application_revision,application_json,participants_json,applicant_account_id,state,revision,created_at,updated_at)
+    values(?,?,?,?,1,?,?,?,'IN_REVIEW',1,?,?)`).run(id,id,id,id,JSON.stringify({
+      category:'单项工作',chapter:'29',title,workScope:'工作范围',requestedHours:2
+    }),JSON.stringify([{personId:applicant.personId,role:'主做'}]),owner.id,stamp,stamp);
+  const mine='v11-worker-own-case',other='v11-worker-foreign-case';
+  createCase(mine,applicant,'我的事项');
+  createCase(other,colleague,'其他提报人的事项');
+  db.prepare("insert into rbac_user_roles(user_id,role_id,created_at) select ?,id,? from rbac_roles where code='addon_nonroutine_reviewer'").run(reviewer.id,stamp);
+  const login=async username=>{
+    const signed=await request('/api/login',{method:'POST',body:{username,password:'muc2026'}});
+    assert.equal(signed.res.statusCode,200);
+    return String(signed.res.headers['Set-Cookie']).split(';')[0];
+  };
+  const cookie=await login(applicant.username);
+  const reviewCookie=await login(reviewer.username);
+  const base='/api/maintenance/nonroutine-reviews';
+  const key='MUC_NONROUTINE_REVIEW_ENABLED',previous=process.env[key];
+  try{
+    process.env[key]='1';
+    const submitted=await request(`${base}/${mine}/suggestions`,{method:'POST',cookie:reviewCookie,body:{
+      clientId:'v11-worker-boundary-suggestion',field:'chapter',proposedValue:'29-10',reason:'限定可见的评议建议',privacyAcknowledged:true
+    }});
+    assert.equal(submitted.res.statusCode,200,JSON.stringify(submitted.payload));
+    const opinion=await request(`${base}/${mine}/opinion`,{method:'POST',cookie:reviewCookie,body:{
+      revision:0,hours:2,basis:'仅授权人可见的工时依据'
+    }});
+    assert.equal(opinion.res.statusCode,200,JSON.stringify(opinion.payload));
+    for(const query of ['', '?duty=mine']){
+      const list=await request(base+query,{cookie});
+      assert.equal(list.res.statusCode,200);
+      assert.deepEqual(list.payload.items.map(item=>item.id),[mine]);
+    }
+    const detail=await request(`${base}/${mine}`,{cookie});
+    assert.equal(detail.res.statusCode,200);
+    assert.equal(detail.payload.review.submittedCount,1);
+    for(const key of ['opinions','suggestions','seats'])assert.deepEqual(detail.payload.review[key],[]);
+    assert.equal(detail.payload.review.capabilities.submitOpinion,false);
+    assert.equal((await request(`${base}/${other}`,{cookie})).res.statusCode,404);
+  }finally{
+    if(previous===undefined)delete process.env[key];
+    else process.env[key]=previous;
+  }
+});
+
+test("routine reporting updates the formal roster atomically for a scoped participant without dispatch authority", async () => {
+  const login = async username => {
+    const {res} = await request("/api/login", {method:"POST", body:{username,password:"muc2026"}});
+    assert.equal(res.statusCode, 200);
+    return String(res.headers["Set-Cookie"]).split(";")[0];
+  };
+  const admin = await login("54002010");
+  const template = db.prepare("select * from users where id='54002010'").get();
+  const make = (id, name) => {
+    const person = createMaintenanceTestAccount(template, {id, name});
+    db.prepare("update rbac_user_scopes set scope_type='self',scope_id='' where user_id=?").run(person.id);
+    return person;
+  };
+  const original = make("roster-original", "原放行"), replacement = make("roster-replacement", "新放行");
+  const worker = make("roster-worker", "仅非例行的人员"), observer = make("roster-observer", "无关人员");
+  const [oldCookie,newCookie,workerCookie,observerCookie] = await Promise.all([original,replacement,worker,observer].map(p=>login(p.username)));
+  const call = (path, cookie=admin, method="GET", body) => request(path,{cookie,method,body});
+  const {payload:{flight}} = await call("/api/maintenance/flights",admin,"POST",{date:"2026-12-13",flightNo:"ROSTER-CHANGE",aircraftNo:"B-ROS",aircraftType:"A320",workKind:"航后"});
+  const base = "/api/maintenance/flights/"+flight.id;
+  const stamp = new Date().toISOString();
+  const version = async () => (await call(base)).payload.flight.updatedAt;
+  assert.equal((await call(base+"/dispatch",admin,"POST",{expectedUpdatedAt:await version(),
+    assignments:[{role:"放行",personId:original.personId},{role:"接机",personId:original.personId}]})).res.statusCode,200);
+  db.prepare("insert into maintenance_subtasks(id,flight_id,title,category,standard_hours,status,created_at,updated_at) values(?,?,?,?,?,?,?,?)")
+    .run("roster-sub",flight.id,"非例行单项","其他",1,"已派工",stamp,stamp);
+  db.prepare("insert into maintenance_assignments(id,owner_type,owner_id,flight_id,person_id,user_name,team,role,status,assigned_by,assigned_at) values(?,?,?,?,?,?,?,?,?,?,?)")
+    .run("roster-sub-worker","subtask","roster-sub",flight.id,worker.personId,worker.name,"一组","主作","已派工",template.id,stamp);
+
+  const rows = () => db.prepare("select * from maintenance_assignments where flight_id=? order by id").all(flight.id);
+  const audit = () => db.prepare("select * from maintenance_logs where flight_id=? and action='routine_report_assignment_change'").all(flight.id);
+  const counts = () => ["maintenance_report_batches","maintenance_hour_results","maintenance_sortie_results"].map(table=>Number(db.prepare(`select count(*) n from ${table} where flight_id=?`).get(flight.id).n));
+  const draftUrl = base+"/reports/routine/draft", submitUrl = base+"/reports/routine";
+  const oldRelease = rows().find(row=>row.role==="放行");
+  const changes = {added:[{role:"放行",personId:replacement.personId}],removedAssignmentIds:[oldRelease.id]};
+  const body = {expectedUpdatedAt:await version(),version:0,feedback:"报工说明",assignmentChanges:changes};
+  assert.equal((await call(base+"/dispatch",workerCookie,"POST",{expectedUpdatedAt:body.expectedUpdatedAt,assignments:changes.added})).res.statusCode,403);
+  assert.notEqual((await call(draftUrl,observerCookie,"PUT",body)).res.statusCode,200);
+  assert.equal((await call(draftUrl,workerCookie,"PUT",{...body,assignmentChanges:{...changes,removedAssignmentIds:[]}})).res.statusCode,400);
+  assert.equal((await call(draftUrl,workerCookie,"PUT",{...body,assignmentChanges:{...changes,removedAssignmentIds:["roster-sub-worker"]}})).res.statusCode,409);
+  db.prepare("delete from rbac_user_roles where user_id=?").run(worker.id);
+  assert.equal((await call(draftUrl,workerCookie,"PUT",body)).res.statusCode,403);
+  db.prepare("insert into rbac_user_roles(user_id,role_id,created_at) select ?,id,? from rbac_roles where code='worker'").run(worker.id,stamp);
+  assert.equal(audit().length,0);
+  const saved = await call(draftUrl,workerCookie,"PUT",body);
+  assert.equal(saved.res.statusCode,200,JSON.stringify(saved.payload));
+  assert.deepEqual(saved.payload.draft.entries,[]);
+  assert.equal(saved.payload.draft.feedback,"报工说明");
+  assert.equal(saved.payload.draft.releasePersonId,"");
+  assert.deepEqual(counts(),[0,0,0]);
+  assert.equal((await call(draftUrl,workerCookie,"PUT",body)).res.statusCode,409);
+  for (const cookie of [admin,oldCookie,newCookie,workerCookie]) {
+    const detail = await call(base+"?scope=execute",cookie===admin?oldCookie:cookie);
+    assert.equal(detail.res.statusCode,200);
+    assert.equal(detail.payload.flight.assignments.find(row=>row.role==="放行").personId,replacement.personId);
+  }
+  assert.equal((await call(base)).payload.flight.assignments.find(row=>row.role==="放行").personId,replacement.personId);
+  assert.equal((await call(base+"/reports",newCookie)).payload.report.canRelease,true);
+  assert.equal((await call(base+"/reports",oldCookie)).payload.report.canRelease,false);
+  const auditRow = audit()[0];
+  assert.equal(auditRow.user_id,worker.id);
+  assert.ok(auditRow.created_at);
+  assert.deepEqual(JSON.parse(auditRow.detail),{source:"save",removed:[{role:"放行",personId:original.personId,name:original.name}],added:changes.added.map(row=>({...row,name:replacement.name}))});
+  assert.doesNotMatch(JSON.stringify(saved.payload),/routine_report_assignment_change/);
+
+  const routine = rows().find(row=>row.role==="接机");
+  const submit = {expectedUpdatedAt:await version(),draftVersion:saved.payload.draft.version,feedback:"完成",
+    assignmentChanges:{added:[{role:"接机",personId:replacement.personId}],removedAssignmentIds:[routine.id]}};
+  const before = rows();
+  const rejectBatch = installFailureTrigger("routine_roster_batch_fail","maintenance_report_batches","insert","true","fixture rollback");
+  try {
+    assert.ok((await call(submitUrl,oldCookie,"PUT",submit)).res.statusCode >= 400);
+    assert.deepEqual(rows(),before);
+    assert.deepEqual(counts(),[0,0,0]);
+    assert.equal(audit().length,1);
+  } finally { rejectBatch(); }
+  db.prepare("update maintenance_flights set routine_hours_snapshot=? where id=?").run(JSON.stringify({baseHours:5,ratios:{接机:1},aircraftCode:"A320",opportunity:"航后",version:1}),flight.id);
+  const submitted = await call(submitUrl,oldCookie,"PUT",submit);
+  assert.equal(submitted.res.statusCode,200,JSON.stringify(submitted.payload));
+  assert.deepEqual(submitted.payload,{saved:true});
+  assert.equal((await call(base+"?scope=execute",oldCookie)).res.statusCode,404);
+  const report = (await call(base+"/reports",newCookie)).payload.report;
+  assert.equal(report.progress.batches.routine.entries[0].personId,replacement.personId);
+  assert.equal(audit().length,2);
+  assert.deepEqual(audit().map(row=>JSON.parse(row.detail).source).sort(),["save","submit"]);
+  const releaseUrl = base+"/reports/release";
+  assert.notEqual((await call(releaseUrl,oldCookie,"PUT",{expectedUpdatedAt:await version()})).res.statusCode,200);
+  assert.equal((await call(releaseUrl,newCookie,"PUT",{expectedUpdatedAt:await version()})).res.statusCode,200);
+  const releaseLocked = rows().find(row=>row.role==="放行");
+  assert.equal((await call(draftUrl,newCookie,"PUT",{expectedUpdatedAt:await version(),version:0,
+    assignmentChanges:{added:[{role:"放行",personId:original.personId}],removedAssignmentIds:[releaseLocked.id]}})).res.statusCode,409);
+});
+
+test("nonroutine roster handoff moves execution and locks routine access through draft, submission and review",async()=>{
+  const flags={MUC_MAINTENANCE_V101:"draft",MUC_NONROUTINE_REVIEW_ENABLED:"1",MUC_NONROUTINE_SUBMISSION_ENABLED:"1",MUC_NONROUTINE_MANUAL_ENABLED:"1",MUC_NONROUTINE_SOURCE_SELECTION_ENABLED:"1"};
+  const previous={...process.env};
+  Object.assign(process.env,flags);
+  try {
+    const root=db.prepare("select * from users where id='54002010'").get();
+    const login=async username=>String((await request("/api/login",{method:"POST",body:{username,password:"muc2026"}})).res.headers["Set-Cookie"]).split(";")[0];
+    const admin=await login(root.username);
+    const worker=async name=>{
+      const p=createMaintenanceTestAccount(root,{id:"nr-change-"+name,name});
+      db.prepare("update rbac_user_scopes set scope_type='self',scope_id='' where user_id=?").run(p.id);
+      return {...p,cookie:await login(p.username)};
+    };
+    const [a,b,c]=await Promise.all(["A","B","C"].map(worker));
+    const call=async (url,cookie=admin,method="GET",body,status=200)=>{
+      const r=await request(url,{cookie,method,body});
+      assert.equal(r.res.statusCode,status,url+" "+JSON.stringify(r.payload).slice(0,450));
+      return r.payload;
+    };
+    const flight=(await call("/api/maintenance/flights",admin,"POST",{date:"2027-04-05",flightNo:"NR-CHANGE",aircraftNo:"B-NR",aircraftType:"A320",workKind:"航后"},201)).flight;
+    const base="/api/maintenance/flights/"+flight.id;
+    const select=async (cookie,entryPoint,title)=>{
+      const selectionId="sel-"+randomBytes(18).toString("hex");
+      await call(base+"/nonroutine-selections",cookie,"POST",{selectionId,entryPoint,title,chapter:"971",category:"单项工作",workScope:"隔离测试"+title,requestedHours:2});
+      return selectionId;
+    };
+    const selectionId=await select(admin,"dispatch","单项交接");
+    const task=(await call(base+"/subtasks",admin,"POST",{selectionId},201)).flight.subtasks[0];
+    const entry=p=>({personId:p.personId,role:"主做"});
+    await call("/api/maintenance/subtasks/"+task.id+"/dispatch",admin,"POST",{expectedUpdatedAt:(await call(base)).flight.updatedAt,assignments:[entry(a)]});
+    const report=async p=>(await call(base+"/reports",p.cookie)).report;
+    const visible=async p=>(await call("/api/maintenance/flights?scope=execute&view=summary",p.cookie)).flights.filter(f=>f.id===flight.id).length;
+    const token=async p=>{
+      const {nonroutine:n}=await report(p);
+      return {syncRoster:true,revision:n.revision,draftVersion:n.draft?.version||0};
+    };
+    const url=base+"/reports/nonroutine";
+    const item={id:task.id,selectionId,standardHours:2,entries:[entry(b)]};
+    const save={...await token(a),mode:"save",items:[item]};
+    await call(url,a.cookie,"PUT",{...save,items:[]},409);
+    await call(url,a.cookie,"PUT",{...save,items:[{...item,entries:[]}]},400);
+    assert.equal(await visible(a),1);
+    const result=await call(url,a.cookie,"PUT",save);
+    assert.equal(result.saved,true);
+    assert.equal(result.needsRoutineDispatch,true);
+    assert.equal(await visible(a),0);
+    assert.equal(await visible(b),1);
+    assert.equal((await report(b)).canRoutine,false);
+    assert.equal((await call(base)).flight.subtasks[0].assignments[0].personId,b.personId);
+    await call(url,a.cookie,"PUT",save,404);
+    await call(base+"/reports/routine/draft",b.cookie,"PUT",{},400);
+    await call(base+"/reports/routine",b.cookie,"PUT",{},400);
+    const original=db.prepare("select id from maintenance_assignments where flight_id=?").get(flight.id).id;
+    const key=await select(b.cookie,"execute","未收录草稿");
+    const temp={clientId:key,selectionId:key,temporary:true,entries:[entry(c)]};
+    const draft={...await token(b),items:[temp]};
+    await call(url+"/draft",b.cookie,"PUT",{...draft,version:draft.draftVersion});
+    assert.equal(await visible(c),1);
+    assert.equal((await call(base+"?scope=execute",c.cookie)).flight.draftMember,true);
+    const count=table=>Number(db.prepare("select count(*) n from maintenance_"+table+" where flight_id=?").get(flight.id).n);
+    assert.equal(count("subtasks"),1);
+    assert.equal(count("nonroutine_review_cases"),0);
+    assert.equal(count("hour_results"),0);
+    const selfHandoff={...await token(c),mode:"save",items:[item,{...temp,entries:[entry(b)]}]};
+    await call(url,c.cookie,"PUT",selfHandoff);
+    assert.equal(await visible(c),0);
+    await call(url,b.cookie,"PUT",{...await token(b),mode:"save",items:[item,temp]});
+    assert.equal(await visible(c),1);
+    const mixed={...await token(c),mode:"save",items:[item,temp]};
+    await call(url,c.cookie,"PUT",mixed);
+    await call(url,b.cookie,"PUT",mixed,409);
+    assert.equal(db.prepare("select id from maintenance_assignments where flight_id=?").get(flight.id).id,original);
+    await call(base+"/dispatch",admin,"POST",{expectedUpdatedAt:(await call(base)).flight.updatedAt,assignments:[{role:"放行",personId:root.person_id}]});
+    const submit={...await token(c),mode:"submit",items:[item,temp]};
+    const rollback=installFailureTrigger("nr_roster_failure","maintenance_report_batches","insert","new.report_type='nonroutine'","rollback");
+    try {await call(url,c.cookie,"PUT",submit,500);} finally {rollback();}
+    assert.equal(count("subtasks"),1);
+    assert.equal(count("assignments"),2);
+    assert.equal(count("nonroutine_review_cases"),0);
+    const outcomes=await Promise.all([b,c].map(p=>request(url,{method:"PUT",cookie:p.cookie,body:submit})));
+    assert.deepEqual(outcomes.map(r=>r.res.statusCode).sort(),[200,409],JSON.stringify(outcomes.map(r=>r.payload.error)));
+    assert.equal(count("nonroutine_review_cases"),2);
+    assert.equal(count("hour_results"),0);
+    assert.equal(count("report_drafts"),0);
+    assert.equal(await visible(c),1);
+    assert.equal((await report(c)).canRoutine,false);
+    const participants=db.prepare("select participants_json from maintenance_nonroutine_review_cases where flight_id=?").all(flight.id);
+    assert.deepEqual(participants.flatMap(row=>JSON.parse(row.participants_json).map(p=>p.personId)).sort(),[b.personId,c.personId].sort());
+  } finally {
+    for(const k of Object.keys(flags))if(previous[k]===undefined)delete process.env[k];else process.env[k]=previous[k];
+  }
+});
+
+test("opportunity category changes confirm incompatible assignments atomically and protect reports", async () => {
+  const login = await request("/api/login",{method:"POST",body:{username:"54002010",password:"muc2026"}});
+  const cookie = String(login.res.headers["Set-Cookie"]).split(";")[0];
+  const {personId,username} = createMaintenanceTestAccount(db.prepare("select * from users where id='54002010'").get(),{id:"category-compat",name:"类别兼容人员"});
+  const call = (url,method="GET",body) => request(url,{method,cookie,body});
+  const path = "/api/maintenance/flights";
+  const data = {date:"2026-12-14",aircraftNo:"B-COMPAT",flightNo:"MU-COMPAT",departureFlightNo:"MU-COMPAT2",workKind:"航前",aircraftType:"A320"};
+  const {payload:{flight}} = await call(path,"POST",data);
+  const base = path+"/"+flight.id;
+  const get = async () => (await call(base)).payload.flight;
+  const roles = async () => (await get()).assignments.map(row=>row.role).sort();
+  assert.equal((await call(base+"/dispatch","POST",{expectedUpdatedAt:flight.updatedAt,assignments:["放行","勤务","送机"].map(role=>({role,personId}))})).res.statusCode,200);
+  const edit = {...data,workKind:"短停",expectedUpdatedAt:(await get()).updatedAt};
+  const preview = await call(base,"PUT",edit);
+  assert.equal(preview.res.statusCode,409,JSON.stringify(preview.payload));
+  assert.equal(preview.payload.code,"maintenance_category_confirmation");
+  assert.match(preview.payload.error,/取消不适用派工：勤务/);
+  assert.equal((await get()).workKind,"航前");
+  edit.categoryChangeToken = preview.payload.summary.token;
+  assert.equal((await call(base,"PUT",{...edit,workKind:"停场"})).res.statusCode,409);
+  const undo = installFailureTrigger("category_rollback","maintenance_logs","insert","new.action='change_opportunity_category'","rollback");
+  try { assert.ok((await call(base,"PUT",edit)).res.statusCode >= 400); } finally { undo(); }
+  assert.deepEqual(await roles(),["放行","送机","勤务"].sort());
+  assert.equal((await call(base,"PUT",edit)).res.statusCode,200);
+  assert.deepEqual(await roles(),["放行","送机"].sort());
+  assert.equal((await get()).workKind,"短停");
+  assert.equal((await call(base,"PUT",edit)).res.statusCode,409);
+  const audit = db.prepare("select detail from maintenance_logs where flight_id=? and action='change_opportunity_category'").get(flight.id);
+  assert.equal(JSON.parse(audit.detail).removed[0].role,"勤务");
+  const report = (await call(base+"/reports")).payload.report;
+  const worker = await request("/api/login",{method:"POST",body:{username,password:"muc2026"}});
+  const submitted = await request(base+"/reports/routine",{method:"PUT",cookie:String(worker.res.headers["Set-Cookie"]).split(";")[0],
+    body:{expectedUpdatedAt:(await get()).updatedAt,reportRevision:report.routine.reportRevision,draftVersion:0,assignmentChanges:{added:[],removedAssignmentIds:[]}}});
+  assert.equal(submitted.res.statusCode,200,submitted.payload.error);
+  assert.equal((await call(base,"PUT",{...data,expectedUpdatedAt:(await get()).updatedAt})).res.statusCode,409);
+  assert.equal((await get()).workKind,"短停");
+  assert.ok((await call(base+"/reports")).payload.report.routine.locked);
+});
+
+test('试车双轨：同维修机会两条工作、独立架次、按实际日统计及更正',async()=>{
+  const flags=['MUC_NONROUTINE_SOURCE_SELECTION_ENABLED','MUC_TEST_RUN_SORTIES_ENABLED','MUC_MAINTENANCE_V101','MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED'];
+  const prior=flags.map(k=>process.env[k]);
+  for(const k of flags)process.env[k]=k==='MUC_MAINTENANCE_V101'?'draft':k==='MUC_NONROUTINE_SOURCE_SELECTION_ENABLED'?'0':'1';
+  try{
+    const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+    const rootCookie=String(login.res.headers['Set-Cookie']).split(';')[0],rootPerson=login.payload.user.personId,stamp=new Date().toISOString();
+    const template=db.prepare("select * from users where id='54002010'").get();
+    const aa=createMaintenanceTestAccount(template,{id:'tr-sortie-aa',name:'辅助甲'});
+    const ab=createMaintenanceTestAccount(template,{id:'tr-sortie-ab',name:'辅助乙'});
+    const ra=createMaintenanceTestAccount(template,{id:'tr-sortie-ra',name:'试车甲'});
+    const rb=createMaintenanceTestAccount(template,{id:'tr-sortie-rb',name:'试车乙'});
+    const call=async(path,method='GET',body,cookie=rootCookie)=>{
+      const response=await request(path,{method,cookie,body});
+      assert.ok([200,201].includes(response.res.statusCode),path+' '+response.res.statusCode+' '+JSON.stringify(response.payload));return response.payload;
+    };
+    const flight=(await call('/api/maintenance/flights','POST',{date:'2026-09-29',flightNo:'TEST-RUN-SORTIE-QA',aircraftNo:'B-TRQ',aircraftType:'A320',workKind:'停场'})).flight;
+    const base='/api/maintenance/flights/'+flight.id,version=async()=>(await call(base)).flight.updatedAt;
+    await call(base+'/dispatch','POST',{expectedUpdatedAt:flight.updatedAt,assignments:[{role:'放行',personId:rootPerson}]});
+    db.prepare("insert into maintenance_standards(id,status,revision,created_by,created_at,updated_at) values('tr-sortie-standard','PUBLISHED',1,'fixture',?,?)").run(stamp,stamp);
+    db.prepare("insert into maintenance_standard_versions(id,standard_id,version,category,chapter,title,work_scope,standard_hours,aircraft_codes_json,generic_aircraft,status,admission_decision,effective_at,published_by,published_at,created_at) values('tr-sortie-standard-v1','tr-sortie-standard',1,'试车','71','试车标准','试车范围',2.4,'[\"A320\"]',0,'PUBLISHED','INCLUDE','2026-01-01','fixture','2026-01-01',?)").run(stamp);
+    const item=(tag,ids)=>({clientId:'tr-sortie-'+tag,temporary:true,manualManaged:true,standardId:'tr-sortie-standard',standardVersion:1,category:'试车',chapter:'71',title:'试车标准',reportExplanation:'试车范围',standardHours:2.4,entries:[{personId:aa.personId,role:'辅助'},{personId:ab.personId,role:'辅助'}],testRunPersonIds:ids,testRunWorkDate:'2026-10-01'});
+    const items=[item('first',[ra.personId,rb.personId]),item('second',[ra.personId])];
+    const bad=await request(base+'/reports/nonroutine/draft',{method:'PUT',cookie:rootCookie,body:{version:0,items:[item('bad',[ra.personId,ra.personId])]}});
+    assert.equal(bad.res.statusCode,400);
+    const draft=(await call(base+'/reports/nonroutine/draft','PUT',{version:0,items})).draft;
+    assert.deepEqual(draft.items.map(x=>x.testRunPersonIds.length),[2,1]);
+    assert.equal(Number(db.prepare('select count(*) n from maintenance_test_run_sorties where flight_id=?').get(flight.id).n),0);
+    const roles=await request(base+'/reports/nonroutine',{method:'PUT',cookie:rootCookie,body:{mode:'submit',draftVersion:draft.version,items:[{...items[0],entries:[{personId:aa.personId,role:'主做'}]},items[1]]}});
+    assert.equal(roles.res.statusCode,400);
+    await call(base+'/reports/nonroutine','PUT',{mode:'submit',draftVersion:draft.version,items});
+    const count=()=>db.prepare('select subtask_id,status,revision from maintenance_test_run_sorties where flight_id=? order by subtask_id').all(flight.id);
+    assert.deepEqual(count().map(x=>x.status),['PENDING','PENDING']);
+    const route='/api/maintenance/test-run-sorties',range='dateFrom=2026-10-01&dateTo=2026-10-02';
+    let results=await call(route+'?scope=manage&'+range);
+    assert.equal(results.confirmedSorties,0);assert.equal(results.pendingSorties,2);
+    await call(base+'/reports/release','PUT',{expectedUpdatedAt:await version()});
+    const report=(await call(base+'/reports')).report;
+    assert.deepEqual(report.nonroutine.items.map(item=>item.testRunPersonIds.length).sort(),[1,2]);
+    await call(base+'/report-confirmation','POST',{expectedUpdatedAt:await version(),routineEntries:[],nonroutineItems:report.nonroutine.items.map(row=>({...row,entries:row.entries.map(x=>({personId:x.personId,role:x.role}))})),releasePersonId:rootPerson});
+    assert.deepEqual(count().map(x=>x.status),['PENDING','PENDING']);
+    const rv=(await call(base+'/review')).review;
+    await call(base+'/review','PUT',{mode:'confirm',expectedUpdatedAt:rv.flight.updatedAt,routineElectronicSigned:false,nonroutineElectronicSigned:false,tasks:rv.tasks.map(t=>({ownerType:t.ownerType,ownerId:t.ownerId,assignments:t.assignments.map(x=>({personId:x.personId,role:x.role}))}))});
+    assert.deepEqual(count().map(x=>x.status),['CONFIRMED','CONFIRMED']);
+    const personal=await request('/api/login',{method:'POST',body:{username:ra.username,password:'muc2026'}}), personalCookie=String(personal.res.headers['Set-Cookie']).split(';')[0];
+    assert.equal((await call(route+'?'+range,'GET',undefined,personalCookie)).confirmedSorties,1.5);
+    assert.equal((await request(route+'?scope=manage&'+range,{cookie:personalCookie})).res.statusCode,403);
+    results=await call(route+'?scope=manage&'+range);
+    assert.equal(results.confirmedSorties,2);
+    assert.equal((await call(route+'?scope=manage&dateFrom=2026-09-01&dateTo=2026-09-30')).confirmedSorties,0);
+    const exports=await requestRaw(route+'/export.xlsx?'+range,{cookie:rootCookie});
+    assert.equal(exports.statusCode,200);assert.match(exports.body.toString(),/个人试车架次/);
+    const hours=()=>db.prepare("select person_id,role,hours,status from maintenance_effective_hour_results where flight_id=? order by person_id,hours").all(flight.id);
+    const original=hours();assert.equal(original.length,4);assert.equal(original.reduce((sum,row)=>sum+Number(row.hours),0),4.8);assert.ok(original.every(row=>!['试车人','主做'].includes(row.role)));
+    const row=count()[0],corr=route+'/'+row.subtask_id+'/corrections';
+    const first=(await call(corr)).record;
+    const body={action:'REPLACE',revision:first.revision,requestId:'tr-sortie-correction-one',reason:'独立纠正试车名单',testRunPersonIds:[rb.personId],testRunWorkDate:first.workDate};
+    const updated=(await call(corr,'POST',body)).record;
+    assert.equal(updated.revision,first.revision+1);
+    assert.deepEqual((await call(corr,'POST',body)).record,updated);
+    assert.equal((await request(corr,{method:'POST',cookie:rootCookie,body:{...body,requestId:'tr-sortie-stale-request'}})).res.statusCode,409);
+    await call(corr,'POST',{action:'VOID',revision:updated.revision,requestId:'tr-sortie-void-one',reason:'错误登记，冲销架次'});
+    assert.equal((await call(route+'?scope=manage&'+range)).confirmedSorties,1);
+    assert.deepEqual((await call(corr,'POST',body)).record,updated,'更正被后续冲销后仍能原样重放历史回执，不重复写入');
+    assert.deepEqual(hours(),original);
+    assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
+    // Existing archived review can supplement a separate authorized test-run work.
+    process.env.MUC_NONROUTINE_SOURCE_SELECTION_ENABLED='1';
+    const selection=await call(base+'/nonroutine-selections','POST',{entryPoint:'review',selectionId:'sel-'+'ab'.repeat(18),standardId:'tr-sortie-standard',standardVersion:1});
+    const archive=(await call(base+'/review')).review;
+    const supplement={mode:'save',reason:'补录第三条实际完成的独立试车',expectedUpdatedAt:archive.flight.updatedAt,tasks:archive.tasks.map(t=>({ownerType:t.ownerType,ownerId:t.ownerId,assignments:t.assignments.map(x=>({personId:x.personId,role:x.role}))})),newSubtasks:[{clientId:'tr-sortie-archived-addition',selectionId:selection.selectionId,assignments:[{personId:aa.personId,role:'辅助'}],testRunPersonIds:[aa.personId,rb.personId],testRunWorkDate:'2026-10-01'}]};
+    await call(base+'/review','PUT',supplement);
+    assert.equal(count().length,3);
+    assert.equal((await call(route+'?scope=manage&'+range)).confirmedSorties,2);
+    assert.ok(hours().some(row=>row.person_id===aa.personId&&Number(row.hours)===2.4),'兼做辅助时工时仍只来自实际辅助角色');
+    assert.equal(Number(db.prepare('select sum(sorties) n from maintenance_sortie_results where flight_id=?').get(flight.id).n),1);
+
+  }finally{flags.forEach((k,i)=>{if(prior[i]===undefined)delete process.env[k];else process.env[k]=prior[i];});}
+});
+
+test('category allocation settings remain independent and retire the legacy amount at the API',async()=>{
+  const login=await request('/api/login',{method:'POST',body:{username:'54002010',password:'muc2026'}});
+  const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];
+  const fetchRules=async()=>(await request('/api/maintenance/rules',{cookie})).payload;
+  const write=body=>request('/api/maintenance/rules',{method:'PUT',cookie,body});
+  const base=await fetchRules();
+  const categoryRows=(source,category)=>source.rules.filter(row=>row.rule_type==='nonroutineCombinationRatio'&&row.category===category);
+  const cards=categoryRows(base,'工卡指令'),individual=categoryRows(base,'单项工作');
+  assert.equal(cards.length,12);assert.equal(individual.length,12);
+  assert.equal(base.rules.some(row=>row.rule_type==='nonroutineCategoryHours'),false);
+  assert.equal(Number(db.prepare("select count(*) as n from maintenance_hour_rules where rule_type='nonroutineCategoryHours'").get().n),0);
+  const newIndividual=individual.map(row=>row.combination==='主做+检验'?{...row,value:row.role==='主做'?0.8:0.2}:row);
+  assert.equal((await write({rules:newIndividual})).res.statusCode,400);
+  try{
+    const result=await write({rules:newIndividual,ruleVersion:base.ruleVersion,reason:'独立分类比例验收'});
+    assert.equal(result.res.statusCode,200,JSON.stringify(result.payload));
+    assert.deepEqual(categoryRows(result.payload,'工卡指令'),cards);
+    assert.equal(categoryRows(result.payload,'单项工作').find(row=>row.combination==='主做+检验'&&row.role==='主做').value,0.8);
+    assert.equal((await write({rules:newIndividual,ruleVersion:base.ruleVersion,reason:'过期请求'})).res.statusCode,409);
+    assert.equal((await write({rules:[{rule_type:'nonroutineCategoryHours',name:'拖机',value:3}],ruleVersion:result.payload.ruleVersion,reason:'旧入口请求'})).res.statusCode,409);
+  }finally{
+    const current=await fetchRules();
+    assert.equal((await write({rules:individual,ruleVersion:current.ruleVersion,reason:'恢复隔离测试值'})).res.statusCode,200);
   }
 });

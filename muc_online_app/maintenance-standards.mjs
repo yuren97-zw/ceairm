@@ -1,3 +1,6 @@
+import {NONROUTINE_CATEGORY_STRATEGIES,nonroutineCategoryLabel,normalizeNonroutineCategory,normalizeSingleRole} from './public/maintenance-allocation-categories.mjs';
+export {NONROUTINE_CATEGORY_STRATEGIES};
+import {aircraftScopeMatches, describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 export const MAINTENANCE_STANDARDS_SCHEMA = `create table if not exists maintenance_standards(
   id text primary key,
   status text not null default 'DRAFT' check(status in ('DRAFT','PUBLISHED','DISABLED')),
@@ -16,6 +19,7 @@ create table if not exists maintenance_standard_versions(
   work_scope text not null,
   standard_hours real not null check(standard_hours >= 0),
   aircraft_codes_json text not null,
+  allocation_role text,
   generic_aircraft integer not null default 0 check(generic_aircraft in (0,1)),
   status text not null default 'DRAFT' check(status in ('DRAFT','PUBLISHED','WITHDRAWN')),
   admission_decision text not null default 'PENDING' check(admission_decision in ('PENDING','INCLUDE','EXCLUDE')),
@@ -29,17 +33,6 @@ create table if not exists maintenance_standard_versions(
 create index if not exists maintenance_standard_versions_lookup
   on maintenance_standard_versions(standard_id,status,version);`;
 
-export const NONROUTINE_CATEGORY_STRATEGIES = Object.freeze({
-  "工卡指令": "ROLE_COMBINATION",
-  "单项工作": "ROLE_COMBINATION",
-  "拖机": "EQUAL",
-  "三方附加": "EQUAL",
-  "试车": "EQUAL",
-  "其他": "UNDECIDED",
-  "人工除冰": "UNDECIDED",
-  "联合除冰": "UNDECIDED"
-});
-
 function normalizedText(value) {
   return String(value ?? "").normalize("NFKC").trim().replace(/\s+/g, " ").toUpperCase();
 }
@@ -48,7 +41,7 @@ export function standardAircraftCode(value) {
   return String(value ?? "").trim().toUpperCase();
 }
 
-function standardView(row) {
+function standardView(row,aircraftEnabled) {
   // Invalid stored applicability must fail closed, never become a generic standard.
   const aircraftCodes = JSON.parse(row.aircraft_codes_json);
   if (!Array.isArray(aircraftCodes) || aircraftCodes.some(code => typeof code !== "string" || !code.trim())) {
@@ -57,7 +50,7 @@ function standardView(row) {
   const hours = Number(row.standard_hours);
   if (!Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES, row.category) ||
       !row.chapter.trim() || !row.title.trim() || !row.work_scope.trim() ||
-      (Number(row.generic_aircraft) !== 1 && aircraftCodes.length === 0)) {
+      (aircraftEnabled && Number(row.generic_aircraft) !== 1 && aircraftCodes.length === 0)) {
     throw new Error("标准字段配置不完整，请联系标准库管理员");
   }
   if (!Number.isFinite(hours) || hours < 0 || Math.abs(hours * 10 - Math.round(hours * 10)) > 1e-8) {
@@ -68,6 +61,7 @@ function standardView(row) {
     versionId: row.id,
     version: Number(row.version),
     category: row.category,
+    ...(row.allocation_role?{allocationRole:normalizeSingleRole(row.category,row.allocation_role)}:{}),
     chapter: row.chapter,
     title: row.title,
     workScope: row.work_scope,
@@ -93,7 +87,7 @@ export function maintenanceStandardVersionLifecycle(standard,versions,at){
   return new Map(versions.map(row=>[row.id,standard.status==='DISABLED'?'DISABLED':row.status==='DRAFT'?'DRAFT':row.status==='WITHDRAWN'?'WITHDRAWN':standard.status!=='PUBLISHED'?'UNAVAILABLE':!publicationReady(row)?'UNAVAILABLE':publicationTimes(row).effective>stamp||publicationTimes(row).published>stamp?'SCHEDULED':row.id===active?'EFFECTIVE':'SUPERSEDED']));
 }
 
-export function createMaintenanceStandards({ db, clock = () => new Date().toISOString() }) {
+export function createMaintenanceStandards({ db, clock = () => new Date().toISOString(), aircraftEnabled = true, aircraftConfig }) {
   function published() {
     const at = clock();
     // Admission, publication and effective time are independent gates. Later drafts
@@ -105,21 +99,27 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
         and v.published_by<>'' and v.published_at is not null
         and v.effective_at is not null
       order by v.standard_id,v.version desc`).all();
-    return effectiveMaintenanceStandardRows(rows,at).map(standardView);
+    // A paused, unspecified scope must never become a generic authorization.
+    return effectiveMaintenanceStandardRows(rows,at)
+      .filter(row=>!aircraftEnabled||Number(row.generic_aircraft)===1||row.aircraft_codes_json!=='[]')
+      .map(row=>standardView(row,aircraftEnabled));
   }
 
   function applicable(standard, aircraftCode) {
-    return standard.genericAircraft || Boolean(aircraftCode && standard.aircraftCodes.includes(aircraftCode));
+    return aircraftScopeMatches(standard, aircraftCode, aircraftConfig?.());
   }
 
-  function listFrom(all, { aircraftCode, search = "" }) {
+  function listFrom(all, { aircraftCode, search = "", chapter = "", projectPicker = false, filterAircraft = aircraftEnabled }) {
     const code = standardAircraftCode(aircraftCode);
-    const matched = all.filter(item => applicable(item, code));
-    const fallback = !code || matched.length === 0;
+    const matched = filterAircraft ? all.filter(item => applicable(item, code)) : all;
+    const fallback = filterAircraft && (!code || matched.length === 0);
     const query = normalizedText(search);
-    const items = (fallback ? all : matched).filter(item => !query ||
-      normalizedText([item.category, item.chapter, item.title, item.workScope].join(" ")).includes(query));
-    return { aircraftCode: code, fallback, items };
+    const ata=normalizedText(chapter);
+    const rank=item=>normalizedText(item.title).includes(query)?0:normalizedText(item.chapter)===query?1:2;
+    const items = (fallback && !projectPicker && !aircraftConfig ? all : matched).filter(item => (!ata || normalizedText(item.chapter)===ata) && (!query ||
+      normalizedText([item.category, nonroutineCategoryLabel(item.category), item.chapter, item.title, item.workScope].join(" ")).includes(query)));
+    if(projectPicker&&query)items.sort((left,right)=>rank(left)-rank(right));
+    return { aircraftCode: filterAircraft ? code : "", fallback, items: aircraftConfig ? items.map(item=>({...item,aircraftScopeLabel:describeAircraftScope(item,aircraftConfig())})) : items };
   }
 
   function matchFrom(all, input, aircraftCode) {
@@ -131,16 +131,20 @@ export function createMaintenanceStandards({ db, clock = () => new Date().toISOS
     const reference = String(input.standardId || "");
     if (reference) {
       const selected = all.find(item => item.id === reference && item.version === Number(input.standardVersion));
-      if (!selected || !applicable(selected, code)) {
-        return { status: "BLOCKED", reason: "标准版本已失效或不适用于当前机型", candidates: [] };
+      if (!selected || (aircraftEnabled && !applicable(selected, code))) {
+        return { status: "BLOCKED", reason: aircraftEnabled ? "标准版本已失效或不适用于当前机型" : "标准版本已失效", candidates: [] };
       }
       return { status: "MATCHED", standard: selected, candidates: [selected], basis: "EXPLICIT_REFERENCE" };
     }
-    const category = normalizedText(input.category);
+    const category = normalizedText(normalizeNonroutineCategory(input.category));
     const chapter = normalizedText(input.chapter);
     const title = normalizedText(input.title);
     const scope = normalizedText(input.workScope ?? input.reportExplanation ?? input.content);
-    const eligible = all.filter(item => applicable(item, code));
+    const eligible = aircraftEnabled ? all.filter(item => applicable(item, code)) : all;
+    if(input.projectPicker){
+      const candidates=eligible.filter(item=>chapter&&normalizedText(item.chapter)===chapter);
+      return {status:candidates.length?'NEEDS_SELECTION':'UNLISTED',candidates};
+    }
     const exact = eligible.filter(item => category && chapter && title && scope &&
       normalizedText(item.category) === category && normalizedText(item.chapter) === chapter &&
       normalizedText(item.title) === title && normalizedText(item.workScope) === scope);

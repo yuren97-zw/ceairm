@@ -8,7 +8,7 @@ import {spawn,execFileSync} from 'node:child_process';
 import {once} from 'node:events';
 import {pathToFileURL} from 'node:url';
 import pg from 'pg';
-import {integrationEnvironment,readIntegrationConfig,integrationDatabase} from '../integration-runtime.mjs';
+import {integrationEnvironment,readIntegrationConfig,integrationDatabase,makeIntegrationArtifactReadOnly} from '../integration-runtime.mjs';
 
 const [archive,sha,mode]=process.argv.slice(2);
 if(!archive||!path.isAbsolute(archive)||! /^[0-9a-f]{40}$/.test(sha)||!['--check','--serve'].includes(mode))throw Error('Usage: check-integration-package.mjs ABSOLUTE_ARCHIVE SHA --check|--serve');
@@ -37,6 +37,14 @@ const version=(await fs.readFile(path.join(root,'.release-version'),'utf8')).tri
 assert.ok(version.endsWith(sha),'Artifact version must identify the requested commit');
 for(const file of ['server.mjs','backup-envelope.mjs','backup-cos.mjs','public/attendance-approval-plan-view.mjs','scripts/create-encrypted-backup.mjs'])await fs.access(path.join(root,file));
 if(ci)for(const file of ['scripts/check-maintenance-package.mjs','nonroutine-review.mjs','nonroutine-finalization.mjs','migrations/062_maintenance_rule_history.sql'])await fs.access(path.join(root,file));
+// CI must exercise the same external-storage contract as root-owned production releases.
+// The existing local preview remains writable and unchanged.
+const runtimeRoot=ci?await fs.mkdtemp(path.join(os.tmpdir(),'ceairm-integration-runtime-')):root;
+if(ci){
+ await fs.mkdir(path.join(runtimeRoot,'data'),{mode:0o700});
+ await fs.mkdir(path.join(runtimeRoot,'uploads'),{mode:0o700});
+ makeIntegrationArtifactReadOnly(root);
+}
 const probe=net.createServer();let port=8800;
 await new Promise((resolve,reject)=>{probe.once('error',reject);probe.listen(ci?0:8800,'127.0.0.1',()=>{port=probe.address().port;probe.close(resolve);});});
 let ciAdmin,ciDatabase,ciRole;
@@ -51,7 +59,7 @@ if(ci){
  }catch(error){await cleanCi();throw error;}
 }
 async function cleanCi(){if(ciAdmin){if(ciDatabase)await ciAdmin.query(`drop database ${ciDatabase} with (force)`);if(ciRole)await ciAdmin.query(`drop role ${ciRole}`);await ciAdmin.end();}}
-const env=integrationEnvironment({databaseUrl:config.databaseUrl,root,sha,port,ci,ambient:process.env,adminPassword:config.adminPassword});
+const env=integrationEnvironment({databaseUrl:config.databaseUrl,root,runtimeRoot,sha,port,ci,ambient:process.env,adminPassword:config.adminPassword});
 if(ci){for(const key of ['MUC_NONROUTINE_REVIEW_ENABLED','MUC_NONROUTINE_SUBMISSION_ENABLED','MUC_NONROUTINE_MANUAL_ENABLED'])env[key]='1';env.MUC_MAINTENANCE_V101='draft';}
 try {
 execFileSync(process.execPath,['scripts/run-postgres-migrations.mjs'],{cwd:root,env,stdio:'pipe'});
@@ -80,7 +88,7 @@ try {
  }
  let maintenance=null;
  if(ci){const me=await fetch(origin+'/api/me',{headers:{cookie}}).then(r=>r.json());const {verifyMaintenancePackage}=await import(pathToFileURL(path.join(root,'scripts/check-maintenance-package.mjs')).href);maintenance=await verifyMaintenancePackage({origin,cookie,personId:me.user.personId});}
- await fs.writeFile(path.join(root,'acceptance.json'),JSON.stringify({sha,artifactSha256:actual,version,port,postgres:true,protectedRequests:true,authenticatedRequests:true,maintenance},null,2));
- console.log(JSON.stringify({sha,artifactSha256:actual,version,port,root,passed:true}));
+ await fs.writeFile(path.join(runtimeRoot,'acceptance.json'),JSON.stringify({sha,artifactSha256:actual,version,port,postgres:true,protectedRequests:true,authenticatedRequests:true,readOnlyRelease:ci,externalRuntime:ci,maintenance},null,2));
+ console.log(JSON.stringify({sha,artifactSha256:actual,version,port,root,runtimeRoot,readOnlyRelease:ci,passed:true}));
  if(mode==='--serve'){console.log('Isolated preview ready; Ctrl-C stops only this child.');await once(child,'exit');}
 }finally{stop();if(running())await once(child,'exit');await cleanCi();}

@@ -1,3 +1,4 @@
+import {normalizeNonroutineCategory,assertActiveNonroutineCategory,isActiveNonroutineCategory,singleRoleFields} from './public/maintenance-allocation-categories.mjs';
 import { NONROUTINE_CATEGORY_STRATEGIES } from "./maintenance-standards.mjs";
 
 function invalid(message) {
@@ -16,14 +17,16 @@ function text(value, label, limit) {
 
 export function nonroutineImportText(raw) {
   const item = {
-    category: text(raw.category ?? raw["非例行类别"] ?? raw["类别"] ?? raw["工作类别"], "类别", 30),
+    category: normalizeNonroutineCategory(text(raw.category ?? raw["非例行类别"] ?? raw["类别"] ?? raw["工作类别"], "类别", 30)),
     chapter: text(raw.chapter ?? raw.cardNo ?? raw.card_no ?? raw["章节"], "ATA", 200),
     title: text(raw.title ?? raw.cardName ?? raw.card_name ?? raw["工作标题"] ?? raw["工卡名称"], "工作名称", 500),
-    reportExplanation: text(raw.workScope ?? raw.reportExplanation ?? raw.content ?? raw["工作内容及范围"] ?? raw["报工说明"], "工作范围", 4000),
+    reportExplanation: text(raw.workScope ?? raw.reportExplanation ?? raw.content ?? raw["工作描述"] ?? raw["工作内容及范围"] ?? raw["报工说明"], "工作描述", 4000),
     standardId: text(raw.standardId, "标准ID", 120),
     standardVersion: raw.standardVersion
   };
   if (item.category && !Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES, item.category)) throw invalid("非例行类别无效");
+  if(item.category)assertActiveNonroutineCategory(item.category);
+  try{Object.assign(item,singleRoleFields(item.category,raw.allocationRole??raw['分配工种']??raw['均分工种']));}catch(e){throw invalid(e.message);}
   if (!item.title && !item.reportExplanation) throw invalid("请至少填写工作名称或工作文字");
   return item;
 }
@@ -59,7 +62,7 @@ function comparison(item) {
   };
 }
 
-export function previewNonroutineImport({ rows, resolveFlight, existingWork, matchStandard, excludedRows = [] }) {
+export function previewNonroutineImport({ rows, resolveFlight, existingWork, matchStandard, excludedRows = [], requireDefinition = false }) {
   if (!Array.isArray(rows) || !rows.length || rows.length > 1000) throw invalid("请提供1至1000行非例行工作");
   const results = rows.map((raw, index) => {
     const rowNumber = Number.isInteger(raw?.rowNumber) && raw.rowNumber > 0 ? raw.rowNumber : index + 2;
@@ -69,7 +72,12 @@ export function previewNonroutineImport({ rows, resolveFlight, existingWork, mat
       if (raw.rowNumber !== undefined && (!Number.isInteger(raw.rowNumber) || raw.rowNumber <= 0)) throw invalid("原始行号无效");
       const item = nonroutineImportText(raw);
       const flight = resolveFlight(raw, rowNumber);
-      const match = matchStandard(item, flight.aircraft_type);
+      const matched = matchStandard(item, flight.aircraft_type);
+      const match = { ...matched, candidates: (matched.candidates ?? []).filter(candidate => isActiveNonroutineCategory(candidate.category)) };
+      if (match.status === "NEEDS_SELECTION" && !match.candidates.length) throw invalid("没有可用于新增报工的有效标准");
+      if (match.standard) assertActiveNonroutineCategory(match.standard.category);
+      if(requireDefinition&&match.status==='UNLISTED'&&(!item.category||!item.chapter||!item.title||!item.reportExplanation))
+        throw invalid('未收录工作须填写类别、ATA、标题及工作描述');
       const existing = existingWork(flight.id);
       const duplicates = existing.filter(other => possiblySame(item, {
         ...other, chapter: other.chapter ?? other.card_no, reportExplanation: other.reportExplanation ?? other.content

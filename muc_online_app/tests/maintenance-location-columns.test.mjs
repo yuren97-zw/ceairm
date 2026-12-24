@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import vm from 'node:vm';
 const source=await fs.readFile(new URL('../public/app.js',import.meta.url),'utf8');
 const context=vm.createContext({URLSearchParams,escapeHtml:String,inputDateValue:String,hasRbac:()=>false,sortMaintenanceFlights:rows=>rows,maintenanceFlightCard:f=>`[${f.id}]`,maintenanceStatusMenuHtml:()=>'',maintenanceLocationMenuHtml:side=>`location-${side}`,maintenanceSortOptionsHtml:()=>'',maintenanceOpportunityMenuHtml:()=>''});
-for(const name of ['maintenanceDispatchLoadLocations','renderMaintenanceDispatch']) {
+for(const name of ['ensureMaintenanceDispatchStatusDefaults','maintenanceDispatchLoadLocations','maintenanceDispatchCountsHtml','renderMaintenanceDispatch']) {
  const start=source.indexOf(`function ${name}(`);vm.runInContext(source.slice(start,source.indexOf('\n}',start)+2),context);
 }
 vm.runInContext(`var state={maintenanceTab:'dispatch',maintenanceLeftLocations:new Set(),maintenanceRightLocations:new Set(),maintenanceLeftStatuses:new Set(['未派工']),maintenanceRightStatuses:new Set(['已派工']),maintenanceFlights:[{id:'left-a',locationId:'a',status:'未派工'},{id:'left-b',locationId:'b',status:'未派工'},{id:'right-a',locationId:'a',status:'已派工'},{id:'right-b',locationId:'b',status:'已派工'}],maintenanceDispatchOpenNonroutineIds:new Set(),maintenanceFlightSearch:'',maintenanceStartDate:'',maintenanceEndDate:'',maintenanceNextCursor:''};`,context);

@@ -10,7 +10,7 @@ const pairs=people=>people.map(row=>JSON.stringify([row.personId,row.role])).sor
 
 // Original maintenance transaction/allocator, account authority and immutable
 // source adapters are supplied by the server. This service never writes them.
-export function createNonroutineCorrections({db,transaction,can,qualifiedAccount,loadSource,allocate,periodState,clock,randomId,audit=()=>{}}){
+export function createNonroutineCorrections({db,independent=false,transaction,can,qualifiedAccount,loadSource,allocate,periodState,clock,randomId,audit=()=>{}}){
  const qualify=(user,permission)=>{
   const current=user?.id&&can(user,permission)&&qualifiedAccount(user.id,permission);
   if(!current||!current.personId||current.personId!==user.personId)fail('当前有效人员、授权或维修数据范围不满足更正办理要求',403);
@@ -31,7 +31,7 @@ export function createNonroutineCorrections({db,transaction,can,qualifiedAccount
   const beforeHours=Math.round(JSON.parse(row.before_json).reduce((sum,entry)=>sum+Number(entry.adjusted_hours??entry.hours),0)*100)/100;
   return {id:row.id,subtaskId:row.subtask_id,opportunityId:row.flight_id,number:Number(row.correction_number),state:row.state,context:{...frozenSource.opportunity,title:frozenSource.subtask?.title||frozenSource.decision?.title||''},workMonth:row.work_month,handlingMonth:row.handling_month,statisticalMonth:row.statistical_month,
    beforeHours,targetHours:Number(row.target_hours),deltaHours:Math.round((Number(row.target_hours)-beforeHours)*100)/100,approvedBy:row.approved_by,createdAt:row.created_at,postedAt:row.posted_at,sourcePeriod:{month:source.month,state:source.state,revision:Number(source.revision)},
-   authorizationValid,capabilities:{newCorrection:full&&row.state==='POSTED',retry:full&&row.state==='APPROVED_PENDING_PERIOD',authorizePeriod:Boolean(row.state==='APPROVED_PENDING_PERIOD'&&source.state==='CLOSED'&&!authorizationValid&&periodQualification&&source.responsible_account_id===user.id&&source.responsible_person_id===periodQualification.personId)},
+   authorizationValid,capabilities:{newCorrection:full&&row.state==='POSTED',retry:full&&row.state==='APPROVED_PENDING_PERIOD',authorizePeriod:!independent&&Boolean(row.state==='APPROVED_PENDING_PERIOD'&&source.state==='CLOSED'&&!authorizationValid&&periodQualification&&source.responsible_account_id===user.id&&source.responsible_person_id===periodQualification.personId)},
    authorizations:authorizations.map(entry=>({id:entry.id,revision:Number(entry.revision),targetMonth:entry.target_month,actorId:entry.actor_id,reason:entry.reason,createdAt:entry.created_at})),
    ...(full?{reason:row.reason,source:frozenSource,target:JSON.parse(row.target_json),before:JSON.parse(row.before_json),policy:JSON.parse(row.policy_json),deltas:db.prepare('select * from maintenance_nonroutine_correction_deltas where correction_id=? order by person_id,role').all(id)}:{})};
  }
@@ -45,7 +45,7 @@ export function createNonroutineCorrections({db,transaction,can,qualifiedAccount
   if(Array.isArray(payload.participants)&&payload.participants.some(person=>!person||typeof person!=='object'||Array.isArray(person)||Object.keys(person).some(key=>!['personId','role'].includes(key))))fail('人员核算角色字段无效',400);
   const people=(Array.isArray(payload.participants)?payload.participants:[]).map(person=>({personId:String(person?.personId||''),role:String(person?.role||'')})).sort((a,b)=>a.personId.localeCompare(b.personId)||roleOrder.indexOf(a.role)-roleOrder.indexOf(b.role));
   const originals=new Set(source.participants.map(person=>person.personId)),selected=new Set(people.map(person=>person.personId));
-  if(!people.length||selected.size!==originals.size||[...selected].some(person=>!originals.has(person))||new Set(people.map(person=>JSON.stringify(person))).size!==people.length||people.some(person=>!roleOrder.includes(person.role)||source.decision.category==='拖机'&&person.role!=='主做'))fail('更正只能核实原参与人的合法核算角色，不能增删人员或重复角色',400);
+  if(!people.length||selected.size!==originals.size||[...selected].some(person=>!originals.has(person))||new Set(people.map(person=>JSON.stringify(person))).size!==people.length||people.some(person=>!roleOrder.includes(person.role)||(source.policy?.allowedRoles || (source.decision.category==='拖机'?['主做']:roleOrder)).includes(person.role)===false))fail('更正只能核实原参与人的合法核算角色，不能增删人员或重复角色',400);
   const roleVerificationReason=typeof payload.roleVerificationReason==='string'?payload.roleVerificationReason.trim():'';
   if(roleVerificationReason.length>2000||pairs(people)!==pairs(source.participants)&&!roleVerificationReason)fail('核算角色变化须明确填写不超过2000字的核实依据',400);
   return {recognizedHours,participants:people,participantsVerified:true,roleVerificationReason};
@@ -74,7 +74,7 @@ export function createNonroutineCorrections({db,transaction,can,qualifiedAccount
   const target=JSON.parse(row.target_json),plan=planNonroutineCorrection({sourceRows:source.rows,targetRows:target.rows,subtaskId:row.subtask_id,flightId:row.flight_id});
   if(plan.token!==target.planToken||Math.round(plan.targetHours*100)!==Math.round(Number(row.target_hours)*100))fail('批准后原净额或目标来源已变化，不能按旧预览入账');
   const sourcePeriod=periodState(row.work_month);let handlingMonth,periodReference=null;
-  if(sourcePeriod.state==='OPEN')handlingMonth=row.work_month;
+  if(independent||sourcePeriod.state==='OPEN')handlingMonth=row.work_month;
   else if(sourcePeriod.state==='CLOSED'){
    const authorization=db.prepare('select * from maintenance_nonroutine_correction_period_authorizations where correction_id=? order by revision desc limit 1').get(row.id);
    if(!authorization)return;
@@ -164,5 +164,9 @@ export function createNonroutineCorrections({db,transaction,can,qualifiedAccount
   if(Object.keys(query||{}).some(key=>key!=='month')||!month(query?.month)||query.month===row.work_month)fail('请明确选择另一办理月份',400);
   const value=periodState(query.month);return {month:value.month,state:value.state,revision:Number(value.revision)};
  }
- return {preview,approve,authorize,retry,view,source,list,sources,targetPeriod};
+ function resume(id){return transaction(()=>{
+   if(!independent)fail('未启用独立绩效结算');
+   tryPost(read(id),{id:'系统'});
+ });}
+ return {preview,approve,authorize,retry,resume,view,source,list,sources,targetPeriod};
 }
