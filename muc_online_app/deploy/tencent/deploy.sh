@@ -23,6 +23,7 @@ read -r helper_owner helper_mode < <(stat -c '%u %a' "$helper" 2>/dev/null || st
 source "$helper"
 guard_lock
 verify_runtime_paths
+verify_business_storage_paths
 [[ ! -e "$HOLD" ]] || guard_fail 'Release held; manual reconciliation required.'
 [[ -f "$ENV_FILE" ]] || guard_fail 'Missing service environment.'
 if [[ -d "$RELEASE_DIR" && "$(readlink -f "$CURRENT" 2>/dev/null || true)" == "$RELEASE_DIR" ]]; then

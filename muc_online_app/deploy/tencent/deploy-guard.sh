@@ -131,6 +131,55 @@ try {
 }catch {console.error('Unable to establish approved PostgreSQL probe. URL details suppressed.');process.exitCode=1;}
 NODE
 }
+# Read-only hard gate: refuse incompatible or untrusted runtime layout BEFORE HOLD.
+verify_business_storage_paths(){
+  local app_uid app_gid deploy_uid parent dir owner group mode value
+  deploy_uid="$(id -u)"
+  app_uid="$(id -u airline)" || guard_fail 'Business identity airline missing.'
+  app_gid="$(id -g airline)" || guard_fail 'Business group airline missing.'
+  [[ "$app_uid" != "$deploy_uid" ]] || guard_fail 'Deployment and business identities must differ.'
+  [[ "$(systemctl show --property=User --value "$SERVICE")" == airline &&
+     "$(systemctl show --property=Group --value "$SERVICE")" == airline ]] ||
+     guard_fail 'Unexpected business service identity.'
+  [[ "$(systemctl show --property=WorkingDirectory --value "$SERVICE")" == "$APP_ROOT/app/current" ]] ||
+     guard_fail 'Unexpected business working directory.'
+  [[ "$(systemctl show --property=EnvironmentFiles --value "$SERVICE")" == "$ENV_FILE (ignore_errors=no)" ]] ||
+     guard_fail 'Expected exactly one trusted service environment file.'
+  parent="$APP_ROOT/runtime"
+  # Validate the exact literal assignments, never source or print values here.
+  node - "$ENV_FILE" "$parent" <<'NODE' || guard_fail 'Runtime environment paths are missing, ambiguous or unsafe.'
+const fs=require('node:fs'), path=require('node:path'), {parseEnv}=require('node:util');
+try {
+ const file=process.argv[2], parent=process.argv[3], raw=fs.readFileSync(file,'utf8'), env=parseEnv(raw);
+ if(!path.isAbsolute(parent)||path.normalize(parent)!==parent||fs.realpathSync(parent)!==parent)throw Error();
+ for(const [key,expected] of [['DB_PATH',parent+'/data/muc.sqlite'],['UPLOAD_DIR',parent+'/uploads']]){
+  const candidates=raw.split(/\r?\n/).filter(line=>new RegExp('^\\s*(?:export\\s+)?'+key+'\\s*=').test(line));
+  if(candidates.length!==1||candidates[0]!==key+'='+expected||env[key]!==expected)throw Error();
+ }
+ const pgLines=raw.split(/\r?\n/).filter(line=>/^\s*(?:export\s+)?DATABASE_URL\s*=/.test(line));
+ if(pgLines.length!==1 || !/^DATABASE_URL=/.test(pgLines[0]) || env.ATTENDANCE_ENV_FILE)throw Error();
+ const db=new URL(env.DATABASE_URL);
+ if(!['postgres:','postgresql:'].includes(db.protocol)||!db.hostname||!db.username||db.pathname.length<2||db.hash)throw Error();
+ // The SQLite default must never be silently activated under a PostgreSQL deployment.
+ try{fs.lstatSync(parent+'/data/muc.sqlite');throw Error('sentinel exists');}catch(e){if(e.code!=='ENOENT')throw e;}
+}catch{process.exitCode=1;}
+NODE
+  [[ -d "$parent" && ! -L "$parent" ]] || guard_fail 'Trusted runtime parent missing or symbolic.'
+  read -r owner group mode < <(stat -c '%u %g %a' "$parent" 2>/dev/null || stat -f '%u %g %Lp' "$parent")
+  [[ "$owner" == "$deploy_uid" && "$group" == "$app_gid" && "$mode" == 750 ]] ||
+    guard_fail 'Runtime parent must be deployment-owned, airline group and 0750.'
+  runuser -u airline -- test -x "$parent" && ! runuser -u airline -- test -w "$parent" ||
+    guard_fail 'Business account must traverse but not replace the runtime parent.'
+  for dir in "$parent/data" "$parent/uploads"; do
+    [[ -d "$dir" && ! -L "$dir" ]] || guard_fail 'Business runtime directory missing or symbolic.'
+    read -r owner group mode < <(stat -c '%u %g %a' "$dir" 2>/dev/null || stat -f '%u %g %Lp' "$dir")
+    [[ "$owner" == "$app_uid" && "$group" == "$app_gid" && "$mode" == 750 ]] ||
+      guard_fail 'Business runtime directory must be airline-owned and 0750.'
+    runuser -u airline -- test -w "$dir" && runuser -u airline -- test -x "$dir" ||
+      guard_fail 'Business account cannot access a runtime directory.'
+  done
+}
+
 verify_runtime_paths(){
   secure_metadata "$APP_ROOT/releases" 755
   secure_metadata "$APP_ROOT/app" 755

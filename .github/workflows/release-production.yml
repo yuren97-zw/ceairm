@@ -69,7 +69,7 @@ jobs:
         env:
           RELEASE_SHA: ${{ inputs.commit_sha }}
         run: bash deploy/tencent/build-release.sh "production-$RELEASE_SHA" /tmp/airline-operations-center.tar.gz
-      - name: Verify this exact final artifact before publication
+      - name: Verify this exact read-only final artifact with external storage before publication
         run: node scripts/check-integration-package.mjs /tmp/airline-operations-center.tar.gz '${{ inputs.commit_sha }}' --check
         env:
           ATTENDANCE_TEST_DATABASE: 'true'

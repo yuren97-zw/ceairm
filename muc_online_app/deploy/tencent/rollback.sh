@@ -17,6 +17,7 @@ read -r helper_owner helper_mode < <(stat -c '%u %a' "$helper" 2>/dev/null || st
 source "$helper"
 guard_lock
 verify_runtime_paths
+verify_business_storage_paths
 check_receipt
 TARGET="$APP_ROOT/releases/$VERSION"
 secure_release_tree "$TARGET"

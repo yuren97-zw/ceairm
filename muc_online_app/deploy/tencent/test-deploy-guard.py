@@ -18,6 +18,28 @@ def scenario(case):
   (p/'boot-id').write_text('synthetic-boot-id\n')
   script('bin/mv','if [[ "$1" == -T && "$(uname)" == Darwin ]]; then shift; fi; exec /bin/mv "$@"')
   (p/'shared/.env').write_text('touch '+str(p/'unsafe-env-executed')+'\n'); (g/'runtime.env').write_text('DATABASE_URL=postgresql://qa:dummy@127.0.0.1/synthetic\n'); (g/'runtime.env').chmod(0o600); (p/'scripts/deploy-guard.sh').chmod(0o750)
+  # Synthetic runtime layout. UID/GID checks and service identity are simulated by fixture-only wrappers.
+  for d in ("runtime","runtime/data","runtime/uploads"):
+   (p/d).mkdir(mode=0o750)
+   (p/d).chmod(0o750)
+  envfile=g/'runtime.env'
+  envfile.write_text(envfile.read_text()+f"DB_PATH={p}/runtime/data/muc.sqlite\nUPLOAD_DIR={p}/runtime/uploads\n")
+  if case=="missing-path": envfile.write_text(envfile.read_text().split("DB_PATH=")[0])
+  if case=="relative-path": envfile.write_text(envfile.read_text().replace(str(p)+"/runtime/uploads","runtime/uploads"))
+  if case=="traversal-path": envfile.write_text(envfile.read_text().replace(str(p)+"/runtime/uploads",str(p)+"/runtime/data/../uploads"))
+  if case=="duplicate-path": envfile.write_text(envfile.read_text()+f"export DB_PATH={p}/runtime/data/muc.sqlite\n")
+  if case=="pg-missing": envfile.write_text("\n".join(x for x in envfile.read_text().splitlines() if not x.startswith("DATABASE_URL="))+"\n")
+  if case=="attendance-overlay": envfile.write_text(envfile.read_text()+"ATTENDANCE_ENV_FILE=/synthetic/overlay\n")
+  if case=="sqlite-sentinel": (p/'runtime/data/muc.sqlite').touch()
+  if case=="parent-symlink":
+   (p/'runtime').rename(p/'other-runtime'); (p/'runtime').symlink_to(p/'other-runtime')
+  if case=="child-symlink":
+   (p/'runtime/uploads').rmdir(); (p/'runtime/uploads').symlink_to(p/'runtime/data')
+  if case=="bad-parent-mode": (p/'runtime').chmod(0o770)
+  if case=="bad-child-mode": (p/'runtime/uploads').chmod(0o777)
+  if case=="missing-child": (p/'runtime/uploads').rmdir()
+  script("bin/id", 'if [[ "$*" == "-u airline" ]]; then echo 99999; elif [[ "$*" == "-g airline" ]]; then echo 99998; else exec /usr/bin/id "$@"; fi')
+  script("bin/runuser", '[[ "$1 $2 $3 $4 $5" == "-u airline -- test -w" || "$1 $2 $3 $4 $5" == "-u airline -- test -x" ]] || exit 91; if [[ "$5" == -w && "$6" == "$APP_ROOT/runtime" ]]; then [[ "$CASE" == parent-writable ]]; elif [[ "$CASE" == child-unwritable && "$5" == -w && "$6" == "$APP_ROOT/runtime/uploads" ]]; then exit 1; else test -d "$6"; fi')
   (p/'mark').write_text('db:1:old\n')
   (p/'payload/.release-version').write_text(v+'\n')
   if case!='no-previous':
@@ -32,12 +54,12 @@ def scenario(case):
   if case!='no-receipt':receipt(v,'deploy','db:1:bad' if case=='wrong-db' else 'db:1:old','db:1:bad' if case=='bad-after' else 'db:1:new')
   script('bin/psql','[[ "$PGDATABASE" == synthetic && "$*" != *synthetic* && -z "${DATABASE_URL:-}" ]]; if [[ "$*" == *"select version from schema_migrations;"* ]]; then echo 001_base.sql; if grep -q :new "$APP_ROOT/mark";then echo 002_new.sql;fi; else cat "$APP_ROOT/mark";fi')
   script('bin/chown','exit 0')
-  script('bin/stat','case "$CASE:${!#}" in legacy-layout:*/scripts|legacy-release-paths:*/app|legacy-release-paths:*/releases) echo "987654 750";; *) if [[ "$(uname)" == Darwin && "$1" == -c ]]; then shift; format="$1"; shift; format="${format//%a/%Lp}"; exec /usr/bin/stat -f "$format" "$@"; fi; exec /usr/bin/stat "$@";; esac')
+  script('bin/stat','if [[ "$*" == *"%u %g %a"* || "$*" == *"%u %g %Lp"* ]]; then target="${!#}"; mode="$(/usr/bin/stat -c %a "$target" 2>/dev/null || /usr/bin/stat -f %Lp "$target")"; if [[ "$target" == "$APP_ROOT/runtime" ]]; then owner="$(/usr/bin/id -u)"; [[ "$CASE" != bad-parent-owner ]] || owner=99999; else owner=99999; [[ "$CASE" != bad-child-owner ]] || owner="$(/usr/bin/id -u)"; fi; echo "$owner 99998 $mode"; exit 0; fi; case "$CASE:${!#}" in legacy-layout:*/scripts|legacy-release-paths:*/app|legacy-release-paths:*/releases) echo "987654 750";; *) if [[ "$(uname)" == Darwin && "$1" == -c ]]; then shift; format="$1"; shift; format="${format//%a/%Lp}"; exec /usr/bin/stat -f "$format" "$@"; fi; exec /usr/bin/stat "$@";; esac')
 
   script('bin/flock','python3 -c "import fcntl; fcntl.flock(8, fcntl.LOCK_EX|fcntl.LOCK_NB)"')
   script('bin/sed','if [[ "$(uname)" == Darwin && "$1" == -i ]]; then shift; exec /usr/bin/sed -i "" "$@"; fi; exec /usr/bin/sed "$@"')
   script('bin/curl','echo network >> "$APP_ROOT/events"; exit 99')
-  script('bin/systemctl','echo "$*" >> "$APP_ROOT/events"; case "$1" in stop) rm -f "$APP_ROOT/running";; start) [[ "$CASE" != start ]] || exit 2; touch "$APP_ROOT/running";; show) if test -e "$APP_ROOT/running"; then echo active; else echo inactive; fi;; esac')
+  script('bin/systemctl','if [[ "$1" == show ]]; then case "$2" in --property=User) [[ "$CASE" != wrong-user ]] && echo airline || echo root; exit 0;; --property=Group) echo airline; exit 0;; --property=WorkingDirectory) echo "$APP_ROOT/app/current"; exit 0;; --property=EnvironmentFiles) echo "$APP_ROOT/deploy-guard/runtime.env (ignore_errors=no)"; [[ "$CASE" != extra-env ]] || echo "/synthetic/extra (ignore_errors=no)"; exit 0;; esac; fi; echo "$*" >> "$APP_ROOT/events"; case "$1" in stop) rm -f "$APP_ROOT/running";; start) [[ "$CASE" != start ]] || exit 2; touch "$APP_ROOT/running";; show) if test -e "$APP_ROOT/running"; then echo active; else echo inactive; fi;; esac')
   script('scripts/backup.sh','[[ "$CASE" != backup ]] || exit 4; cd "$APP_ROOT"; echo evidence > data.dump; sha256sum "$APP_ROOT/data.dump" > data.dump.sha256; echo "$APP_ROOT/data.dump"')
   script('scripts/migrate.sh','echo migrate >> "$APP_ROOT/events"; printf "db:1:new\\n" > "$APP_ROOT/mark"; [[ "$CASE" != migration ]]')
   script('scripts/health-check.sh','[[ "$CASE" != health ]]')
@@ -57,7 +79,11 @@ def scenario(case):
     x=execute('deploy.sh',archive,v)
   else:x=execute('deploy.sh',archive,v)
   events=lambda:(p/'events').read_text() if (p/'events').exists() else ''
-  if case in ('no-receipt','wrong-db','existing','concurrent','bad-checksum','unsafe-receipt','unsafe-guard','legacy-layout','legacy-release-paths'):
+  if case in ('missing-path', 'relative-path', 'traversal-path', 'duplicate-path', 'pg-missing', 'attendance-overlay', 'sqlite-sentinel', 'parent-symlink', 'child-symlink', 'bad-parent-mode', 'bad-child-mode', 'missing-child', 'bad-parent-owner', 'bad-child-owner', 'parent-writable', 'child-unwritable', 'wrong-user', 'extra-env'):
+   assert x.returncode and not events() and not (g/'HOLD').exists(),(case,x.stderr)
+   assert (g/f'{v}.deploy.approved').exists(),case
+   y=execute('rollback.sh',old);assert y.returncode and not events() and not (g/'HOLD').exists(),(case,y.stderr)
+  elif case in ('no-receipt','wrong-db','existing','concurrent','bad-checksum','unsafe-receipt','unsafe-guard','legacy-layout','legacy-release-paths'):
    assert x.returncode and not events() and not (g/'HOLD').exists(),x.stderr
   elif case in ('success','no-previous','rollback'):
    assert x.returncode==0 and 'health-ok' in (g/'HOLD').read_text(),x.stderr
@@ -83,7 +109,7 @@ def scenario(case):
   assert not (p/'permit/start.once').exists()
   if 'start ' in events(): assert 0 <= events().find('reset-failed ') < events().find('start ')
   print('PASS',case)
-for c in ('no-receipt','wrong-db','existing','concurrent','bad-checksum','unsafe-receipt','unsafe-guard','legacy-layout','legacy-release-paths','backup','migration','bad-after','start','health','outside-link','success','no-previous','rollback'):scenario(c)
+for c in ('missing-path', 'relative-path', 'traversal-path', 'duplicate-path', 'pg-missing', 'attendance-overlay', 'sqlite-sentinel', 'parent-symlink', 'child-symlink', 'bad-parent-mode', 'bad-child-mode', 'missing-child', 'bad-parent-owner', 'bad-child-owner', 'parent-writable', 'child-unwritable', 'wrong-user', 'extra-env','no-receipt','wrong-db','existing','concurrent','bad-checksum','unsafe-receipt','unsafe-guard','legacy-layout','legacy-release-paths','backup','migration','bad-after','start','health','outside-link','success','no-previous','rollback'):scenario(c)
 
 def installer(case):
  with tempfile.TemporaryDirectory() as t:
