@@ -33,6 +33,8 @@
     .maintenance-picker-card.active{border-color:#6AAFC0;background:#EDF7F9;box-shadow:inset 3px 0 #0F6B7D}
     .maintenance-picker-card.locked{background:#F1F5F9}
     .maintenance-picker-main{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-rows:22px 26px;align-items:center;width:100%;padding:2px 47px 2px 7px;border:0;background:transparent;color:inherit;text-align:left;cursor:pointer}
+    .maintenance-picker-card:has(>div.maintenance-picker-main){grid-column:1/-1}
+    div.maintenance-picker-main{padding-right:7px;cursor:default}
     .maintenance-picker-main strong{font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
     .maintenance-picker-main small{font-size:10px;white-space:nowrap}
     .maintenance-picker-main em{display:flex;min-width:0;grid-column:1 / -1;padding-right:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;font-style:normal;color:#075E70}
@@ -2223,6 +2225,31 @@
     .personal-month-progress b{color:#0F6B7D;font-size:16px}
     .personal-month-progress button:disabled{cursor:default;opacity:.65}
     .personal-month-progress button:enabled:hover{background:#F7FAFB}
+    .maintenance-chart-card.personal-test-run{gap:0;padding:9px 13px 0;scroll-margin-bottom:var(--app-bottom-reserve,68px)}
+    .personal-test-run-heading{display:flex;align-items:center;justify-content:space-between;gap:6px}
+    .personal-test-run-heading h3{margin:0;color:var(--metric-ink);font-size:15px;font-weight:750}
+    .personal-test-run-heading input{min-width:0;width:142px;max-width:54%;min-height:34px;margin:0;padding:4px 7px;border:1px solid #DCE4EB;border-radius:6px;background:#F6F8FB;color:#47617A;font:inherit;font-size:13px;font-weight:600;cursor:pointer}
+    .personal-test-run-metrics{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:8px 0 10px}
+    .personal-test-run-metrics button{display:grid;justify-items:start;gap:3px;min-height:62px;padding:6px 10px;border:0;border-radius:6px;background:transparent;color:#5B6E81;font:inherit;font-size:12px;cursor:pointer;touch-action:manipulation}
+    .personal-test-run-metrics button:focus-visible{outline:2px solid var(--brand)}
+    .personal-test-run-metrics strong{display:flex;align-items:baseline;font-size:24px;font-weight:800;line-height:1.15;color:#087366}
+    .personal-test-run-metrics small{margin-left:5px;color:#657687;font-size:13px;font-weight:600}
+    .personal-test-run-metrics [data-test-run-status="PENDING"] strong{color:#9A6700}
+    .personal-test-run-metrics [aria-expanded="true"]{background:#EFF8F6}
+    .personal-test-run-metrics [data-test-run-status="PENDING"][aria-expanded="true"]{background:#FFF8E9}
+    .personal-test-run-metrics strong::after{content:"";align-self:center;width:6px;height:6px;margin:0 0 3px 9px;border:solid currentColor;border-width:0 1.6px 1.6px 0;transform:rotate(45deg)}
+    .personal-test-run-metrics [aria-expanded="true"] strong::after{transform:rotate(225deg);margin-top:6px}
+    .personal-test-run details{border-top:1px solid #E5EBF1}
+    .personal-test-run summary{display:flex;align-items:center;gap:6px;min-height:41px;font-size:11px;color:#65798E;cursor:pointer;list-style:none}
+    .personal-test-run summary::-webkit-details-marker{display:none}
+    .personal-test-run summary span{width:14px;height:14px;border:1px solid #8A9BAB;border-radius:50%;text-align:center;font:600 10px/12px Georgia,serif}
+    .personal-test-run details p{margin:0 0 10px;padding:9px;border-radius:5px;background:#F5F8FA;font-size:12px;line-height:1.7;color:#52657A}
+    #personalTestRunList article{display:flex;justify-content:space-between;align-items:center;gap:8px;border-top:1px solid #EBEFF3;padding:10px 0;color:var(--metric-ink);font-weight:600;font-size:13px;overflow-wrap:anywhere}
+    #personalTestRunList small{display:block;font-size:11px;color:#65798E;font-weight:400;margin-top:3px}
+    #personalTestRunList article>div+div{text-align:right;white-space:nowrap}
+    #personalTestRunList article>div+div small{color:#087366}
+    #personalTestRunList[data-status="PENDING"] article>div+div small{color:#9A6700}
+    @media(pointer:coarse){.personal-test-run-heading input{font-size:16px;min-height:38px;width:155px}}
     .maintenance-detail-work-items .personal-progress-item>div{flex-direction:column;align-items:start;overflow-wrap:anywhere}
     .maintenance-detail-work-items .personal-progress-item>div:last-child{align-items:end;max-width:40vw}
     .personal-progress-item b{white-space:normal}
@@ -2456,7 +2483,7 @@
   <script src="config.js"></script>
   <script src="flight-sync-status.js?v=20261214-1"></script>
   <script src="import-workspace.js?v=20260904-2"></script>
-  <script src="app.js?v=20261222-category-closure-p3"></script>
+  <script src="app.js?v=personal-test-run-v1"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

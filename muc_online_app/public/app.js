@@ -2327,6 +2327,7 @@ const homeDataService = {
 
 let homeTaskSequence=0,homeRefreshTimer=null;
 function resetHomeAttendanceSession(){
+ resetPerformanceInbox();
  stopActionTaskRealtime();
  homeDataService.maintenanceSeq++;homeDataService.maintenanceUser='';homeDataService.maintenanceLoadingUser='';homeDataService.maintenanceAt=0;homeDataService.maintenanceVersion=0;homeDataService.maintenanceReloadPending=false;
  state.homeMaintenanceFlights=[];state.homeMaintenanceGroups=[];state.homeMaintenanceNextCursor='';state.homeMaintenanceState='';state.homeMaintenanceError='';
@@ -2350,22 +2351,56 @@ async function loadHomeActionTasks(){
  if(!isLoggedIn()){button.hidden=true;return true;}
  try{const value=await apiRequest('/action-tasks/count');if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=value.count===0;button.textContent=`待处理 ${value.count} ›`;return true;}catch(error){if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=true;if(error.status===401){stopActionTaskRealtime();await handleAuthExpired(error.message);}return false;}
 }
-let performanceInboxSeq=0;
-async function refreshPerformanceInbox(){
+let performanceInboxSeq=0, performanceInboxAccount=null, performanceRetry=null;
+const performanceLabel='绩效管理 · 工时账期';
+function resetPerformanceInbox(){
+  ++performanceInboxSeq;
+  clearTimeout(performanceRetry);
+  performanceInboxAccount=null;
+  const button=document.querySelector('#homePerformance');
+  if(button){
+    button.hidden=true;
+    button.onclick=null;
+    button.textContent=performanceLabel;
+  }
+}
+async function performanceHomeRequest(path){
+  const controller=new AbortController();
+  const timeout=setTimeout(()=>controller.abort(),10000);
+  try{return await apiRequest(path,{signal:controller.signal});}
+  finally{clearTimeout(timeout);}
+}
+async function refreshPerformanceInbox(retry=0){
   const button=document.querySelector('#homePerformance');
   if(!button)return;
-  const account=state.user?.id,seq=++performanceInboxSeq;
-  button.hidden=true;
-  if(!account||!hasRbac('maintenance.hours.period.view'))return;
+  const account=state.user?.id;
+  const allowed=()=>account && account===state.user?.id && hasRbac('maintenance.hours.period.view');
+  if(!allowed())return resetPerformanceInbox();
+  if(performanceInboxAccount!==account)resetPerformanceInbox();
+  clearTimeout(performanceRetry);
+  const seq=++performanceInboxSeq;
+  const current=()=>seq===performanceInboxSeq && allowed();
   try{
-    const caps=await apiRequest('/maintenance/hour-period-capabilities');
-    if(!caps.performance)return;
-    const result=await apiRequest('/maintenance/performance/inbox');
-    if(account!==state.user?.id||seq!==performanceInboxSeq)return;
-    button.textContent='绩效管理 · 工时账期'+(result.notices.length?'　'+result.notices.length+' 条未读':'')+' ›';
+    const caps=await performanceHomeRequest('/maintenance/hour-period-capabilities');
+    if(!current())return;
+    if(caps.performance!==true)return resetPerformanceInbox();
+    performanceInboxAccount=account;
     button.onclick=async()=>{state.maintenanceTab='periods';await showPage('maintenancePage');renderMaintenance();};
+    if(button.hidden)button.textContent=performanceLabel+' ›';
     button.hidden=false;
-  }catch{}
+    const result=await performanceHomeRequest('/maintenance/performance/inbox');
+    if(!current())return;
+    const count=result.notices.length;
+    button.textContent=performanceLabel+(count?'　'+count+' 条未读':'')+' ›';
+  }catch(error){
+    if(!current())return;
+    if([401,403,404].includes(error.status))return resetPerformanceInbox();
+    // Keep the authorized link on transient failures, without a stale unread count.
+    if(!button.hidden)button.textContent=performanceLabel+' ›';
+    if(retry<2)performanceRetry=setTimeout(()=>{
+      if(current()&&!document.hidden&&document.querySelector('#homePage.active'))void refreshPerformanceInbox(retry+1);
+    },retry===0?2000:5000);
+  }
 }
 function renderHome() {
   void refreshPerformanceInbox();
@@ -4865,9 +4900,9 @@ function renderMaintenanceData() {
       ${personalWeightCard("nonroutine", personal)}
       ${personalTeamRankingCard(personal.teamRanking)}
     </section>
-    ${testRunReportPanel()}
     ${monthlyProgressHtml(personal)}
     <section class="maintenance-chart-card maintenance-insights-card">${chartTabs}${chartBody}</section>
+    ${testRunReportPanel()}
   </section>`;
 }
 
@@ -5011,7 +5046,42 @@ function testRunReportState(which){
  const initial={session,month,nonce:0,data:null,loading:false,error:'',notice:''};
  testRunReportStates.set(which,initial);return initial;
 }
+function loadPersonalTestRuns() {
+  const saved = testRunReportState("own");
+  const month = state.maintenanceMonth || saved.month;
+  if (saved.dashboardMonth === month && saved.stats === state.maintenancePersonalStats) return;
+  if (saved.dashboardMonth !== month) saved.month = month;
+  saved.dashboardMonth = month;
+  saved.stats = state.maintenancePersonalStats;
+  return fetchTestRunReport("own", saved.month);
+}
+
+function personalTestRunDataHtml(saved) {
+  if (saved.error) return `<p class="status-line">${escapeHtml(saved.error)} <button type="button" class="btn secondary" data-test-run-load>重试</button></p>`;
+  if (!saved.data) return '<p class="status-line">查询中…</p>';
+  const { confirmedSorties, pendingSorties, rows } = saved.data;
+  const metric = (status, label, count) => `
+    <button type="button" data-test-run-status="${status}" aria-expanded="${saved.expanded === status}" aria-controls="personalTestRunList">
+      ${label}<strong>${Number(count)}<small>架次</small></strong>
+    </button>`;
+  const selected = saved.expanded;
+  const label = selected === "CONFIRMED" ? "已确认" : "待确认";
+  const details = selected ? rows.filter(row => row.status === selected).map(row => `
+    <article>
+      <div>${escapeHtml(row.title)}<small>${escapeHtml(row.date.slice(5))} · ${escapeHtml(row.aircraftNo || "—")}</small></div>
+      <div>${Number(row.sorties)} 架次<small>${label}</small></div>
+    </article>`).join("") : "";
+  return `<div class="personal-test-run-metrics">
+      ${metric("CONFIRMED", "已确认", confirmedSorties)}
+      ${metric("PENDING", "待确认", pendingSorties)}
+    </div>
+    <div id="personalTestRunList" data-status="${selected || ""}" ${selected ? "" : "hidden"}>
+      ${selected ? details || `<p class="status-line">当月暂无${label}的试车记录</p>` : ""}
+    </div>`;
+}
+
 function testRunReportDataHtml(which,target){
+ if(which==='own')return personalTestRunDataHtml(target);
  if(target.loading)return '<p>查询中…</p>';
  if(target.error)return `<p role="status">${escapeHtml(target.error)}</p>`;
  const data=target.data;
@@ -5021,6 +5091,17 @@ function testRunReportDataHtml(which,target){
 function testRunReportPanel(manage=false){
  const which=manage?'manage':'own';
  const saved=testRunReportState(which);
+ if (!manage) return `<section class="maintenance-chart-card personal-test-run" data-test-run-panel="own">
+    <div class="personal-test-run-heading">
+      <h3>个人试车架次</h3>
+      <input type="month" aria-label="试车统计月份" data-test-run-month value="${escapeHtml(saved.month)}">
+    </div>
+    <div data-test-run-output aria-live="polite">${personalTestRunDataHtml(saved)}</div>
+    <details>
+      <summary>按实际作业日期统计<span aria-hidden="true">i</span></summary>
+      <p>正式架次只统计已确认的试车记录。试车架次单独统计，不计入放行架次、工时或 V3 工时账。</p>
+    </details>
+  </section>`;
  return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(saved.month)}"></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite">${testRunReportDataHtml(which,saved)}</div></section>`;
 }
 function testRunReportParams(which,month){
@@ -5061,8 +5142,21 @@ document.addEventListener('change',event=>{
  const panel=input.closest('[data-test-run-panel]');if(!panel)return;
  const which=panel.dataset.testRunPanel,saved=testRunReportState(which);
  if(saved.month===input.value)return;
+ if(which==='own')return fetchTestRunReport(which,input.value);
  saved.month=input.value;saved.nonce++;saved.loading=false;saved.data=null;saved.error='';saved.notice='';
  paintTestRunReport(which,saved);
+});
+document.addEventListener("click", event => {
+  const button = event.target.closest?.("[data-test-run-status]");
+  if (!button) return;
+  const panel = button.closest('[data-test-run-panel="own"]');
+  const saved = testRunReportState("own");
+  if (!panel || !saved.data) return;
+  const status = button.dataset.testRunStatus;
+  saved.expanded = saved.expanded === status ? null : status;
+  paintTestRunReport("own", saved);
+  panel.querySelector(`[data-test-run-status="${status}"]`)?.focus({ preventScroll: true });
+  if (saved.expanded) panel.scrollIntoView({ block: "nearest" });
 });
 async function openTestRunCorrection(panel,id){
  const target=panel.querySelector('[data-test-run-correction]');
@@ -5558,6 +5652,7 @@ function renderMaintenance() {
   const unifiedUi = ["hours","reviews","periods","corrections","standards"].includes(state.maintenanceTab);
   const html = `<div class="maintenance-tabs"${unifiedUi?" data-maint-ui-tabs":""}>${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
   if (state.maintenanceTab !== "dispatch" || !updateDispatchResults(panel, html)) panel.innerHTML = html;
+  if (state.maintenanceTab === "data" && panel.querySelector('[data-test-run-panel="own"]')) loadPersonalTestRuns();
   state.maintenanceRuleHistoryController?.destroy();state.maintenanceRuleHistoryController=null;
   if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}
   if(state.maintenanceTab==='workflows'){
@@ -5629,7 +5724,7 @@ function renderMaintenance() {
     const library=state.maintenanceLibraryEnabled;
     if(library){
       const root=document.createElement('div');host.append(root);
-      import('./nonroutine-library.mjs?v=20261222-category-closure-p3').then(m=>{
+      import('./nonroutine-library.mjs?v=equal-main-v1').then(m=>{
         if(current())children.push(m.mountLibrary({root,api:apiRequest,escapeHtml}));
       }).catch(err=>root.textContent=err.message);
     }
@@ -5639,7 +5734,7 @@ function renderMaintenance() {
         const panel=document.createElement('details');panel.className='mw-panel mw-library-tools';panel.innerHTML=state.maintenanceStandardManagementEnabled?'<summary>新增标准、批量导入及历史管理</summary>':'<summary>已审定标准批量导入</summary>';panel.append(root);host.append(panel);
       }else host.append(root);
       const manage=state.maintenanceStandardManagementEnabled;
-      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=20261222-category-closure-p3'):import('./maintenance-approved-standard-workbench.mjs?v=20261222-category-closure-p3');
+      const load=manage?import('./maintenance-standard-management-workbench.mjs?v=equal-main-v1'):import('./maintenance-approved-standard-workbench.mjs?v=equal-main-v1');
       load.then(m=>{if(current())children.push((manage?m.createStandardManagementWorkbench:m.createApprovedStandardWorkbench)({
         root,api:apiRequest,escapeHtml,onReview:openStandardReview,unifiedReview:state.maintenanceUnifiedReview,aircraftEnabled:state.maintenanceStandardAircraftEnabled,
         importEnabled:state.maintenanceStandardImportEnabled,approvedImportEnabled:state.maintenanceApprovedImportEnabled,storageKey:`muc_standard_import_${accountId}`
@@ -8045,7 +8140,6 @@ function maintenanceSubtaskFormHtml(flight, subtask = {}, locked = false) {
       <div class="status-line">继承维修机会：${escapeHtml(flight.date || "-")} · ${escapeHtml(maintenanceDisplayFlightNo(flight) || "-")} · ${escapeHtml(flight.aircraftNo || "-")}</div>
       <input id="maintSubPriority" type="hidden" value="${escapeHtml(subtask.priority || "普通")}">
       <input id="maintSubStatus" type="hidden" value="${escapeHtml(subtask.status || "未派工")}">
-      ${category==="拖机"?`<label>分配工种<input id="maintSubAllocationRole" readonly value="${escapeHtml(subtask.allocationRole||subtask.selectionStandard?.allocationRole||subtask.hourAssessment?.allocationRole||"主做")}"></label>`:""}
       <label>工作类别<select id="maintSubCategory" ${locked?"disabled":""}>${optionList(locked?[category||""]:maintenanceLegacyCategories(subtask.category), category)}</select></label>
       <label>ATA章节<input id="maintSubChapter" ${locked?"readonly":""} value="${escapeHtml(locked ? (subtask.cardNo || "") : defaultChapter)}"></label>
       <label>工作标题<input id="maintSubTitle" ${locked?"readonly":""} value="${escapeHtml(subtask.title || "")}" required></label>
@@ -8143,7 +8237,7 @@ async function openMaintenanceSubtaskDialog(flight, subtask = {}, opener = globa
           openingPicker=true;
           reviewed.disabled=unlisted.disabled=true;
           try {
-            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+            const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=equal-main-v1');
             if(!isCurrent())return;
             await openExecutionStandardPicker({
               parent:dialog,api:apiRequest,flightId:flight.id,original:{},escapeHtml,entryPoint:'dispatch',isCurrent,opener:trigger,startUnlisted,
@@ -8194,7 +8288,9 @@ async function openMaintenanceDispatchDialog(ownerType, ownerId, isCurrent = () 
   if (!flight || !item) return false;
   const people = normalizePeople(state.maintenancePeople || []);
   const opportunity = flight.workKind || flight.workType || "其他";
-  const availableRoles = maintenanceRolesForOwner(ownerType, opportunity, item.category || "");
+  const availableRoles = ownerType === "subtask"
+    ? maintenanceSubtaskRoles(item.category, item.allocationRole ?? item.selectionStandard?.allocationRole ?? item.hourAssessment?.allocationRole)
+    : maintenanceRolesForOwner(ownerType, opportunity, item.category || "");
   const lockedRoles = maintenanceLockedDispatchRoles(flight, ownerType);
   const selections = new Map(availableRoles.map(role => [role, new Set()]));
   const selectionOrder = new Map(availableRoles.map(role => [role, new Map()]));
@@ -8218,6 +8314,7 @@ async function openMaintenanceDispatchDialog(ownerType, ownerId, isCurrent = () 
   state.maintenanceDispatchDraft = {
     people,
     availableRoles,
+    singleMain: ownerType === "subtask" && item.category === "拖机" && availableRoles[0] === "主做",
     lockedRoles,
     persistedAssignments,
     incompatible,
@@ -8364,7 +8461,9 @@ function syncMaintenancePickerNames() {
 function maintenancePickerCard(draft, role, ids, peopleById, work = false, locked = false) {
   const active = maintenancePickerRoles(draft, work).includes(role);
   const names = ids.map(id => peopleById.get(id)?.name || id);
+  const singleMain = work ? maintenanceWorkActiveContext()?.category === "拖机" && role === "主做" : draft.singleMain;
   const attr = work ? "data-maint-work-role" : "data-maint-role-group";
+  if (singleMain) return `<div class="maintenance-picker-card active ${locked ? "locked" : ""}"><div class="maintenance-picker-main"><strong>工作人员</strong><small>${ids.length} 人</small><em data-maint-picker-names="${escapeHtml(JSON.stringify(names))}" title="${escapeHtml(names.join('、'))}"><span class="maintenance-picker-name-text">${escapeHtml(names[0] || "未分配")}</span><span class="maintenance-picker-name-count">${names.length > 1 ? `+${names.length - 1}` : ""}</span></em></div></div>`;
   return `<div class="maintenance-picker-card ${active ? "active" : ""} ${locked ? "locked" : ""}"><button type="button" class="maintenance-picker-main" ${attr}="${escapeHtml(role)}" aria-pressed="${active}" title="${escapeHtml(role + (locked ? '（已锁定）' : '') + '：' + names.join('、'))}"><strong>${escapeHtml(role)}</strong><small>${ids.length} 人</small><em data-maint-picker-names="${escapeHtml(JSON.stringify(names))}" title="${escapeHtml(names.join('、'))}"><span class="maintenance-picker-name-text">${escapeHtml(names[0] || "未分配")}</span><span class="maintenance-picker-name-count">${names.length > 1 ? `+${names.length - 1}` : ""}</span></em></button><button type="button" class="maintenance-picker-toggle" data-maint-picker-toggle="${escapeHtml(role)}" data-picker-work="${work}" aria-pressed="${active}" aria-label="${escapeHtml(active ? '从多选中移除' + role : '将' + role + '加入多选')}" ${active && maintenancePickerRoles(draft, work).length === 1 ? 'disabled' : ''}>${active ? '✓' : '＋'}</button></div>`;
 }
 
@@ -8610,7 +8709,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
     current.loadingStandard=true;
     const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===current;
     try{
-      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+      const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=equal-main-v1');
       if(!isCurrent())return;
       await openExecutionStandardPicker({parent,api:apiRequest,
         flightId:current.report.flight.id,original:{},escapeHtml,entryPoint:'execute',isCurrent,existingIds:current.contexts.filter(item=>item.category!=="试车").map(item=>item.standardSnapshot?.id).filter(Boolean),
@@ -8637,7 +8736,7 @@ async function openMaintenanceWorkStandardPicker({add=false}={}){
   if(!draft||draft.busy||!hasRbac('maintenance.standard.view')||!context?.temporary||!(context.manualManaged?draft.report.nonroutine.manualDraftSubmissionReady:context.sourceFingerprint&&draft.report.nonroutine.importedDraftSubmissionReady))return;
   draft.busy=true;draft.loadingStandard=true;draft.message='正在读取标准…';renderMaintenanceWorkReportDialog();
   const isCurrent=()=>parent.open&&state.maintenanceWorkReportDraft===draft;
-  try{const module=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+  try{const module=await import('./maintenance-standard-picker.mjs?v=equal-main-v1');
     if(!isCurrent())return;
     await module.openExecutionStandardPicker({parent,api:apiRequest,isCurrent,focusFallback:()=>parent.querySelector('[data-maint-work-standard]'),flightId:draft.report.flight.id,unlistedLabel:context.sourceFingerprint&&!context.manualManaged?'继续完善当前未收录草稿':undefined,original:{category:context.category,chapter:context.chapter,title:context.label,reportExplanation:context.reportExplanation},escapeHtml,
       async onSelect(selected){if(state.maintenanceWorkReportDraft!==draft||!draft.contexts.includes(context))throw new Error('原报工上下文已变化，请重新打开');
@@ -8698,7 +8797,7 @@ function maintenanceWorkReportRoleGroups() {
     const names = ids.map(id => peopleById.get(id)?.name).filter(Boolean);
     const submitted = draft.report.routine?.roleStatuses?.[role] === "已提报";
     const submittedClass = submitted ? `submitted ${role === "放行" ? "release" : "routine"}` : "";
-    if (maintenanceWorkUsesPicker(draft)) return maintenancePickerCard(draft, role, ids, peopleById, true, !maintenanceWorkRoleEditable(role));
+    if (maintenanceWorkUsesPicker(draft) || (context.category === "拖机" && role === "主做")) return maintenancePickerCard(draft, role, ids, peopleById, true, !maintenanceWorkRoleEditable(role));
     return `<button class="maintenance-work-role ${draft.activeRole === role ? "active" : ""} ${submittedClass}" type="button" data-maint-work-role="${escapeHtml(role)}"><span><strong>${escapeHtml(role)}</strong><small>${submitted ? "已提报" : `${ids.length} 人`}</small></span><em>${escapeHtml(names.slice(0, 3).join("、"))}${names.length > 3 ? ` +${names.length - 3}` : ""}</em></button>`;
   }).join("");
 }
@@ -8797,12 +8896,11 @@ function renderMaintenanceWorkReportDialog() {
   if (context?.ownerType === "subtask") {
     const chapterField = `<label class="maintenance-temp-chapter">${isCreateNonroutine ? "ATA章节" : "章节"}<input data-maint-temp-field="chapter" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.chapter || "")}" placeholder="${isCreateNonroutine ? "请输入ATA章节" : "填写章节"}"></label>`;
     const categoryField = `<label class="maintenance-temp-category">${isCreateNonroutine ? "工作类别" : "类别"}<select data-maint-temp-field="category" ${lockedStandard ? "disabled" : ""}>${context.sourceFingerprint || context.manualManaged ? '<option value="">请选择类别</option>' : ""}${optionList(availableCategories, lockedStandard || context.sourceFingerprint || context.manualManaged || context.hourAssessment ? context.category : subtaskCategories.includes(context.category) ? context.category : "其他")}</select></label>`;
-    const allocationField=context.category==="拖机"?`<label class="maintenance-temp-allocation">分配工种<input readonly value="${escapeHtml(context.allocationRole||"主做")}"></label>`:"";
     const hoursField = `<label class="maintenance-temp-hours">${isCreateNonroutine ? "提报工时（小时）" : "工时"}<input type="number" min="${lockedStandard ? "0" : "0.1"}" step="0.1" data-maint-temp-field="standardHours" ${lockedStandard || context.hourAssessment?.pending ? "readonly" : ""} value="${escapeHtml(context.standardHours ?? "")}" placeholder="${isCreateNonroutine ? "请输入提报工时" : "小时"}"></label>`;
     const titleField = `<label class="maintenance-temp-title">${isCreateNonroutine ? "工作标题" : "标题"}<input data-maint-temp-field="title" ${lockedStandard ? "readonly" : ""} value="${escapeHtml(context.label)}" placeholder="${isCreateNonroutine ? "请输入工作标题" : "填写标题"}"></label>`;
     temporaryFields = isCreateNonroutine
-      ? `<div class="maintenance-temporary-fields nr-report-fields">${categoryField}${allocationField}${chapterField}${titleField}${activeFeedback}${hoursField}</div>`
-      : `<div class="maintenance-temporary-fields">${chapterField}${categoryField}${allocationField}${hoursField}${titleField}</div>`;
+      ? `<div class="maintenance-temporary-fields nr-report-fields">${categoryField}${chapterField}${titleField}${activeFeedback}${hoursField}</div>`
+      : `<div class="maintenance-temporary-fields">${chapterField}${categoryField}${hoursField}${titleField}</div>`;
   }
   const lockedRelease = draft.reportType === "finalize" && draft.lockedRelease
     ? `<div class="maintenance-locked-release"><strong>放行（已锁定）</strong><span>${escapeHtml(draft.lockedRelease.userName || "-")} · ${escapeHtml(draft.lockedRelease.team || "未设置")}</span></div>`
@@ -8836,8 +8934,8 @@ function renderMaintenanceWorkReportDialog() {
     </form>`;
   if (maintenanceWorkUsesPicker(draft)) {
     maintenancePickerIndeterminate($("#maintenanceWorkReportPicker"), draft, true);
-    syncMaintenancePickerNames();
   }
+  if (maintenanceWorkUsesPicker(draft) || context?.category === "拖机") syncMaintenancePickerNames();
 }
 
 function maintenanceWorkReportEntries(context = maintenanceWorkActiveContext(), { includeRelease = false } = {}) {
@@ -10501,7 +10599,7 @@ document.addEventListener("click", async event => {
     if(draft.review.sourceSelectionRequired){
       const parent=$("#maintenanceReviewDialog");
       try{
-        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=20261222-category-closure-p3');
+        const {openExecutionStandardPicker}=await import('./maintenance-standard-picker.mjs?v=equal-main-v1');
         await openExecutionStandardPicker({parent,api:apiRequest,flightId:draft.review.flight.id,original:{},escapeHtml,
           entryPoint:'review',existingIds:draft.newSubtasks.filter(task=>task.category!=="试车").map(task=>task.standardId).filter(Boolean),opener,isCurrent:()=>parent.open&&state.maintenanceReviewDraft===draft,onRegistered:addTask});
       }catch(error){draft.message=error.message;renderMaintenanceReviewDialog();}

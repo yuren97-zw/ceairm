@@ -1,4 +1,4 @@
-import {assertActiveNonroutineCategory,normalizeNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
+import {assertActiveNonroutineCategory} from './public/maintenance-allocation-categories.mjs';
 import {standardPublicationApplicability} from './maintenance-standard-publication-authority.mjs';
 import {resolveStandardScope,describeAircraftScope} from './maintenance-nonroutine-aircraft.mjs';
 import {standardUsage} from './maintenance-standard-references.mjs';
@@ -59,6 +59,7 @@ export function importedStandardDefinition(raw,{aircraftEnabled=true,retainedSco
  const resolved=groups.length?resolveStandardScope({...aircraft,aircraftGroupIds:groups},aircraftConfig()):aircraft;
  const definition=normalizeMaintenanceStandardDefinition({category:raw.category,allocationRole:raw.allocationRole,chapter:raw.chapter,title:raw.title,workScope:raw.workScope,standardHours:raw.standardHours,...resolved},{allowUnspecifiedAircraft:!aircraftEnabled});
  if(!aircraftEnabled){delete definition.aircraftCodes;delete definition.genericAircraft;}
+ if(definition.allocationRole && definition.allocationRole!=='主做')throw fail('新增或修改工时平均分配标准统一使用主做');
  return definition;
 }
 function importTarget(raw){
@@ -82,9 +83,7 @@ export function createStandardImport({db,aircraftConfig,transaction,can,clock,ra
    const {standardId,version}=importTarget(raw);let target=null,retainedScope=null;
    if(standardId){const selected=facts.catalog.find(item=>item.standard_id===standardId&&Number(item.version)===version);if(!selected||selected.parent_status==='DISABLED'||selected.status!=='DRAFT'||selected.review_final_id||selected.admission_decision!=='PENDING'||selected.published_at||versionUnderReview(selected.id))throw fail('指定版本不是可编辑的未发布草稿；已发布标准须由终审权限发起新版本评议');const usage=standardUsage(facts.references,'byVersion',selected.id);if(!usage.available||usage.workItems>0)throw fail('指定草稿引用量未核实或已有工作引用，不能批量修改');target={standardId,versionId:selected.id,revision:Number(selected.parent_revision),version};retainedScope={aircraftCodes:JSON.parse(selected.aircraft_codes_json),genericAircraft:Number(selected.generic_aircraft)===1};}
    assertActiveNonroutineCategory(raw.category);
-   const previous=facts.catalog.find(item=>item.id===target?.versionId);
-   const input=previous?.category===normalizeNonroutineCategory(raw.category)&&previous.allocation_role&&!String(raw.allocationRole??'').trim()?{...raw,allocationRole:previous.allocation_role}:raw;
-   const definition=importedStandardDefinition(input,{aircraftEnabled,retainedScope,aircraftConfig});
+   const definition=importedStandardDefinition(raw,{aircraftEnabled,retainedScope,aircraftConfig});
    if(aircraftEnabled&&aircraftConfig){
     const applicability=standardPublicationApplicability(definition,aircraftConfig());
     if(!applicability.ready)throw fail(applicability.reason);

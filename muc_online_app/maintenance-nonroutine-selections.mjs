@@ -38,6 +38,7 @@ function definitionFrom(input,previousCategory) {
   }
   assertActiveNonroutineCategory(category,{previousCategory});
   try{Object.assign(definition,singleRoleFields(category,input.allocationRole));}catch(e){throw fail(e.message,400);}
+  if (!previousCategory && definition.allocationRole && definition.allocationRole !== '主做') throw fail('新增工时平均分配工作统一使用主做',400);
   return definition;
 }
 

@@ -46,3 +46,52 @@ test('old month, account and revoked access cannot reinsert a stale trial respon
  assert.doesNotMatch(h.context.testRunReportPanel(true),/>99</);
  h.context.clearTestRunReportStates();assert.equal(shown.output.innerHTML,'');
 });
+
+test('personal trial totals expand one status at a time and follow month changes',async()=>{
+ const h=setup(),panel=h.panel('own');
+ h.state.maintenanceMonth='2026-12';
+ h.state.maintenancePersonalStats={};
+ const view=app.slice(app.indexOf('function renderMaintenanceData()'),app.indexOf('function maintenanceReportFilterOptions()'));
+ assert.ok(view.indexOf('testRunReportPanel()')>view.indexOf('maintenance-insights-card'));
+ const markup=h.context.testRunReportPanel();
+ assert.match(markup,/个人试车架次/);
+ assert.doesNotMatch(markup,/data-test-run-load|查看明细/);
+ const first=h.context.loadPersonalTestRuns();
+ h.context.loadPersonalTestRuns();
+ assert.equal(h.queryCount(),1);
+ assert.match(h.pending[0].url,/scope=own&dateFrom=2026-12-01&dateTo=2026-12-31/);
+ h.pending[0].resolve({confirmedSorties:1.5,pendingSorties:1,rows:[
+  {date:'2026-12-05',status:'CONFIRMED',aircraftNo:'B-1111',title:'试车甲',sorties:1.5},
+  {date:'2026-12-08',status:'PENDING',aircraftNo:'B-2222',title:'试车乙',sorties:1}
+ ]});
+ await first;
+ assert.match(panel.output.innerHTML,/1\.5<small>架次/);
+ assert.doesNotMatch(panel.output.innerHTML,/B-1111|B-2222/);
+ panel.scrollIntoView=()=>{};
+ panel.input.focus=()=>{};
+ const click=status=>h.listeners.click({target:{closest:()=>({dataset:{testRunStatus:status},closest:()=>panel})}});
+ click('CONFIRMED');
+ assert.match(panel.output.innerHTML,/试车甲.*12-05 · B-1111/);
+ assert.doesNotMatch(panel.output.innerHTML,/试车乙/);
+ click('PENDING');
+ assert.match(panel.output.innerHTML,/试车乙/);
+ assert.doesNotMatch(panel.output.innerHTML,/试车甲/);
+ click('PENDING');
+ assert.doesNotMatch(panel.output.innerHTML,/试车甲|试车乙/);
+ assert.equal(h.queryCount(),1);
+ click('PENDING');
+ panel.input.value='2026-11';
+ const november=h.listeners.change({target:panel.input});
+ panel.input.value='2026-10';
+ const october=h.listeners.change({target:panel.input});
+ assert.match(h.pending[1].url,/dateTo=2026-11-30/);
+ h.pending[2].resolve(data(0));await october;
+ h.pending[1].resolve(data(20));await november;
+ assert.match(panel.output.innerHTML,/当月暂无待确认的试车记录/);
+ assert.doesNotMatch(panel.output.innerHTML,/试车乙|20<small>/);
+ h.state.maintenanceMonth='2027-02';
+ const february=h.context.loadPersonalTestRuns();
+ assert.match(h.pending[3].url,/dateTo=2027-02-28/);
+ h.pending[3].resolve(data(1));await february;
+ assert.equal(panel.input.value,'2027-02');
+});
