@@ -27,6 +27,7 @@ export function nonroutineImportText(raw) {
   if (item.category && !Object.hasOwn(NONROUTINE_CATEGORY_STRATEGIES, item.category)) throw invalid("非例行类别无效");
   if(item.category)assertActiveNonroutineCategory(item.category);
   try{Object.assign(item,singleRoleFields(item.category,raw.allocationRole??raw['分配工种']??raw['均分工种']));}catch(e){throw invalid(e.message);}
+  if(item.allocationRole && item.allocationRole!=='主做')throw invalid('新增工时平均分配工作统一使用主做');
   if (!item.title && !item.reportExplanation) throw invalid("请至少填写工作名称或工作文字");
   return item;
 }

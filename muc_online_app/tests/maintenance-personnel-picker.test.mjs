@@ -39,3 +39,20 @@ test('create-nonroutine uses the same picker, preserving existing report types',
  ctx.maintenancePickerChoose(d,'协助',true,true);ctx.maintenancePickerApply(d,'p',true);
  assert.equal(ctx.maintenancePickerPersonState(d,'p',true).full,true);
 });
+
+test('equal-share dispatch and work show people without role controls, keeping the main assignment',()=>{
+ const start=source.indexOf('function maintenancePickerCard(');
+ ctx.escapeHtml=String;
+ vm.runInContext(source.slice(start,source.indexOf('\n}',start)+2),ctx);
+ for(const work of [false,true]){
+  const d=draft(['主做']);d.singleMain=!work;
+  current={category:'拖机',key:'item',roles:['主做']};
+  const key=work?'item|主做':'主做';
+  d.selections.set(key,new Set()); d.selectionOrder.set(key,new Map());
+  ctx.maintenancePickerApply(d,'p',work);
+  assert.deepEqual([...d.selections.get(key)],['p']);
+  const html=ctx.maintenancePickerCard(d,'主做',['p'],new Map([['p',{name:'测试人员'}]]),work);
+  assert.match(html,/工作人员/);assert.match(html,/测试人员/);
+  assert.doesNotMatch(html,/<button|data-maint-picker-toggle/);
+ }
+});

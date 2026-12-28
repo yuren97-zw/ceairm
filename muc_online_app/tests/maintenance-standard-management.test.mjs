@@ -52,3 +52,13 @@ test('scope loss and audit failures leave no partial standard mutations',t=>{
   f.db.exec("create trigger fail_audit before insert on maintenance_standard_management_events begin select raise(abort,'audit failure'); end");assert.throws(()=>f.create(),/audit failure/);
   assert.equal(f.db.prepare('select count(*) n from maintenance_standards').get().n,0);assert.equal(f.db.prepare('select count(*) n from maintenance_standard_versions').get().n,0);
 });
+
+test('equal-share standard creation and editing use only the main role',t=>{
+  const f=fixture(t),value={...definition,category:'工时平均分配'};
+  assert.throws(()=>f.create({definition:{...value,allocationRole:'检验'}}),/统一使用主做/);
+  const created=f.create({definition:value});
+  assert.equal(created.versions[0].allocation_role,'主做');
+  const payload={clientId:'edit-equal',versionId:created.versions[0].id,revision:1,reason:'调整范围',definition:{...value,workScope:'新范围'}};
+  assert.throws(()=>f.service.update(created.standard.id,{...payload,definition:{...payload.definition,allocationRole:'辅助'}},f.admin),/统一使用主做/);
+  assert.equal(f.service.update(created.standard.id,payload,f.admin).versions[0].allocation_role,'主做');
+});

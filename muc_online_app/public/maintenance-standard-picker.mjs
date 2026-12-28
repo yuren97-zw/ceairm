@@ -1,4 +1,4 @@
-import {nonroutineCategoryLabel,ACTIVE_NONROUTINE_CATEGORIES,SINGLE_ROLE_CATEGORY,NONROUTINE_ROLES,isActiveNonroutineCategory} from './maintenance-allocation-categories.mjs';
+import {nonroutineCategoryLabel,ACTIVE_NONROUTINE_CATEGORIES,isActiveNonroutineCategory} from './maintenance-allocation-categories.mjs';
 const normalize=value=>String(value??'').normalize('NFKC').trim().replace(/\s+/g,' ').toUpperCase();
 
 // The project picker receives the full eligible catalog. Keep the original version objects for registration.
@@ -200,7 +200,6 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     <label>工作类别<select name="category" required><option value="">请选择工作类别</option>${categories.map(category=>`<option value="${escape(category)}">${escape(nonroutineCategoryLabel(category))}</option>`).join('')}</select></label>
     ${groups? `<label>适用机型组<select name="aircraftGroupId" required><option value="">请选择机型组</option>${groups.map(group=>`<option value="${escape(group.id)}">${escape(group.name)}</option>`).join('')}</select></label>
     <p data-group-advice role="status">${groups.length?(suggestedGroupId ? '维修机会识别组：'+escape(groups.find(group=>group.id===suggestedGroupId)?.name||'') : '当前维修机会未识别机型组。'):'没有可用机型组，请联系维护人员。'}</p>` : ''}
-    <label data-allocation-role hidden>分配工种<select name="allocationRole" disabled>${NONROUTINE_ROLES.map(role=>`<option value="${escape(role)}">${escape(role)}</option>`).join('')}</select><small>同一工作只允许一种工种，实际参加人员平均分配。</small></label>
     <label>ATA章节<input name="chapter" required maxlength="200" placeholder="请输入ATA章节"></label>
     <label>工作标题<input name="title" required maxlength="500" placeholder="请输入工作标题"></label>
     <label>工作描述<textarea name="workScope" required maxlength="4000" placeholder="描述本项工作的具体内容和范围，作为标准核对及工时评议依据。"></textarea></label>
@@ -222,9 +221,6 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     panel.querySelector('[data-group-advice]').textContent='维修机会识别组：'+suggested.name+
       (event.target.value && event.target.value!==suggested.id?'。所选组与机会识别组不同，请在评议时核对。':'');
   });
-  const category=panel.querySelector('[name="category"]'),role=panel.querySelector('[name="allocationRole"]');
-  const syncRole=()=>{const shown=category.value===SINGLE_ROLE_CATEGORY;role.disabled=!shown;role.closest('label').hidden=!shown;};
-  category.addEventListener('change',syncRole);syncRole();
   panel.querySelector('form').addEventListener('submit',async event=>{
     event.preventDefault();
     if(busy||!panel.open)return;
@@ -245,7 +241,7 @@ function openUnlistedRegistration({parent,categories,groups,suggestedGroupId,esc
     }finally{
       busy=false;
       panel.removeAttribute('aria-busy');
-      controls.forEach(control=>{control.disabled=false;});syncRole();
+      controls.forEach(control=>{control.disabled=false;});
     }
   });
   panel.showModal();

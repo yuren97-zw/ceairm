@@ -78,3 +78,20 @@ test('legacy refresh protects changed applicability and frozen accounts', t => {
     .map(row=>row.effective_hours),[1.5,1.5,4.5]);
   assert.deepEqual(service.refresh({id:'tester'}),[]);
 });
+
+test('unlisted equal-share registration fixes the role before picking participants', t => {
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  db.exec(NONROUTINE_SELECTION_SCHEMA);
+  const service=createNonroutineSelections({db,clock:()=> '2026-12-20',match:()=>({status:'UNLISTED'})});
+  const actor={id:'tester'},flight={id:'synthetic',aircraft_type:'325'};
+  const payload={selectionId:'sel-'+'b'.repeat(36),entryPoint:'dispatch',category:'工时平均分配',
+    chapter:'12',title:'合成均分工作',workScope:'合成范围',requestedHours:6};
+  for(const allocationRole of ['辅助','检验']){
+    assert.throws(()=>service.register(flight,actor,{...payload,allocationRole}),/统一使用主做/);
+  }
+  service.register(flight,actor,payload);
+  service.register(flight,actor,payload);
+  const read=service.read(flight.id,{selectionId:payload.selectionId},actor,{dispatch:true});
+  assert.equal(read.definition.allocationRole,'主做');
+  assert.equal(db.prepare('select count(*) as n from maintenance_nonroutine_selections').get().n,1);
+});

@@ -3317,7 +3317,7 @@ function prepareMaintenanceImportedSubmission(flightId, payload, user) {
         standard && (String(raw.reportExplanation || "").trim() !== standard.workScope.trim() || Number(raw.standardHours)!==standard.standardHours)) throw maintenanceReviewError("已收录标准五项必须采用当前标准值，请刷新核对",409);
     const snapshot = standard ? { category:standard.category,chapter:standard.chapter,title:standard.title,workScope:standard.workScope,requestedHours:standard.standardHours }
       : { ...input, requestedHours: Number(raw.standardHours) };
-    Object.assign(snapshot,safeSingleRoleFields(snapshot.category,standard?.allocationRole??raw.allocationRole??old?.allocationRole));
+    Object.assign(snapshot,safeSingleRoleFields(snapshot.category,standard?.allocationRole??old?.allocationRole??(snapshot.category===SINGLE_ROLE_CATEGORY?"主做":raw.allocationRole)));
     if(!standard&&maintenanceNonroutineAircraftEnabled()){
       const group=nonroutineAircraftGroup(maintenanceAircraftConfig(),raw.aircraftGroupId??old?.aircraftGroupId);
       Object.assign(snapshot,old?.aircraftGroupId===group.aircraftGroupId?{
@@ -3744,7 +3744,7 @@ function normalizeMaintenanceNonroutineDraft(flightId, payload, user) {
     const selectionStandard=json(selectionSource?.standard_snapshot_json,null);
     const selectionDefinition=json(selectionSource?.definition_json,null);
     if(category)assertActiveNonroutineCategory(category,{previousCategory:previous.find(item=>item.clientId===raw.clientId)?.category??selectionDefinition?.category});
-    const allocation=safeSingleRoleFields(category,snapshot?.allocationRole??selectionStandard?.allocationRole??selectionDefinition?.allocationRole??raw.allocationRole??previous.find(item=>item.clientId===raw.clientId)?.allocationRole);
+    const allocation=safeSingleRoleFields(category,snapshot?.allocationRole??selectionStandard?.allocationRole??selectionDefinition?.allocationRole??previous.find(item=>item.clientId===raw.clientId&&item.category===category)?.allocationRole??(category===SINGLE_ROLE_CATEGORY?"主做":raw.allocationRole));
     const allowedRoles = new Set(currentNonroutineRoles(category,allocation.allocationRole));
     if(allocation.allocationRole&&(raw.entries||[]).some(row=>!allowedRoles.has(normalizeMaintenanceSubtaskRole(row.role))))throw maintenanceReviewError("参与人员必须使用该项目冻结的单一工种",400);
     return {

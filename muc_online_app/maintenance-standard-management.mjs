@@ -83,9 +83,9 @@ export function createStandardManagement({db,aircraftConfig,transaction,can,cloc
       const supplied=payload.definition;
       const priorDefinition=action==='VERSION_DRAFT'?db.prepare("select category,allocation_role from maintenance_standard_versions where standard_id=? and version=?").get(id,payload.baseVersion):
         action==='UPDATED'?db.prepare("select category,allocation_role from maintenance_standard_versions where standard_id=? and id=?").get(id,payload.versionId):null;
-      const nextCategory=normalizeNonroutineCategory(supplied?.category);
-      const definitionInput=priorDefinition?.category===nextCategory&&priorDefinition.allocation_role&&!String(supplied.allocationRole??'').trim()?{...supplied,allocationRole:priorDefinition.allocation_role}:supplied;
+      const definitionInput=supplied;
       values=aircraftEnabled?definition(aircraftConfig?resolveStandardScope(definitionInput,aircraftConfig()):definitionInput):definition({...definitionInput,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
+      if(values.allocationRole && values.allocationRole!=='主做')throw fail('新增或修改工时平均分配标准统一使用主做',400);
       assertActiveNonroutineCategory(values.category,{previousCategory:action==='UPDATED'?priorDefinition?.category:null});
     }
     if(values&&aircraftConfig&&aircraftEnabled){

@@ -165,7 +165,7 @@ export function createLibrary({db,clock,randomId,authorize,referenceSnapshot,rev
    }
    if(action!=='revise'||!reviewEnabled)fail('当前无法发起修订');
    if(!p.definition||Object.keys(p.definition).some(k=>!fields.includes(k)))fail('仅允许修订工作定义及单一工种',400);
-   const desired={...p.definition,...(p.definition.category===base.category&&base.allocationRole&&!String(p.definition.allocationRole??'').trim()?{allocationRole:base.allocationRole}:{})};
+   const desired=p.definition;
    const d=normalizeMaintenanceStandardDefinition({...desired,aircraftCodes:[],genericAircraft:false},{allowUnspecifiedAircraft:true});
    if(!d.standardHours||fields.every(k=>d[k]===base[k]))fail('请修改至少一项内容，标准工时须大于零');
    const {options}=services(user,item);
