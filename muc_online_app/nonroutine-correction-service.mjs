@@ -10,7 +10,7 @@ const pairs=people=>people.map(row=>JSON.stringify([row.personId,row.role])).sor
 
 // Original maintenance transaction/allocator, account authority and immutable
 // source adapters are supplied by the server. This service never writes them.
-export function createNonroutineCorrections({db,independent=false,transaction,can,qualifiedAccount,loadSource,allocate,periodState,clock,randomId,audit=()=>{}}){
+export function createNonroutineCorrections({db,independent=false,transaction,can,qualifiedAccount,loadSource,allocate,periodState,clock,randomId,audit=()=>{},settlementStatus=null}){
  const qualify=(user,permission)=>{
   const current=user?.id&&can(user,permission)&&qualifiedAccount(user.id,permission);
   if(!current||!current.personId||current.personId!==user.personId)fail('当前有效人员、授权或维修数据范围不满足更正办理要求',403);
@@ -31,7 +31,7 @@ export function createNonroutineCorrections({db,independent=false,transaction,ca
   const beforeHours=Math.round(JSON.parse(row.before_json).reduce((sum,entry)=>sum+Number(entry.adjusted_hours??entry.hours),0)*100)/100;
   return {id:row.id,subtaskId:row.subtask_id,opportunityId:row.flight_id,number:Number(row.correction_number),state:row.state,context:{...frozenSource.opportunity,title:frozenSource.subtask?.title||frozenSource.decision?.title||''},workMonth:row.work_month,handlingMonth:row.handling_month,statisticalMonth:row.statistical_month,
    beforeHours,targetHours:Number(row.target_hours),deltaHours:Math.round((Number(row.target_hours)-beforeHours)*100)/100,approvedBy:row.approved_by,createdAt:row.created_at,postedAt:row.posted_at,sourcePeriod:{month:source.month,state:source.state,revision:Number(source.revision)},
-   authorizationValid,capabilities:{newCorrection:full&&row.state==='POSTED',retry:full&&row.state==='APPROVED_PENDING_PERIOD',authorizePeriod:!independent&&Boolean(row.state==='APPROVED_PENDING_PERIOD'&&source.state==='CLOSED'&&!authorizationValid&&periodQualification&&source.responsible_account_id===user.id&&source.responsible_person_id===periodQualification.personId)},
+   authorizationValid,...(settlementStatus?{settlement:settlementStatus(row,user)}:{}),capabilities:{newCorrection:full&&row.state==='POSTED',retry:full&&row.state==='APPROVED_PENDING_PERIOD',authorizePeriod:!independent&&Boolean(row.state==='APPROVED_PENDING_PERIOD'&&source.state==='CLOSED'&&!authorizationValid&&periodQualification&&source.responsible_account_id===user.id&&source.responsible_person_id===periodQualification.personId)},
    authorizations:authorizations.map(entry=>({id:entry.id,revision:Number(entry.revision),targetMonth:entry.target_month,actorId:entry.actor_id,reason:entry.reason,createdAt:entry.created_at})),
    ...(full?{reason:row.reason,source:frozenSource,target:JSON.parse(row.target_json),before:JSON.parse(row.before_json),policy:JSON.parse(row.policy_json),deltas:db.prepare('select * from maintenance_nonroutine_correction_deltas where correction_id=? order by person_id,role').all(id)}:{})};
  }

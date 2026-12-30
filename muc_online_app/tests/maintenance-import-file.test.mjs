@@ -71,9 +71,23 @@ test("duplicate columns and malformed CSV are rejected before any batch is creat
   await assert.rejects(() => parseNonroutineImportFile(payload("日期,工作名称\n2026-11-09,检查")), /缺少/);
 });
 
-test("the existing additional-work template remains readable by the server parser", async () => {
+test("the updated additional-work template has a populated description readable by the server parser", async () => {
   const bytes = await fs.readFile(new URL("../public/templates/additional-work.xlsx", import.meta.url));
   const parsed = await parseNonroutineImportFile(payload(bytes, "template.xlsx"));
   assert.ok(parsed.rows.length);
   assert.ok(parsed.rows[0].title);
+  assert.equal(parsed.rows[0].sourceCells.length, 11);
+  assert.ok(parsed.rows[0].reportExplanation.includes("具体") || parsed.rows[0].reportExplanation.includes("工作范围"));
+});
+
+test("description aliases are interchangeable without weakening duplicate or formula safeguards", async () => {
+  for (const header of ["工作描述", "工作内容及范围", "工作范围", "报工说明", "内容", "content", "workScope", "reportExplanation"]) {
+    const parsed = await parseNonroutineImportFile(payload(`日期,机号,维修机会,工作标题,${header}\n2027-01-01,B-QA,停场,合成工作,合成描述`));
+    assert.equal(parsed.rows[0].reportExplanation, "合成描述", header);
+  }
+  await assert.rejects(() => parseNonroutineImportFile(payload("日期,机号,维修机会,工作标题,工作描述,工作内容及范围\n2027-01-01,B-QA,停场,合成工作,甲,乙")), /重复列/);
+  const blank = await parseNonroutineImportFile(payload("日期,机号,维修机会,工作标题,工作描述\n2027-01-01,B-QA,停场,合成工作,"));
+  assert.equal(blank.rows[0].reportExplanation, "");
+  const formula = await parseNonroutineImportFile(payload("日期,机号,维修机会,工作标题,工作描述\n2027-01-01,B-QA,停场,合成工作,=1+2"));
+  assert.match(formula.rows[0]._sourceError, /公式/);
 });

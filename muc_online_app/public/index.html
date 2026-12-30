@@ -2314,7 +2314,124 @@
       .weight-short-unit{display:inline}
       .weight-long-unit{display:none}
     }
-  </style>
+
+    /* Management dashboards only; existing personal view and business forms are untouched. */
+    .mgmt-dashboard{display:grid;gap:12px;color:#183344;min-width:0;--mgmt-teal:#10697b;--mgmt-line:#d5e1e7;--mgmt-muted:#637c8c;--mgmt-amber:#a9630a}
+    .mgmt-dashboard *,.mgmt-detail-dialog *{box-sizing:border-box}
+    .mgmt-dashboard button,.mgmt-dashboard input,.mgmt-dashboard select,.mgmt-detail-dialog button{font:inherit;min-height:36px;border:1px solid var(--mgmt-line,#d5e1e7);border-radius:7px;background:#fff;padding:6px 10px;color:#183344;max-width:100%}
+    .mgmt-dashboard button,.mgmt-detail-dialog button{cursor:pointer}
+    .mgmt-dashboard button:disabled,.mgmt-detail-dialog button:disabled{opacity:.5;cursor:default}
+    .mgmt-dashboard button:focus-visible,.mgmt-detail-dialog button:focus-visible{outline:2px solid #10697b;outline-offset:2px}
+    .mgmt-title{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:0 4px}
+    .mgmt-title strong{font-size:20px}.mgmt-title span,.mgmt-subtitle,.mgmt-box small,.mgmt-card small,.mgmt-shift small{color:var(--mgmt-muted,#637c8c);font-size:12px}
+    .mgmt-subtitle{margin:0 3px;line-height:1.5}
+    .mgmt-filters,.mgmt-list-controls{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+    .mgmt-filters label{display:flex;align-items:center;gap:8px;color:var(--mgmt-muted);min-width:0}
+    .mgmt-filters select{min-width:120px}
+    .mgmt-layout{display:grid;gap:12px;min-width:0}
+    .mgmt-kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;min-width:0}
+    .mgmt-card,.mgmt-box,.mgmt-shift{background:#fff;border:1px solid var(--mgmt-line);border-radius:8px;padding:12px;min-width:0}
+    .mgmt-card{display:grid;gap:6px;align-content:start;min-height:106px}
+    .mgmt-card>span{font-size:14px;color:var(--mgmt-muted)}
+    .mgmt-dashboard .mgmt-number{display:inline-flex;align-items:baseline;gap:5px;min-width:0;min-height:0;padding:2px 0;border:0;background:transparent;color:var(--mgmt-teal);text-align:left;line-height:1.25;border-radius:3px}
+    .mgmt-number:hover{text-decoration:underline;text-underline-offset:3px}
+    .mgmt-card .mgmt-number strong{font-size:29px;font-weight:700;overflow-wrap:anywhere}
+    .mgmt-card .mgmt-number small{font-size:12px}
+    .mgmt-operation{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:12px;min-width:0}
+    .mgmt-box h3,.mgmt-shift h3{font-size:16px;line-height:1.35;margin:0 0 10px}
+    .mgmt-shift-head,.mgmt-shift-total,.mgmt-shift-foot,.mgmt-kv,.mgmt-composition-legend{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .mgmt-shift-head h3{margin:0}.mgmt-shift-total{margin:4px 0 8px;color:var(--mgmt-muted)}
+    .mgmt-shift-total strong{font-size:25px}
+    .mgmt-shift-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px}
+    .mgmt-shift-grid>div{background:#f4f8fa;border:1px solid var(--mgmt-line);border-radius:8px;padding:8px;display:grid;gap:3px;min-width:0}
+    .mgmt-shift-grid>div:nth-child(2){background:#e3f0f2}
+    .mgmt-shift-grid span{font-size:12px;color:var(--mgmt-muted);overflow-wrap:anywhere}
+    .mgmt-shift-grid strong{font-size:23px}
+    .mgmt-shift-types{display:flex;flex-wrap:wrap;gap:10px;color:var(--mgmt-muted);font-size:12px;margin:8px 0}
+    .mgmt-shift-foot{flex-wrap:wrap;font-size:12px;color:var(--mgmt-muted)}
+    .mgmt-stack{height:13px;display:flex;border-radius:5px;overflow:hidden;background:#e7edf0;margin:12px 0 6px}
+    .mgmt-stack i{background:#397eb3}.mgmt-stack b{background:#239b8e;flex:1}
+    .mgmt-composition-legend{flex-wrap:wrap;color:#405d72;font-size:13px}
+    .mgmt-composition-legend span:first-child .mgmt-number{color:#397eb3}
+    .mgmt-composition-legend span:last-child .mgmt-number{color:#138875}
+    .mgmt-alert{background:#fdf3e3;padding:9px;border-radius:7px;color:var(--mgmt-amber);font-size:12px;display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
+    .mgmt-alert .mgmt-number{color:var(--mgmt-amber)}
+    .mgmt-kv{padding:6px 0;min-height:36px;border-bottom:1px solid #eef2f4;color:var(--mgmt-muted);line-height:1.4}
+    .mgmt-kv:last-child{border-bottom:0}.mgmt-kv small{text-align:right;max-width:60%}
+    .mgmt-list-controls{margin:6px 0 10px}.mgmt-list-controls input{width:min(210px,100%)}
+    .mgmt-table-wrap{max-width:100%;overflow-x:auto}.mgmt-table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}
+    .mgmt-table th{background:#edf3f5;color:#637c8c;text-align:left;font-weight:600}
+    .mgmt-table td,.mgmt-table th{padding:7px 8px;border-bottom:1px solid #dae4e8}
+    .mgmt-table tbody tr:nth-child(even){background:#f7f9fa}
+    .mgmt-dashboard .mgmt-sort,.mgmt-dashboard .mgmt-link{color:var(--mgmt-teal);border:0;padding:4px 0;background:transparent}
+    .mgmt-sort span{color:#78929e}.mgmt-table th[aria-sort=ascending] .mgmt-sort span,.mgmt-table th[aria-sort=descending] .mgmt-sort span{color:#10697b}
+    .mgmt-page-control{display:flex;align-items:center;justify-content:center;gap:9px;margin:10px 0 2px;font-size:12px;flex-wrap:wrap}
+    .mgmt-dashboard .mgmt-bar-row{display:grid;grid-template-columns:82px minmax(48px,1fr) 95px;gap:8px;align-items:center;width:100%;border:0;padding:5px;text-align:left;color:var(--mgmt-teal)}
+    .mgmt-bar-track{height:14px;border-radius:4px;background:#e9eff1;display:block;overflow:hidden}
+    .mgmt-bar-track i{height:100%;display:block;background:#7ba9b6;border-radius:4px}
+    .mgmt-mobile-list,.mgmt-dashboard .mgmt-mobile-sort{display:none}
+    .mgmt-empty{color:#637c8c;text-align:center;padding:20px}
+    .mgmt-detail-dialog{--mgmt-line:#d5e1e7;width:min(620px,100vw);height:100dvh;max-width:100vw;max-height:100dvh;margin:0 0 0 auto;padding:0;background:white;border:0;box-shadow:-6px 0 22px #20394633;color:#183344;border-radius:0;overflow:hidden}
+    .mgmt-detail-dialog::backdrop{background:#152d4160}
+    .mgmt-detail-body{padding:16px;height:100%;display:flex;flex-direction:column;gap:8px;min-height:0}
+    .mgmt-detail-title{display:flex;align-items:center;justify-content:space-between;gap:8px}
+    .mgmt-detail-title h2{font-size:20px;margin:0}
+    .mgmt-detail-title button{min-width:44px;min-height:44px}
+    .mgmt-detail-content{overflow-y:auto;min-height:0;flex:1}
+    .mgmt-detail-row{border:1px solid #d5e1e7;border-radius:8px;margin:6px 0;padding:10px;overflow-wrap:anywhere}
+    .mgmt-detail-row>div{display:flex;justify-content:space-between;gap:10px}
+    .mgmt-detail-row p{font-size:13px;color:#637c8c;margin:5px 0}
+    .mgmt-detail-row small{font-size:11px;color:#637c8c}
+    @media(max-width:760px){
+     .mgmt-dashboard{gap:10px}
+     .mgmt-team .mgmt-title{display:none}
+     .mgmt-filters{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+     .mgmt-filters label{display:grid;gap:3px;font-size:12px}
+     .mgmt-dashboard input,.mgmt-dashboard select{font-size:16px;min-width:0;width:100%;min-height:44px}
+     .mgmt-dashboard button,.mgmt-detail-dialog button{min-height:44px}
+     .mgmt-dashboard .mgmt-number{min-height:32px}
+     .mgmt-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+     .mgmt-card{min-height:100px;padding:10px}
+     .mgmt-card .mgmt-number strong{font-size:25px}
+     .mgmt-card small{font-size:11px;overflow-wrap:anywhere}
+     .mgmt-operation{grid-template-columns:1fr;gap:10px}
+     .mgmt-team .mgmt-operation{display:contents}
+     .mgmt-team .mgmt-shift{grid-row:1}
+     .mgmt-team .mgmt-kpis{grid-row:2}
+     .mgmt-team .mgmt-operation>.mgmt-box{grid-row:3}
+     .mgmt-box,.mgmt-shift{padding:10px}
+     .mgmt-shift-head{align-items:flex-start}
+     .mgmt-shift-grid>div{padding:6px;text-align:center}
+     .mgmt-shift-grid span{font-size:11px}.mgmt-shift-grid strong{font-size:20px}
+     .mgmt-table-wrap{display:none}
+     .mgmt-mobile-list{display:block}
+     .mgmt-member{padding:9px 0;border-bottom:1px solid #d5e1e7;min-width:0}
+     .mgmt-member>div{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:5px;font-size:12px;color:var(--mgmt-muted);line-height:1.5}
+     .mgmt-member>div:nth-child(2){font-size:15px;color:#183344}
+     .mgmt-member .mgmt-link{font-size:15px;min-height:36px}
+     .mgmt-dashboard .mgmt-mobile-sort{display:flex;flex:1;align-items:center;gap:6px;min-width:0}
+     .mgmt-list-controls{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+     .mgmt-list-controls input{width:100%}
+     .mgmt-detail-dialog{width:100vw;max-width:100vw;height:100dvh;border-radius:0;margin:0}
+     .mgmt-detail-body{padding:12px;padding-bottom:max(12px,env(safe-area-inset-bottom))}
+     .maintenance-data-dashboard .maintenance-data-month input{font-size:16px}
+     .mgmt-bar-row{font-size:12px}
+    }
+
+
+    .mgmt-number small{white-space:nowrap}
+    .mgmt-dashboard .mgmt-mobile-export{display:none}
+    @media(max-width:760px){
+      .mgmt-dashboard .mgmt-mobile-export{display:block}
+      .mgmt-filters>[data-mgmt-export]{display:none}
+      .mgmt-dashboard .mgmt-mobile-sort{min-width:0}
+      .mgmt-dashboard .mgmt-mobile-sort select{width:100%}
+      .mgmt-card .mgmt-number,.mgmt-shift-grid .mgmt-number{min-height:44px}
+      .mgmt-title{flex-wrap:wrap}
+      .mgmt-shift-head{flex-wrap:wrap}
+      .mgmt-dashboard .mgmt-bar-row{grid-template-columns:70px minmax(40px,1fr) 85px}
+    }
+</style>
 </head>
 <body class="app-booting">
   <section id="loginPage" class="login-page">
@@ -2483,7 +2600,7 @@
   <script src="config.js"></script>
   <script src="flight-sync-status.js?v=20261214-1"></script>
   <script src="import-workspace.js?v=20260904-2"></script>
-  <script src="app.js?v=personal-test-run-v1"></script>
+  <script src="app.js?v=management-dashboard-v2-opt"></script>
   <script>
     if ("serviceWorker" in navigator) {
       window.addEventListener("load", () => {

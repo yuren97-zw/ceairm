@@ -167,6 +167,7 @@ const state = {
   maintenanceRuleGroupsOpen: loadMaintenanceRuleGroupsOpen(),
   maintenancePersonalStats: null,
   maintenanceDataView: "personal",
+  managementDashboard: {seq:0,identity:"",data:null,error:"",loading:false,team:"",department:"",location:"",sort:"name",order:"asc",search:"",role:"",page:1,detailSeq:0},
   maintenanceDataRange: "half",
   maintenanceCompositionPeriod: "day",
   maintenanceDataChartView: "composition",
@@ -341,6 +342,7 @@ async function navigate(path, options = {}) {
 }
 
 function showLoginPage(message = "") {
+  mgmtInvalidate(true);
   $("#maintenanceWorkNotice")?.remove();
   clearMaintenanceReportAccessState('',false,false);
   clearTimeout(state.maintenanceReportSearchTimer);state.maintenanceReportSearch='';state.maintenanceReportTeam='';state.maintenanceReportUserId='';state.maintenanceReportSearchComposing=false;
@@ -510,7 +512,10 @@ async function apiRequest(path, options = {}) {
     init.body = JSON.stringify(options.body);
     headers["Content-Type"] = "application/json";
   }
+  const maintenanceWrite=path.startsWith("/maintenance/")&&!["GET","HEAD"].includes(String(init.method||"GET").toUpperCase());
+  if(maintenanceWrite)markMaintenanceReadDirty();
   const response = await fetch(`${API_BASE_URL}${path}`, init);
+  if(maintenanceWrite)markMaintenanceReadDirty();
   const contentType = response.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await response.json() : await response.blob();
   if (!response.ok) {
@@ -559,6 +564,7 @@ function positionOpenMenu(wrap) {
 }
 
 async function handleAuthExpired(message = "登录状态已失效，请重新登录。") {
+  mgmtInvalidate(true);
   clearMaintenanceReportAccessState('',false,false);
   invalidateMaintenanceList();
   state.user = emptyUser();
@@ -1236,7 +1242,93 @@ function maintenanceDispatchLoadLocations() {
   return !left.size || !right.size ? [] : [...new Set([...left,...right])];
 }
 
+function maintenanceCapabilityIdentity(){
+  const u=state.user||{};
+  return JSON.stringify([u.id,state.maintenanceTaskListSession,u.credentialVersion,u.rbacPermissions,u.rbacRoles,u.dataScopes,u.status,u.personId]);
+}
+function clearMaintenancePublicationCapability(){
+  state.maintenancePublicationEnabled=false;
+  state.maintenancePublicationCapsUser='';
+  state.maintenancePublicationController?.destroy();
+  state.maintenancePublicationController=null;
+  state.maintenancePublicationControllerUser=null;
+}
+async function loadMaintenancePublicationCapability(){
+  const key=maintenanceCapabilityIdentity();
+  if(!state.user?.id)return false;
+  if(state.maintenancePublicationCapsUser===key)return true;
+  clearMaintenancePublicationCapability();
+  // An explicit absence can skip the query; positive/unknown permission
+  // still requires the server's independent role/person/scope check.
+  if(Array.isArray(state.user.rbacPermissions)&&!hasRbac('maintenance.standard.publish')){
+    state.maintenancePublicationCapsUser=key;return true;
+  }
+  try{
+    const result=await apiRequest('/maintenance/standard-publication-capabilities');
+    if(key!==maintenanceCapabilityIdentity())return false;
+    state.maintenancePublicationEnabled=result.enabled===true;
+    state.maintenancePublicationCapsUser=key;
+  }catch(error){
+    if(key!==maintenanceCapabilityIdentity())return false;
+    if(error.status===401){await handleAuthExpired(error.message);return false;}
+    if(error.status===403)state.maintenancePublicationCapsUser=key;
+    // A transient error is not a conclusive permission decision. Retry next load.
+  }
+  return true;
+}
+
+// In-flight reads only: no persistent result cache or sharing across authorization epochs.
+function maintenanceRead(path){
+  const key=JSON.stringify([maintenanceCapabilityIdentity(),state.maintenanceReadGeneration||0,state.maintenanceSyncVersion||0,path]);
+  const pending=state.maintenanceReadPending||(state.maintenanceReadPending=new Map());
+  if(pending.has(key))return pending.get(key);
+  const task=apiRequest(path).finally(()=>{if(pending.get(key)===task)pending.delete(key);});
+  pending.set(key,task);return task;
+}
+function markMaintenanceReadDirty(){
+  state.maintenanceReadGeneration=(state.maintenanceReadGeneration||0)+1;
+}
+async function loadMaintenanceCapabilities(){
+  const key=maintenanceCapabilityIdentity(),current=()=>key===maintenanceCapabilityIdentity()&&!!state.user?.id;
+  if(state.maintenanceCapabilityBatch?.key===key)return state.maintenanceCapabilityBatch.promise;
+  const batch={key,promise:null};
+  const jobs=[
+    ['maintenanceReviewCapsUser','/maintenance/nonroutine-review-capabilities',hasRbac('maintenance.nonroutine.review.view'),{maintenanceReviewEnabled:false,maintenanceLibraryEnabled:false},v=>({maintenanceReviewEnabled:v.enabled===true,maintenanceLibraryEnabled:v.enabled===true&&v.libraryEnabled===true&&hasRbac('maintenance.nonroutine.review.finalize')})],
+    ['maintenancePeriodCapsUser','/maintenance/hour-period-capabilities',hasRbac('maintenance.hours.period.view'),{maintenancePeriodsEnabled:false,performanceAvailable:false},v=>({maintenancePeriodsEnabled:v.enabled===true,performanceAvailable:v.performance===true})],
+    ['maintenanceStandardCapsUser','/maintenance/standard-management-capabilities',['maintenance.standard.manage','maintenance.standard.approved_import'].some(hasRbac),{maintenanceStandardManagementEnabled:false,maintenanceStandardImportEnabled:false,maintenanceApprovedImportEnabled:false,maintenanceUnifiedReview:false,maintenanceStandardAircraftEnabled:false},v=>({maintenanceStandardManagementEnabled:v.enabled===true,maintenanceUnifiedReview:v.unifiedReview===true,maintenanceStandardAircraftEnabled:v.aircraftEnabled!==false,maintenanceStandardImportEnabled:v.importEnabled===true,maintenanceApprovedImportEnabled:v.approvedImportEnabled===true})],
+    ['maintenanceStandardReviewCapsUser','/maintenance/standard-review-capabilities',true,{maintenanceStandardReviewEnabled:false,maintenanceStandardNotificationsEnabled:false},v=>({maintenanceStandardReviewEnabled:v.enabled===true,maintenanceStandardNotificationsEnabled:v.notificationsEnabled===true})],
+    ['maintenanceCorrectionCapsUser','/maintenance/nonroutine-correction-capabilities',true,{maintenanceCorrectionsEnabled:false},v=>({maintenanceCorrectionsEnabled:v.enabled===true&&(v.approve===true||v.authorizePeriod===true)})],
+    ['maintenanceWorkflowCapsUser','/maintenance/workflow-capabilities',hasRbac('maintenance.workflow.view'),{maintenanceWorkflowEnabled:false},v=>({maintenanceWorkflowEnabled:v.enabled===true&&v.simulationEnabled===true&&v.view===true}),true]
+  ];
+  let expired=null;
+  const tasks=jobs.map(([field,path,allowed,defaults,apply,always])=>async()=>{
+    if(!current()||(!always&&state[field]===key))return;
+    Object.assign(state,defaults);state[field]='';
+    if(!allowed){state[field]=key;return;}
+    try{
+      const v=await apiRequest(path);
+      if(current()){Object.assign(state,apply(v));state[field]=key;}
+    }catch(error){
+      if(!current())return;
+      if(error.status===401)expired=error;
+      else if(error.status===403)state[field]=key;
+    }
+  });
+  tasks.splice(4,0,()=>loadMaintenancePublicationCapability());
+  batch.promise=(async()=>{
+    try{
+      for(let i=0;i<tasks.length&&current()&&!expired;i+=3)await Promise.allSettled(tasks.slice(i,i+3).map(run=>run()));
+      if(expired&&current()){await handleAuthExpired(expired.message);return false;}
+      return current();
+    }finally{if(state.maintenanceCapabilityBatch===batch)state.maintenanceCapabilityBatch=null;}
+  })();
+  state.maintenanceCapabilityBatch=batch;return batch.promise;
+}
+
 function invalidateMaintenanceList() {
+  clearMaintenancePublicationCapability();
+  markMaintenanceReadDirty();
+  if(state.managementDashboard)mgmtInvalidate();
   state.maintenanceTaskListSession++;
   state.maintenanceTaskListApplied = ++state.maintenanceTaskListRequest;
   state.maintenanceTaskListBase = state.maintenanceTaskListApplied;
@@ -1288,40 +1380,16 @@ const maintenanceService = {
       return;
     }
     state.maintenanceStats = null;
-    if(state.maintenanceReviewCapsUser!==state.user.id){
-      state.maintenanceReviewEnabled=false;state.maintenanceLibraryEnabled=false;
-      if(hasRbac('maintenance.nonroutine.review.view')){try{const caps=await apiRequest('/maintenance/nonroutine-review-capabilities');state.maintenanceReviewEnabled=caps.enabled===true;state.maintenanceLibraryEnabled=caps.enabled&&caps.libraryEnabled&&hasRbac('maintenance.nonroutine.review.finalize');}catch{}}
-      state.maintenanceReviewCapsUser=state.user.id;
-    }
-    if(state.maintenancePeriodCapsUser!==state.user.id){
-      state.maintenancePeriodsEnabled=false;
-      if(hasRbac('maintenance.hours.period.view')){try{const caps=await apiRequest('/maintenance/hour-period-capabilities');state.maintenancePeriodsEnabled=caps.enabled===true;state.performanceAvailable=caps.performance===true;}catch{}}
-      state.maintenancePeriodCapsUser=state.user.id;
-    }
-    if(state.maintenanceStandardCapsUser!==state.user.id){
-      state.maintenanceStandardManagementEnabled=false;state.maintenanceStandardImportEnabled=false;state.maintenanceApprovedImportEnabled=false;
-      if(['maintenance.standard.manage','maintenance.standard.approved_import'].some(hasRbac)){try{const caps=await apiRequest('/maintenance/standard-management-capabilities');state.maintenanceStandardManagementEnabled=caps.enabled===true;state.maintenanceUnifiedReview=caps.unifiedReview===true;state.maintenanceStandardAircraftEnabled=caps.aircraftEnabled!==false;state.maintenanceStandardImportEnabled=caps.importEnabled===true;state.maintenanceApprovedImportEnabled=caps.approvedImportEnabled===true;}catch{}}
-      state.maintenanceStandardCapsUser=state.user.id;
-    }
-    if(state.maintenanceStandardReviewCapsUser!==state.user.id){
-      state.maintenanceStandardReviewEnabled=false;state.maintenanceStandardNotificationsEnabled=false;
-      try{const caps=await apiRequest('/maintenance/standard-review-capabilities');state.maintenanceStandardReviewEnabled=caps.enabled===true;state.maintenanceStandardNotificationsEnabled=caps.notificationsEnabled===true;}catch{}
-      state.maintenanceStandardReviewCapsUser=state.user.id;
-    }
-    if(state.maintenancePublicationCapsUser!==state.user.id){
-      state.maintenancePublicationEnabled=false;
-      try{state.maintenancePublicationEnabled=(await apiRequest('/maintenance/standard-publication-capabilities')).enabled===true;}catch{}
-      state.maintenancePublicationCapsUser=state.user.id;
-    }
-    if(state.maintenanceCorrectionCapsUser!==state.user.id){
-      state.maintenanceCorrectionsEnabled=false;
-      try{const caps=await apiRequest('/maintenance/nonroutine-correction-capabilities');state.maintenanceCorrectionsEnabled=caps.enabled===true&&(caps.approve===true||caps.authorizePeriod===true);}catch{}
-      state.maintenanceCorrectionCapsUser=state.user.id;
-    }
-    state.maintenanceWorkflowEnabled=false;
-    if(hasRbac('maintenance.workflow.view')){try{const caps=await apiRequest('/maintenance/workflow-capabilities');state.maintenanceWorkflowEnabled=caps.enabled===true&&caps.simulationEnabled===true&&caps.view===true;}catch{}}
+    const identity=maintenanceCapabilityIdentity(),requestedTab=state.maintenanceTab;
+    if(!await loadMaintenanceCapabilities()||identity!==maintenanceCapabilityIdentity()||requestedTab!==state.maintenanceTab)return;
+    // The already-existing visible-tab fallback must run before the API query,
+    // otherwise a worker initially reads dispatch data and then renders execute.
+    const allowed=maintenanceAllowedTabs();
+    if(!allowed.some(([key])=>key===state.maintenanceTab))state.maintenanceTab=allowed[0]?.[0]||'data';
     if(['reviews','standardReviews','periods','standards','publications','corrections','workflows'].includes(state.maintenanceTab))return;
-    state.maintenanceLocations = (await apiRequest("/maintenance/locations")).locations || [];
+    const activeTab=state.maintenanceTab,locations=await maintenanceRead("/maintenance/locations");
+    if(identity!==maintenanceCapabilityIdentity()||activeTab!==state.maintenanceTab)return;
+    state.maintenanceLocations=locations.locations||[];
     if (state.maintenanceTab === "hours") {
       state.maintenanceFlights = [];
       state.maintenanceNextCursor = "";
@@ -1336,6 +1404,8 @@ const maintenanceService = {
     if (state.maintenanceTab === "data") {
       state.maintenanceFlights = [];
       state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+      normalizeManagementView();
+      if(state.maintenanceDataView!=="personal"){await loadManagementDashboard();return;}
       const personalQuery = new URLSearchParams({
         month: state.maintenanceMonth || "",
         range: state.maintenanceDataRange || "half"
@@ -1357,8 +1427,8 @@ const maintenanceService = {
     const tab = state.maintenanceTab;
     const userId = state.user.id;
     try {
-      const tasksData = await apiRequest(`/maintenance/flights?${query}`);
-      if (state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
+      const tasksData = await maintenanceRead(`/maintenance/flights?${query}`);
+      if (identity!==maintenanceCapabilityIdentity()||state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
       state.maintenanceTaskListBase = request;
       state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
       state.maintenanceFlights = tasksData.flights || [];
@@ -4020,15 +4090,16 @@ function canManageMaintenance() {
 }
 
 function maintenanceAllowedTabs() {
+  const identity=maintenanceCapabilityIdentity();
   return maintenanceTabs.filter(([key]) => key === "dispatch" ? canManageMaintenance()
-    : key === 'workflows' ? state.maintenanceWorkflowEnabled && hasRbac('maintenance.workflow.view')
-    : key === 'reviews' ? state.maintenanceReviewEnabled && hasRbac('maintenance.nonroutine.review.view')
-    : key === 'corrections' ? state.maintenanceCorrectionsEnabled && ['maintenance.archive.modify','maintenance.hours.period.cross_period.authorize'].some(hasRbac)
-    : key === 'publications' ? state.maintenancePublicationEnabled
-    : key === 'standardReviews' ? state.maintenanceStandardReviewEnabled
-    : key === 'periods' ? state.maintenancePeriodsEnabled && hasRbac('maintenance.hours.period.view')
-    : key === 'standards' ? state.maintenanceLibraryEnabled || state.maintenanceStandardManagementEnabled || state.maintenanceApprovedImportEnabled
-    : ["execute", "data"].includes(key) ? hasRbac("maintenance.execute.view")
+    : key === 'workflows' ? state.maintenanceWorkflowEnabled && state.maintenanceWorkflowCapsUser===identity && hasRbac('maintenance.workflow.view')
+    : key === 'reviews' ? state.maintenanceReviewEnabled && state.maintenanceReviewCapsUser===identity && hasRbac('maintenance.nonroutine.review.view')
+    : key === 'corrections' ? state.maintenanceCorrectionsEnabled && state.maintenanceCorrectionCapsUser===identity && ['maintenance.archive.modify','maintenance.hours.period.cross_period.authorize'].some(hasRbac)
+    : key === 'publications' ? state.maintenancePublicationEnabled && state.maintenancePublicationCapsUser===identity
+    : key === 'standardReviews' ? state.maintenanceStandardReviewEnabled && state.maintenanceStandardReviewCapsUser===identity
+    : key === 'periods' ? state.maintenancePeriodsEnabled && state.maintenancePeriodCapsUser===identity && hasRbac('maintenance.hours.period.view')
+    : key === 'standards' ? (state.maintenanceLibraryEnabled&&state.maintenanceReviewCapsUser===identity)||((state.maintenanceStandardManagementEnabled||state.maintenanceApprovedImportEnabled)&&state.maintenanceStandardCapsUser===identity)
+    : key === "data" ? managementViews().length>0 : key === "execute" ? hasRbac("maintenance.execute.view")
       : key === "report" ? canManageMaintenance() || hasRbac("maintenance.stats.manage.view")
       : key === "hours" && ["maintenance.rules.view", "maintenance.rules.manage"].some(hasRbac));
 }
@@ -4876,12 +4947,98 @@ function monthlyProgressHtml(personal) {
   return `<section class="personal-month-progress"><strong>本月非例行工时进度</strong>${button('ALL')}<div>${button('ACTIVE')}${button('POSTED')}</div>${['ZERO','CANCELLED','VOID','CHECK','FINALIZED'].map(button).join('')}</section>`;
 }
 
+let managementDashboardUi;
+function managementViews(){
+ const t=Date.now(),types=(state.user?.dataScopes||[]).filter(s=>s.module==="maintenance"&&(!s.resource||s.resource==="hour_result")&&(!s.validFrom||Date.parse(s.validFrom)<=t)&&(!s.validTo||Date.parse(s.validTo)>=t)).map(s=>s.scopeType);
+ const broad=types.some(x=>["all","department","personnel_group","specified_groups"].includes(x)),manage=hasRbac("maintenance.stats.manage.view");
+ return [["personal","个人",hasRbac("maintenance.stats.self.view")],["team","班组",manage&&(broad||types.some(x=>["administrative_team","specified_teams"].includes(x)))],["group","车间",manage&&broad]].filter(x=>x[2]);
+}
+function normalizeManagementView(){const views=managementViews();if(!views.some(x=>x[0]===state.maintenanceDataView))state.maintenanceDataView=views[0]?.[0]||"personal";}
+function managementIdentity(){return JSON.stringify([state.user?.id,state.maintenanceTaskListSession,state.user?.rbacPermissions,state.user?.dataScopes]);}
+function mgmtQuery(extra={}){
+ const p=state.managementDashboard;
+ return new URLSearchParams({view:state.maintenanceDataView,month:state.maintenanceMonth||"",team:p.team,departmentId:p.department,locationId:p.location,sort:p.sort,order:p.order,search:p.search,role:p.role,page:String(p.page),pageSize:"20",...extra}).toString();
+}
+function mgmtInvalidate(reset=false){
+ const p=state.managementDashboard;if(!p)return;
+ p.seq++;p.identity="";p.data=null;p.error="";p.loading=false;p.detailSeq++;
+ if(reset){Object.assign(p,{team:"",department:"",location:"",sort:"name",order:"asc",search:"",role:"",page:1});state.maintenanceDataView="personal";}
+ const d=$("#maintenanceManagementDetail");if(d?.open)d.close();d?.remove();
+ document.querySelector(".mgmt-dashboard")?.remove();
+ if(reset)document.querySelector(".maintenance-data-dashboard")?.remove();
+}
+async function loadManagementDashboard(){
+ normalizeManagementView();if(state.maintenanceDataView==="personal")return;
+ const p=state.managementDashboard,id=managementIdentity(),seq=++p.seq,query=mgmtQuery(),view=state.maintenanceDataView;
+ const oldDetail=$("#maintenanceManagementDetail");if(oldDetail?.open)oldDetail.close();
+ p.data=null;p.identity=id;p.loading=true;p.error="";
+ const current=()=>seq===p.seq&&id===managementIdentity()&&view===state.maintenanceDataView&&query===mgmtQuery()&&state.maintenanceTab==="data";
+ if(state.activePage==="maintenancePage")renderMaintenance();
+ try{const [module,data]=await Promise.all([managementDashboardUi?Promise.resolve(managementDashboardUi):import("./maintenance-management-dashboard-ui.mjs?v=20261230"),apiRequest("/maintenance/stats/management?"+query)]);
+ if(!current())return;managementDashboardUi=module;p.data=data;p.team=data.team||"";p.department=data.departmentId||"";p.page=data.page;p.loading=false;
+ }catch(error){if(!current())return;p.data=null;p.error=error.status===403||error.status===404?"访问范围已变化，请重新选择授权班组。":error.message;p.loading=false;if(error.status===401)await handleAuthExpired();}
+}
+function mgmtDisplay(){
+ const p=state.managementDashboard;
+ if(p.identity!==managementIdentity())return '<div class="maintenance-data-placeholder">正在读取管理范围…</div>';
+ if(!managementDashboardUi)return '<div class="maintenance-data-placeholder" role="status">'+escapeHtml(p.error||"正在读取管理看板…")+(p.error?'<button type="button" data-mgmt-refresh>重试</button>':'')+'</div>';
+ return managementDashboardUi.renderManagementDashboard(p.data,p,state.maintenanceLocations||[]);
+}
+async function mgmtRefresh(){
+ const p=state.managementDashboard;p.detailSeq++;const d=$("#maintenanceManagementDetail");if(d?.open)d.close();
+ await loadManagementDashboard();if(state.activePage==="maintenancePage"&&state.maintenanceTab==="data")renderMaintenance();
+}
+async function mgmtDetail(metric,personId="",page=1){
+ const p=state.managementDashboard;if(!p.data||p.identity!==managementIdentity()||!managementDashboardUi)return;
+ const key=++p.detailSeq,id=p.identity,snapshot=p.data.snapshot;
+ let d=$("#maintenanceManagementDetail");
+ if(!d){document.body.insertAdjacentHTML("beforeend",'<dialog id="maintenanceManagementDetail" class="mgmt-detail-dialog"><div class="mgmt-detail-body"></div></dialog>');d=$("#maintenanceManagementDetail");d.addEventListener("close",()=>{p.detailSeq++;d.remove();});}
+ d.dataset.metric=metric;d.dataset.person=personId;
+ const body=d.querySelector(".mgmt-detail-body");body.innerHTML='<div class="mgmt-detail-title"><h2>数据明细</h2><button type="button" data-mgmt-close>×</button></div><p>正在读取…</p>';
+ if(!d.open)d.showModal();
+ const current=()=>key===p.detailSeq&&id===managementIdentity()&&p.data?.snapshot===snapshot&&state.maintenanceTab==="data"&&d.open&&d.isConnected;
+ try{const result=await apiRequest("/maintenance/stats/management?"+mgmtQuery({metric,personId,page:String(page),snapshot}));if(current())body.innerHTML=managementDashboardUi.renderManagementDetail(result);}
+ catch(error){if(!current())return;body.innerHTML='<div class="mgmt-detail-title"><h2>数据明细</h2><button type="button" data-mgmt-close>×</button></div><p class="status-line error">'+escapeHtml(error.message)+'</p>'+(error.status===409?'<button type="button" data-mgmt-refresh>刷新看板</button>':'');
+ if([401,403,404].includes(error.status)){mgmtInvalidate();p.error="管理统计访问资格变化，请重新读取。";p.identity=managementIdentity();renderMaintenance();if(error.status===401)await handleAuthExpired();}}
+}
+async function mgmtExport(){
+ const p=state.managementDashboard;if(!p.data||p.identity!==managementIdentity())return;const id=p.identity,snapshot=p.data.snapshot;
+ try{const blob=await apiRequest("/maintenance/stats/management/export.xlsx?"+mgmtQuery({snapshot}));if(id!==managementIdentity()||snapshot!==p.data?.snapshot)return;const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="维修管理统计_"+p.data.month+".xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}catch(error){if(id===managementIdentity())alert(error.message);}
+}
+document.addEventListener("click",async event=>{
+ const b=event.target.closest("[data-mgmt-sort],[data-mgmt-detail],[data-mgmt-team],[data-mgmt-page],[data-mgmt-search],[data-mgmt-export],[data-mgmt-refresh],[data-mgmt-detail-page],[data-mgmt-close]");if(!b||b.disabled)return;
+ const p=state.managementDashboard;
+ if(b.hasAttribute("data-mgmt-close")){$("#maintenanceManagementDetail")?.close();return;}
+ if(b.hasAttribute("data-mgmt-refresh")){await mgmtRefresh();return;}
+ if(b.hasAttribute("data-mgmt-export")){await mgmtExport();return;}
+ if(b.hasAttribute("data-mgmt-detail-page")){const d=$("#maintenanceManagementDetail");if(d)await mgmtDetail(d.dataset.metric,d.dataset.person,Number(b.dataset.mgmtDetailPage));return;}
+ if(b.hasAttribute("data-mgmt-detail")){await mgmtDetail(b.dataset.mgmtDetail,b.dataset.mgmtPerson||"");return;}
+ if(b.hasAttribute("data-mgmt-team")){Object.assign(p,{team:b.dataset.mgmtTeam,page:1,search:"",role:"",sort:"name",order:"asc"});await mgmtRefresh();return;}
+ if(b.hasAttribute("data-mgmt-sort")){const k=b.dataset.mgmtSort;p.order=p.sort===k&&p.order==="desc"?"asc":"desc";p.sort=k;p.page=1;}
+ else if(b.hasAttribute("data-mgmt-page"))p.page=Number(b.dataset.mgmtPage);
+ else{p.search=$("#mgmtSearch")?.value||"";p.page=1;}await mgmtRefresh();
+});
+document.addEventListener("change",async event=>{
+ const p=state.managementDashboard,key=event.target.id;if(!["mgmtTeam","mgmtDepartment","mgmtLocation","mgmtRole","mgmtSort"].includes(key))return;
+ if(key==="mgmtTeam"){p.team=event.target.value;p.role="";p.search="";}
+ if(key==="mgmtDepartment"){p.department=event.target.value;p.team="";p.role="";p.search="";}
+ if(key==="mgmtLocation")p.location=event.target.value;
+ if(key==="mgmtRole")p.role=event.target.value;
+ if(key==="mgmtSort"){p.sort=event.target.value;p.order="desc";}
+ p.page=1;await mgmtRefresh();
+});
+document.addEventListener("keydown",async event=>{
+ if(event.key==="Enter"&&event.target.id==="mgmtSearch"){event.preventDefault();state.managementDashboard.search=event.target.value;state.managementDashboard.page=1;await mgmtRefresh();}
+});
+
+
 function renderMaintenanceData() {
   const personal = state.maintenancePersonalStats || { metrics: {}, period: {}, trend: [], composition: {}, teamComparison: {}, departmentComparison: {}, groupComparison: {}, teamRanking: {} };
+  normalizeManagementView();
   const view = state.maintenanceDataView || "personal";
   const monthText = String(personal.period?.month || state.maintenanceMonth || "").replace("-", "年") + "月";
-  const toolbar = `<div class="maintenance-data-toolbar"><div class="maintenance-data-subtabs" role="tablist">${[["personal", "个人"], ["team", "班组"], ["group", "人员分组"]].map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-data-view="${key}">${label}</button>`).join("")}</div><label class="maintenance-data-month"><span>统计月份</span><input id="maintenanceDataMonth" type="month" value="${escapeHtml(state.maintenanceMonth || "")}"></label></div>`;
-  if (view !== "personal") return `<section class="maintenance-data-dashboard">${toolbar}<div class="maintenance-data-placeholder"><strong>${view === "team" ? "班组数据" : "人员分组数据"}</strong><span>页面结构已预留，后续继续设计。</span></div></section>`;
+  const toolbar = `<div class="maintenance-data-toolbar"><div class="maintenance-data-subtabs" role="tablist">${managementViews().map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-data-view="${key}">${label}</button>`).join("")}</div><label class="maintenance-data-month"><span>统计月份</span><input id="maintenanceDataMonth" type="month" value="${escapeHtml(state.maintenanceMonth || "")}"></label></div>`;
+  if (view !== "personal") return `<section class="maintenance-data-dashboard">${toolbar}${mgmtDisplay()}</section>`;
   const metrics = personal.metrics || {};
   const compositionPeriod = state.maintenanceCompositionPeriod === "month" ? "month" : "day";
   const chartView = state.maintenanceDataChartView === "trend" ? "trend" : "composition";
@@ -5596,7 +5753,7 @@ async function openStandardReview(id){
   // Verify access before leaving the management form; failed navigation retains its inputs.
   await apiRequest(`/maintenance/standard-reviews/${encodeURIComponent(id)}`);
   if(state.user.id!==accountId)throw new Error('账户已切换，请重新打开标准评议');
-  state.maintenanceStandardReviewEnabled=true;state.maintenanceStandardNotificationsEnabled=capability.notificationsEnabled===true;state.maintenanceStandardReviewCapsUser=accountId;
+  state.maintenanceStandardReviewEnabled=true;state.maintenanceStandardNotificationsEnabled=capability.notificationsEnabled===true;state.maintenanceStandardReviewCapsUser=maintenanceCapabilityIdentity();
   state.maintenanceStandardReviewInitialId=id;state.maintenanceTab='standardReviews';
   await refreshMaintenance();
 }
@@ -5705,7 +5862,7 @@ function renderMaintenance() {
   }
   if(state.maintenanceTab==='corrections'){
     const root=panel.querySelector('[data-correction-workbench]'),accountId=state.user.id;state.maintenanceCorrectionControllerUser=accountId;
-    import('./nonroutine-correction-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
+    import('./nonroutine-correction-workbench.mjs?v=20261231-settlement-status').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='publications'){
     const root=panel.querySelector('[data-publication-workbench]'),accountId=state.user.id;state.maintenancePublicationControllerUser=accountId;
@@ -7563,7 +7720,7 @@ function maintenanceSubtaskRowsFromRows(rows) {
     title: indexOf(["工作标题", "工卡名称", "标题"]),
     category: indexOf(["非例行类别", "工作类别", "类别"]),
     standardHours: indexOf(["标准工时"]),
-    reportExplanation: indexOf(["工作描述", "工作范围", "报工说明", "内容"]),
+    reportExplanation: indexOf(["工作描述", "工作内容及范围", "工作范围", "报工说明", "内容"]),
     priority: indexOf(["优先级"]),
     remark: indexOf(["备注"])
   };
@@ -7821,6 +7978,7 @@ async function refreshMaintenanceAfterTabSwitch() {
 
 async function refreshMaintenanceFromSync(version = 0, retry = 0) {
   const nextVersion = Number(version || 0);
+  if(typeof markMaintenanceReadDirty==="function"&&(!nextVersion||nextVersion>Number(state.maintenanceSyncVersion||0)))markMaintenanceReadDirty();
   // Home has its own snapshot version; loading the execution list must not consume its update.
   if ((state.activePage === "homePage" || state.homeMaintenanceState)
     && (!nextVersion || nextVersion > homeDataService.maintenanceVersion || state.homeMaintenanceState === "error")) {
@@ -7908,10 +8066,12 @@ function startMaintenanceSync() {
   if (state.maintenanceEventSource) return;
   const source = new EventSource(`${API_BASE_URL}/maintenance/events`);
   source.onopen = () => {
+    if(state.maintenanceEventSource!==source)return;
     state.maintenanceSseConnected = true;
     stopMaintenancePolling();
   };
   source.addEventListener("maintenance", event => {
+    if(state.maintenanceEventSource!==source)return;
     try {
       const data = JSON.parse(event.data || "{}");
       state.maintenanceSseConnected = true;
@@ -7920,7 +8080,13 @@ function startMaintenanceSync() {
       refreshMaintenanceFromSync(data.version).catch(() => {});
     } catch {}
   });
+  source.addEventListener("access-revoked",()=>{
+    if(state.maintenanceEventSource!==source)return;
+    stopMaintenanceSync();
+    handleAuthExpired("维修访问权限或登录状态已变化。");
+  });
   source.onerror = () => {
+    if(state.maintenanceEventSource!==source)return;
     source.close();
     if (state.maintenanceEventSource === source) state.maintenanceEventSource = null;
     state.maintenanceSseConnected = false;
@@ -10269,8 +10435,10 @@ document.addEventListener("click", async event => {
   }
   const maintenanceDataView = event.target.closest("[data-maint-data-view]");
   if (maintenanceDataView) {
+    mgmtInvalidate(true);
     state.maintenanceDataView = maintenanceDataView.dataset.maintDataView || "personal";
-    renderMaintenance();
+    normalizeManagementView();
+    await refreshMaintenance();
     return;
   }
   const maintenanceDataRange = event.target.closest("[data-maint-data-range]");
@@ -10914,6 +11082,7 @@ document.addEventListener("click", event => {
 
 async function performLogout() {
   if(!canLeaveCorrectionWorkbench())return;
+  mgmtInvalidate(true);
   state.maintenanceWorkflowController?.destroy();state.maintenanceWorkflowController=null;state.maintenanceWorkflowControllerUser=null;
   document.querySelector('[data-workflow-workbench]')?.remove();
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;state.maintenanceCorrectionControllerUser=null;

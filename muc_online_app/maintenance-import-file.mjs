@@ -125,7 +125,7 @@ const columns = {
   locationName: ["作业地点", "作业地点（不输入默认为青岛）", "作业地点(不输入默认为青岛)"],
   chapter: ["ATA", "章节", "工卡编号", "工卡号"], title: ["工作标题", "工卡名称", "标题", "工作名称"],
   category: ["非例行类别", "工作类别", "类别"], standardHours: ["标准工时", "申请工时"],
-  reportExplanation: ["工作内容及范围", "工作范围", "报工说明", "内容", "content", "workScope"], standardId: ["标准ID"], standardVersion: ["标准版本"],
+  reportExplanation: ["工作内容及范围", "工作描述", "工作范围", "报工说明", "内容", "content", "workScope"], standardId: ["标准ID"], standardVersion: ["标准版本"],
   priority: ["优先级"], remark: ["备注"]
 };
 

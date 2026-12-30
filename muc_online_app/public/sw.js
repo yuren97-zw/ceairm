@@ -1,10 +1,11 @@
-const CACHE_NAME = "airline-operations-center-shell-v121";
+const CACHE_NAME = "airline-operations-center-shell-v123";
 const APP_SHELL = [
   "/",
   "/login",
   "/dashboard",
   "/config.js",
-  "/app.js?v=personal-test-run-v1",
+  "/app.js?v=management-dashboard-v2-opt",
+  "/maintenance-management-dashboard-ui.mjs?v=20261230",
   "/maintenance-allocation-categories.mjs?v=20261222-category-closure-p3",
   "/maintenance-workspace.css?v=20261221-subpages",
   "/maintenance-workspace-ui.mjs?v=20261204-workspace-r3",
@@ -14,7 +15,7 @@ const APP_SHELL = [
   "/nonroutine-finalization-view.mjs?v=20261222-category-display",
   "/maintenance-standard-import-workbench.mjs?v=equal-main-v1",
   "/nonroutine-notification-view.mjs?v=20261204-workspace-r3",
-  "/nonroutine-correction-workbench.mjs?v=20261222-category-display",
+  "/nonroutine-correction-workbench.mjs?v=20261231-settlement-status",
   "/performance-ledger.mjs?v=20261221-subpages",
   "/maintenance-period-workbench.mjs?v=20261204-workspace-r3",
   "/maintenance-cross-period-workbench.mjs?v=20261204-workspace-r3",

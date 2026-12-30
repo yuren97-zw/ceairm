@@ -1,3 +1,4 @@
+import {createManagementDashboard} from './maintenance-management-dashboard.mjs';
 import {aircraftScopeMatches, listedAircraftGroup, nonroutineAircraftGroup, sameAircraftScope, storedScopeGroups} from './maintenance-nonroutine-aircraft.mjs';
 import {permissionHelp} from './permission-descriptions.mjs';
 import {loginAuditFilters,readLoginAudit,loginAuditXlsx} from './login-audit.mjs';
@@ -286,12 +287,41 @@ function maintenanceSyncVersion() {
   return Number(db.prepare("select version from maintenance_sync_state where id=1").get()?.version || 0);
 }
 
+function closeMaintenanceEvent(client,revoked=false){
+  if(!maintenanceEventClients.delete(client))return;
+  clearInterval(client.heartbeat);
+  try{
+    if(revoked&&!client.res.destroyed&&!client.res.writableEnded)client.res.write('event: access-revoked\ndata: {}\n\n');
+    client.res.end();
+  }catch{}
+}
+function writeMaintenanceEvent(client,message){
+  const res=client.res;
+  if(res.destroyed||res.writableEnded||res.writableLength>65536){closeMaintenanceEvent(client);return;}
+  try{
+    // Revalidate existing permission/session before every signal and heartbeat.
+    // The readonly auth path cannot change session state inside a business write.
+    const user=currentUser(client.req,{readOnly:true});
+    if(user.id!==client.userId||!maintenanceHasAccess(user)||user.mustChangePassword){closeMaintenanceEvent(client,true);return;}
+    res.write(message);
+  }catch{closeMaintenanceEvent(client);}
+}
+function connectMaintenanceEvents(req,res,login){
+  res.writeHead(200,{"Content-Type":"text/event-stream; charset=utf-8","Cache-Control":"no-cache, no-transform","Connection":"keep-alive","X-Accel-Buffering":"no"});
+  res.write(`retry: 3000\nevent: maintenance\ndata: ${JSON.stringify({type:"maintenance.connected",version:maintenanceSyncVersion()})}\n\n`);
+  const client={req,res,userId:login.id,heartbeat:null};
+  maintenanceEventClients.add(client);
+  client.heartbeat=setInterval(()=>writeMaintenanceEvent(client,": keepalive\n\n"),25000);
+  client.heartbeat.unref?.();
+  const disconnect=()=>{clearInterval(client.heartbeat);maintenanceEventClients.delete(client);};
+  req.on("close",disconnect);res.on("close",disconnect);
+}
 function bumpMaintenanceVersion(flightId = "", eventType = "maintenance.updated") {
   const stamp = now();
   db.prepare("update maintenance_sync_state set version=version+1,updated_at=? where id=1").run(stamp);
   const payload = JSON.stringify({ type: eventType, flightId, version: maintenanceSyncVersion(), updatedAt: stamp });
   for (const client of maintenanceEventClients) {
-    try { client.write(`event: maintenance\ndata: ${payload}\n\n`); } catch { maintenanceEventClients.delete(client); }
+    writeMaintenanceEvent(client,`event: maintenance\ndata: ${payload}\n\n`);
   }
   return JSON.parse(payload);
 }
@@ -501,22 +531,21 @@ function sessionCookie(value, maxAge = 604800) {
   return parts.join("; ");
 }
 
-function currentUser(req) {
+function currentUser(req,{readOnly=false}={}) {
   const sid = parseCookies(req)[sessionCookieName];
   const savedSession = sid ? db.prepare("select user_id,credential_version from sessions where id=? and expires_at>?").get(sid, now()) : null;
   if (!savedSession?.user_id) {
-    if (sid) sessions.delete(sid);
+    if (sid&&!readOnly) sessions.delete(sid);
     return toUser(null);
   }
   const row = db.prepare("select * from users where id=?").get(savedSession.user_id);
   const active = row && (row.status || "active") !== "disabled" && !isDeletedAccountPerson(row);
   const currentVersion = Number(row?.credential_version || 1);
   if (!active || currentVersion !== Number(savedSession.credential_version || 1)) {
-    sessions.delete(sid);
-    db.prepare("delete from sessions where id=?").run(sid);
+    if(!readOnly){sessions.delete(sid);db.prepare("delete from sessions where id=?").run(sid);}
     return toUser(null);
   }
-  sessions.set(sid, row.id);
+  if(!readOnly)sessions.set(sid, row.id);
   return toUser(row);
 }
 
@@ -3021,7 +3050,7 @@ function maintenanceCorrectionQualified(accountId,permission){
   if(!row)return null;const user=toUser(row);return maintenanceCorrectionCan(user,permission)?{accountId:user.id,personId:user.personId,permissions:user.rbacPermissions,scopes:user.dataScopes}:null;
 }
 function maintenanceCorrections(){return createNonroutineCorrections({db,independent:performanceActive(),transaction:maintenanceTransaction,can:maintenanceCorrectionCan,qualifiedAccount:maintenanceCorrectionQualified,
-  loadSource:maintenanceCorrectionSource,periodState:month=>maintenanceHourPeriods().state(month),clock:now,randomId,
+  settlementStatus:(row,user)=>performanceLedger().correctionStatus(row,user),loadSource:maintenanceCorrectionSource,periodState:month=>maintenanceHourPeriods().state(month),clock:now,randomId,
   allocate(source,input){
     const policy=frozenNonroutineFinalPolicy({policy_json:JSON.stringify(source.policy)},source.decision.category,input.participants);
     const assignments=projectRecognitionAllocations(source.assignments,input.participants);if(!assignments)return null;
@@ -7421,10 +7450,13 @@ function normalizeMaintenanceReportEntries(rawEntries, allowedRoles, { ownerType
   return entries;
 }
 
-function maintenanceReportsView(flightId, user) {
+function maintenanceReportsView(flightId, user, {readOnly=false}={}) {
   const flightRow = db.prepare("select * from maintenance_flights where id=?").get(flightId);
   if (!flightRow) return null;
-  if (!maintenanceCanSubmitReport(user, flightId) && !maintenanceCanManage(user)) throw maintenanceDispatchError("只能查看与自己相关的维修机会报工");
+  if (!maintenanceCanSubmitReport(user, flightId) && !maintenanceCanManage(user)) {
+    if(readOnly)return null; // indistinguishable from a missing object in GET only
+    throw maintenanceDispatchError("只能查看与自己相关的维修机会报工");
+  }
   const flight = publicMaintenanceFlight(flightRow);
   const routineRoles = maintenanceRolesForOpportunity(flight.workKind || flight.workType).filter(role => role !== "放行");
   const routineAssignments = flight.assignments.filter(row => row.role !== "放行");
@@ -10531,16 +10563,7 @@ async function routeRequestMain(req, res) {
       const login = requireLogin(req, res);
       if (!login) return;
       if (!maintenanceHasAccess(login)) return send(res, 403, { error: "当前账号没有维修管控权限" });
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no"
-      });
-      res.write(`retry: 3000\nevent: maintenance\ndata: ${JSON.stringify({ type: "maintenance.connected", version: maintenanceSyncVersion() })}\n\n`);
-      maintenanceEventClients.add(res);
-      const heartbeat = setInterval(() => { try { res.write(": keepalive\n\n"); } catch {} }, 25000);
-      req.on("close", () => { clearInterval(heartbeat); maintenanceEventClients.delete(res); });
+      connectMaintenanceEvents(req,res,login);
       return;
     }
     if (url.pathname === "/api/maintenance/locations" && method === "GET") {
@@ -10663,7 +10686,7 @@ async function routeRequestMain(req, res) {
       const executor = requireLogin(req, res);
       if (!executor) return;
       if (!maintenanceCanExecute(executor)) return send(res, 403, { error: "当前账号没有查看本人维修任务的权限" });
-      const report = maintenanceReportsView(routeParam(maintenanceReportsRoute[1]), executor);
+      const report = maintenanceReportsView(routeParam(maintenanceReportsRoute[1]), executor,{readOnly:true});
       if (!report) return send(res, 404, { error: "未找到维修机会" });
       return send(res, 200, { report });
     }
@@ -11116,6 +11139,18 @@ async function routeRequestMain(req, res) {
       audit(manager, "maintenance_update_rules", "maintenance", "rules", `${rows.length} 条`);
       bumpMaintenanceVersion("", "maintenance.rules.updated");
       return send(res, 200, { rules: maintenanceRulesResponse(), aircraftHours: maintenanceAircraftConfig() });
+    }
+    if (method === "GET" && ["/api/maintenance/stats/management", "/api/maintenance/stats/management/export.xlsx"].includes(url.pathname)) {
+      const login=requireLogin(req,res);if(!login)return;
+      const params=Object.fromEntries(url.searchParams.entries());
+      const service=createManagementDashboard({db,hasRbac,scopePredicate:actionScopePredicate,correctionStatuses:rows=>performanceLedger().correctionStatuses(rows),defaultLocationId:defaultMaintenanceLocationId});
+      if(url.pathname.endsWith(".xlsx")){
+        const data=service.read(params,login,{exporting:true});
+        const book=testRunWorkbook([{name:"管理统计",rows:[["人员或班组","班组","岗位","有效人班","例行工时","非例行工时","确认工时","人班均","放行架次","试车架次","待复核工时","待处理机会"],...data.rows.map(r=>[r.name,r.team,r.role||"",r.effectiveShifts??"待核实",r.routine,r.nonroutine,r.confirmed,r.rate??"待核实",r.release,r.trial,r.pending,r.outstanding??""])]}]);
+        audit(login,"maintenance_management_export","maintenance",data.month,JSON.stringify({view:data.view,count:data.rows.length}));
+        return sendBinary(res,200,book,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",{"Content-Disposition":"attachment; filename=maintenance-management.xlsx","Cache-Control":"no-store"});
+      }
+      return send(res,200,service.read(params,login));
     }
     if (method === "GET" && url.pathname === "/api/maintenance/stats") {
       const login = requireLogin(req, res);
@@ -12630,16 +12665,7 @@ async function routeRequestMaintenance(req, res) {
       const login = requireLogin(req, res);
       if (!login) return;
       if (!maintenanceHasAccess(login)) return send(res, 403, { error: "当前账号没有维修管控权限" });
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        "Connection": "keep-alive",
-        "X-Accel-Buffering": "no"
-      });
-      res.write(`retry: 3000\nevent: maintenance\ndata: ${JSON.stringify({ type: "maintenance.connected", version: maintenanceSyncVersion() })}\n\n`);
-      maintenanceEventClients.add(res);
-      const heartbeat = setInterval(() => { try { res.write(": keepalive\n\n"); } catch {} }, 25000);
-      req.on("close", () => { clearInterval(heartbeat); maintenanceEventClients.delete(res); });
+      connectMaintenanceEvents(req,res,login);
       return;
     }
     if (url.pathname === "/api/maintenance/locations" && method === "GET") {
@@ -13152,7 +13178,7 @@ async function routeRequestMaintenance(req, res) {
       const executor = requireLogin(req, res);
       if (!executor) return;
       if (!maintenanceCanExecute(executor)) return send(res, 403, { error: "当前账号没有查看本人维修任务的权限" });
-      const report = maintenanceReportsView(routeParam(maintenanceReportsRoute[1]), executor);
+      const report = maintenanceReportsView(routeParam(maintenanceReportsRoute[1]), executor,{readOnly:true});
       if (!report) return send(res, 404, { error: "未找到维修机会" });
       return send(res, 200, { report });
     }
@@ -13805,6 +13831,18 @@ async function routeRequestMaintenance(req, res) {
       });
       bumpMaintenanceVersion("", "maintenance.rules.updated");
       return send(res,200,maintenanceRulesEnvelope());
+    }
+    if (method === "GET" && ["/api/maintenance/stats/management", "/api/maintenance/stats/management/export.xlsx"].includes(url.pathname)) {
+      const login=requireLogin(req,res);if(!login)return;
+      const params=Object.fromEntries(url.searchParams.entries());
+      const service=createManagementDashboard({db,hasRbac,scopePredicate:actionScopePredicate,correctionStatuses:rows=>performanceLedger().correctionStatuses(rows),defaultLocationId:defaultMaintenanceLocationId});
+      if(url.pathname.endsWith(".xlsx")){
+        const data=service.read(params,login,{exporting:true});
+        const book=testRunWorkbook([{name:"管理统计",rows:[["人员或班组","班组","岗位","有效人班","例行工时","非例行工时","确认工时","人班均","放行架次","试车架次","待复核工时","待处理机会"],...data.rows.map(r=>[r.name,r.team,r.role||"",r.effectiveShifts??"待核实",r.routine,r.nonroutine,r.confirmed,r.rate??"待核实",r.release,r.trial,r.pending,r.outstanding??""])]}]);
+        audit(login,"maintenance_management_export","maintenance",data.month,JSON.stringify({view:data.view,count:data.rows.length}));
+        return sendBinary(res,200,book,"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",{"Content-Disposition":"attachment; filename=maintenance-management.xlsx","Cache-Control":"no-store"});
+      }
+      return send(res,200,service.read(params,login));
     }
     if (method === "GET" && url.pathname === "/api/maintenance/stats") {
       const login = requireLogin(req, res);

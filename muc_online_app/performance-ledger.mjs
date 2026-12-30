@@ -49,7 +49,7 @@ export function createLedger({db,clock,current,qualify}){
     }
     return result;
   }
-  function plan(initial=false){
+  function plan(initial=false,evidence=null){
     const facts=sources(), heads=new Map(),anchors=new Map(),frozen=closed(),today=current();
     if(!initial)for(const r of all(`select l.* from performance_lines l join
       (select source_id,max(revision) rev from performance_lines group by source_id) m
@@ -86,6 +86,7 @@ export function createLedger({db,clock,current,qualify}){
         if(Number(r.amount)!==(last?.amount||0))fail('结算明细与来源余额不一致，请核对 '+r.source_id);
       }
     }
+    if(evidence)Object.assign(evidence,{facts,heads,blocked});
     return {changes:changes.filter(x=>!blocked.has((x.after||x.before).owner)),waiting};
   }
   function apply(changes,actor,reason,initial=false){
@@ -139,6 +140,63 @@ export function createLedger({db,clock,current,qualify}){
     const allowed=key=>qualify(user.id,'maintenance.hours.period.'+key);
     if(!allowed('view')||!allowed('ledger'))fail('无全维修范围绩效查看权限',403);
     return {close:!!allowed('close'),reopen:!!allowed('reopen')};
+  }
+  // A read-only projection of the SAME planner; not a settlement command.
+  // Callers must scope correction rows before requesting aggregate status.
+  function correctionStatuses(rows){
+    const result=new Map(),posted=rows.filter(row=>row.state==='POSTED');
+    for(const row of rows)result.set(row.id,{status:row.state==='POSTED'?'UNVERIFIED':'NOT_POSTED'});
+    if(!posted.length)return result;
+    try{
+      if(!enabled()){for(const row of posted)result.set(row.id,{status:'DISABLED'});return result;}
+      const evidence={},issues=plan(false,evidence),changes=new Set(issues.changes.map(x=>x.id));
+      const deltas=new Map(),booked=new Map();
+      const batches=(items,cb)=>{for(let i=0;i<items.length;i+=200)cb(items.slice(i,i+200));};
+      batches(posted.map(row=>row.id),ids=>{
+        for(const d of all('select * from maintenance_nonroutine_correction_deltas where correction_id in ('+ids.map(()=>'?').join(',')+')',...ids)){
+          if(!deltas.has(d.correction_id))deltas.set(d.correction_id,[]);
+          deltas.get(d.correction_id).push(d);
+        }
+      });
+      batches([...deltas.values()].flat().map(d=>d.id),ids=>{
+        for(const l of all('select l.source_id,l.revision,l.amount,l.settlement_month,e.stamp from performance_lines l join performance_events e on e.seq=l.event_no where l.source_id in ('+ids.map(()=>'?').join(',')+') order by l.source_id,l.revision',...ids)){
+          if(!booked.has(l.source_id))booked.set(l.source_id,[]);
+          booked.get(l.source_id).push(l);
+        }
+      });
+      for(const row of posted){
+        const entries=deltas.get(row.id)||[];
+        // A POSTED correction always has at least one nonzero signed row.
+        // Net zero role reallocations still have distinct signed entries.
+        if(!entries.length||!row.posted_at)continue;
+        if(entries.some(d=>{
+          const f=evidence.facts.get(d.id);
+          return !f||f.correction!==row.id||f.owner!==row.subtask_id||f.flight!==row.flight_id||
+            f.person!==d.person_id||f.role!==d.role||(f.team||'')!==(d.team||'')||f.date.slice(0,7)!==row.work_month||
+            f.amount!==Math.round(Number(d.hours)*100);
+        }))continue;
+        if(evidence.blocked.has(row.subtask_id)&&entries.some(d=>!evidence.heads.has(d.id)||changes.has(d.id)||issues.waiting.some(x=>x.id===d.id)||!sameAttribution(JSON.parse(evidence.heads.get(d.id).after_json)||{},evidence.facts.get(d.id))||JSON.parse(evidence.heads.get(d.id).after_json)?.amount!==evidence.facts.get(d.id).amount)){
+          result.set(row.id,{status:'NO_OPEN_PERIOD'});continue;
+        }
+        if(entries.some(d=>changes.has(d.id))){result.set(row.id,{status:'PENDING_SYNC'});continue;}
+        const months=new Set(),stamps=[];
+        let complete=true;
+        for(const d of entries){
+          const head=evidence.heads.get(d.id),fact=evidence.facts.get(d.id),history=booked.get(d.id)||[],last=history.at(-1),after=head&&JSON.parse(head.after_json);
+          if(!head||!after||!last||Number(last.revision)!==Number(head.revision)||!sameAttribution(after,fact)||after.amount!==fact.amount||!last.stamp){complete=false;break;}
+          const totals=new Map();
+          for(const l of history)totals.set(l.settlement_month,(totals.get(l.settlement_month)||0)+Number(l.amount));
+          for(const [month,amount] of totals)if(amount)months.add(month);
+          stamps.push(last.stamp);
+        }
+        if(complete&&months.size)result.set(row.id,{status:'SYNCED',months:[...months].sort(),syncedAt:stamps.sort().at(-1)});
+      }
+    }catch{/* no ledger evidence is safer than claiming success; never writes/retries */}
+    return result;
+  }
+  function correctionStatus(row,user){
+    try{rights(user);}catch{return {status:'NO_ACCESS'};}
+    return {...(correctionStatuses([row]).get(row.id)||{status:'UNVERIFIED'}),checkedAt:clock()};
   }
   function inbox(user){
     rights(user);
@@ -219,7 +277,7 @@ export function createLedger({db,clock,current,qualify}){
     log(action==='close'?'封账':'重新开放',month,user.id,reason,{rows:v.rows,totals:v.totals,review:v.review,
       delta:v.totals.total-(prior?.totals.total||0),previous:prior?.seq||null});
   }
-  return {enabled,view,change,inbox,reconcile,issue,rights};
+  return {enabled,view,change,inbox,reconcile,issue,rights,correctionStatuses,correctionStatus};
 }
 
 export function performanceTables(data,version){
