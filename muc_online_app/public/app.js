@@ -4620,14 +4620,14 @@ function renderMaintenanceAircraftHours() {
   const editable = hasRbac('maintenance.rules.manage');
   if (!config.groups.length) return `<div class="mw-matrix-empty"><p class="mw-hint">暂无机型组。标准工时未配置。</p>${editable ? '<button type="button" class="btn secondary" data-aircraft-add>＋机型组</button>' : ''}</div>`;
   return `<div class="mw-aircraft-scroll" style="overflow-x:auto;max-width:100%;overscroll-behavior-x:contain"><div style="display:flex;gap:12px;width:max-content;min-width:100%;padding:12px">
-    <div class="mw-aircraft-labels" style="flex:none;width:90px">${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center">${escapeHtml(opportunity)}</div>`).join('')}</div>
+    <div class="mw-aircraft-labels" style="flex:none;width:90px">${maintenanceOpportunityOptions.map(opportunity => `<div class="mw-aircraft-row">${escapeHtml(opportunity)}</div>`).join('')}</div>
     ${config.groups.map(group => `<div data-aircraft-group="${escapeHtml(group.id)}" style="flex:none;width:210px">
       <div class="mw-aircraft-group-head">
         <input aria-label="机型组名称" data-aircraft-name value="${escapeHtml(group.name)}" placeholder="机型组名称" ${editable ? '' : 'disabled'}>
         <input aria-label="机型代码（空格分隔）" data-aircraft-codes value="${escapeHtml(Array.isArray(group.codes) ? group.codes.join(' ') : group.codes)}" placeholder="如 32N 320 325" ${editable ? '' : 'disabled'}>
         <div class="mw-aircraft-group-actions"><label><input type="checkbox" data-aircraft-enabled ${group.enabled !== false ? 'checked' : ''} ${editable ? '' : 'disabled'}>启用</label>${editable ? `<button type="button" class="btn secondary" data-aircraft-remove="${escapeHtml(group.id)}">删除组</button>` : ''}</div>
       </div>
-      ${maintenanceOpportunityOptions.map(opportunity => `<div style="height:44px;display:flex;align-items:center;gap:6px"><input style="width:160px" type="number" min="0.01" step="0.01" aria-label="${escapeHtml(group.name)} ${escapeHtml(opportunity)}标准工时" data-aircraft-hours="${escapeHtml(opportunity)}" value="${escapeHtml(group.hours?.[opportunity] ?? '')}" placeholder="未配置" ${editable ? '' : 'disabled'}><small>小时</small></div>`).join('')}
+      ${maintenanceOpportunityOptions.map(opportunity => `<div class="mw-aircraft-row"><input style="width:160px" type="number" min="0.01" step="0.01" aria-label="${escapeHtml(group.name)} ${escapeHtml(opportunity)}标准工时" data-aircraft-hours="${escapeHtml(opportunity)}" value="${escapeHtml(group.hours?.[opportunity] ?? '')}" placeholder="未配置" ${editable ? '' : 'disabled'}><small>小时</small></div>`).join('')}
     </div>`).join('')}
     ${editable ? '<button type="button" class="btn secondary" style="align-self:flex-start" data-aircraft-add>＋机型组</button>' : ''}
   </div></div>`;
@@ -5649,9 +5649,13 @@ function renderMaintenance() {
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;
   state.maintenanceWorkflowController?.destroy();state.maintenanceWorkflowController=null;
   const body = state.maintenanceTab==='workflows'?'<section class="data-panel" data-workflow-workbench></section>':state.maintenanceTab==='corrections'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="corrections" data-correction-workbench></section>':state.maintenanceTab==='publications'?'<section class="data-panel" data-publication-workbench></section>':state.maintenanceTab==='standards'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="standards" data-standard-workbench></section>':state.maintenanceTab==='periods'?'<section class="data-panel" data-maint-workspace data-maint-ui-v2="periods" data-period-workbench></section>':['reviews','standardReviews'].includes(state.maintenanceTab)?`<section class="data-panel" data-maint-workspace ${state.maintenanceTab==='reviews'?'data-maint-ui-v2="reviews"':''} data-review-workbench></section>`:{ dispatch: renderMaintenanceDispatch, execute: renderMaintenanceExecute, data: renderMaintenanceData, report: renderMaintenanceReport, hours: renderMaintenanceHours }[state.maintenanceTab]?.() || "";
-  const unifiedUi = ["hours","reviews","periods","corrections","standards"].includes(state.maintenanceTab);
-  const html = `<div class="maintenance-tabs"${unifiedUi?" data-maint-ui-tabs":""}>${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
-  if (state.maintenanceTab !== "dispatch" || !updateDispatchResults(panel, html)) panel.innerHTML = html;
+  const html = `<div class="maintenance-tabs">${tabs.map(([key, label]) => `<button class="chip ${state.maintenanceTab === key ? "active" : ""}" type="button" data-maint-tab="${key}">${label}</button>`).join("")}</div>${body}`;
+  if (state.maintenanceTab !== "dispatch" || !updateDispatchResults(panel, html)) {
+    // Replacing the panel also recreates its horizontally scrolled tab strip.
+    const tabOffset = panel.querySelector(":scope > .maintenance-tabs")?.scrollLeft || 0;
+    panel.innerHTML = html;
+    if (tabOffset) panel.querySelector(":scope > .maintenance-tabs").scrollLeft = tabOffset;
+  }
   if (state.maintenanceTab === "data" && panel.querySelector('[data-test-run-panel="own"]')) loadPersonalTestRuns();
   state.maintenanceRuleHistoryController?.destroy();state.maintenanceRuleHistoryController=null;
   if(state.maintenanceTab==='hours'){const root=panel.querySelector('[data-rule-history-workbench]'),accountId=state.user.id;if(root)import('./maintenance-rule-history-view.mjs?v=20261221-subpages').then(module=>{if(root.isConnected&&state.user.id===accountId&&state.maintenanceTab==='hours')state.maintenanceRuleHistoryController=module.createRuleHistoryView({root,api:apiRequest,escapeHtml,accountId,currentAccount:()=>state.user.id});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});}

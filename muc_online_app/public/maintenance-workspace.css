@@ -214,30 +214,41 @@
 [data-maint-workspace] .nr-changed,[data-zero-note] {background:#fff5e5;color:#79460a}
 
 /* Unified controls for the five maintenance workspaces only. */
-#maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) {
+#maintenancePanel [data-maint-ui-v2] {
   --mu-control:36px;
-  --mu-radius:7px;
-  --mu-space:8px;
-  --mu-font:14px;
+  --mu-radius:6px;
+  --mu-space:6px;
+  --mu-font:12px;
+  --mu-button-font:var(--mu-font);
+  --mu-row:calc(var(--mu-control) + 8px);
+  padding:12px;
+  min-width:0;
 }
-#maintenancePanel [data-maint-ui-tabs] {gap:var(--mu-space);padding-block:3px 5px}
-#maintenancePanel [data-maint-ui-v2] {padding:14px;min-width:0;border-radius:10px}
-#maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) :is(button:not(.mw-item):not(.icon-btn),input:not([type=checkbox],[type=radio],[type=range],[type=hidden]),select) {
+/* Match the dispatch toolbar at its compact and stacked breakpoints. */
+@media(max-width:1000px) {
+  #maintenancePanel [data-maint-ui-v2] {--mu-button-font:11px;--mu-space:5px}
+}
+@media(max-width:760px) {
+  #maintenancePanel [data-maint-ui-v2] {--mu-button-font:13px;--mu-space:6px}
+}
+#maintenancePanel [data-maint-ui-v2] :is(button:not(.mw-item):not(.icon-btn),input:not([type=checkbox],[type=radio],[type=range],[type=hidden]),select) {
   box-sizing:border-box;min-height:var(--mu-control);font-size:var(--mu-font);line-height:1.25;border-radius:var(--mu-radius);
 }
-#maintenancePanel [data-maint-ui-tabs] .chip,
 #maintenancePanel [data-maint-ui-v2] button:not(.mw-item):not(.icon-btn) {
   display:inline-flex;align-items:center;justify-content:center;min-width:0;padding:6px 11px;white-space:normal;
+  font-size:var(--mu-button-font);
 }
-#maintenancePanel [data-maint-ui-tabs] .chip {flex:none;white-space:nowrap}
 #maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio],[type=range],[type=hidden]),select) {padding-block:5px}
+#maintenancePanel [data-maint-ui-v2] input:is([type=search],[name$="search" i]) {
+  height:max(42px,var(--mu-control));
+}
 #maintenancePanel [data-maint-ui-v2] textarea {min-height:4.5em;border-radius:var(--mu-radius)}
 #maintenancePanel [data-maint-ui-v2] .mw-filter {gap:var(--mu-space);background:#f4f7fa}
 #maintenancePanel [data-maint-ui-v2] .mw-filter label {overflow-wrap:normal}
 #maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio]),select,textarea):focus {
   outline:2px solid var(--brand,#0f5f7a);outline-offset:1px;
 }
-#maintenancePanel [data-maint-ui-v2] :is(.mw-heading,.mw-workbench-heading) h3 {font-size:19px;line-height:1.3}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-heading,.mw-workbench-heading) h3 {font-size:16px;line-height:1.45}
 #maintenancePanel [data-maint-ui-v2] .mw-actions {gap:var(--mu-space)}
 #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-control input {
   border:0;outline:0;margin:0;border-radius:0;background:transparent;
@@ -246,7 +257,7 @@
 #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-group>summary {min-height:var(--mu-control)}
 #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-rule-group>p {padding:8px 11px 0;color:var(--muted)}
 #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row {
-  display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,2.2fr);gap:8px;padding:8px 10px;align-items:center;
+  display:grid;grid-template-columns:minmax(150px,1fr) minmax(0,2.2fr);gap:var(--mu-space);align-items:center;
 }
 #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row p {margin:0}
 #maintenancePanel [data-maint-ui-v2="reviews"] .mw-grid:has(.mw-detail:empty) {grid-template-columns:minmax(0,1fr)}
@@ -255,7 +266,14 @@
 #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-list {border:1px solid var(--line);border-radius:var(--mu-radius);overflow:hidden;margin-block:8px}
 #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row {
   display:grid;grid-template-columns:minmax(0,1.7fr) minmax(0,1fr) minmax(0,.75fr) minmax(0,1fr) auto;
-  gap:var(--mu-space);align-items:center;padding:8px 10px;border-bottom:1px solid var(--line);
+  gap:var(--mu-space);align-items:center;border-bottom:1px solid var(--line);
+}
+/* Single-line rows share a minimum. Long descriptions can wrap. */
+#maintenancePanel [data-maint-ui-v2] :is(.mw-library-row,.mw-item,.maintenance-strategy-row) {
+  min-height:var(--mu-row);padding:4px 10px;box-sizing:border-box;font-size:13px;
+}
+#maintenancePanel [data-maint-ui-v2="hours"] .mw-aircraft-row {
+  display:flex;align-items:center;gap:var(--mu-space);height:var(--mu-row);font-size:13px;
 }
 #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-row:last-child {border-bottom:0}
 #maintenancePanel [data-maint-ui-v2="standards"] .mw-library-columns {background:#f4f7fa;color:var(--muted);font-size:12px;font-weight:600}
@@ -271,8 +289,7 @@
 #maintenancePanel [data-maint-ui-v2] .mw-action-row {display:flex;gap:var(--mu-space);flex-wrap:wrap;align-items:center}
 #maintenancePanel [data-maint-ui-v2] .mw-badge {color:var(--brand,#0f5f7a);background:#e8f4f7;border-radius:5px;padding:2px 6px}
 @media(max-width:680px) {
-  #maintenancePanel :is([data-maint-ui-tabs],[data-maint-ui-v2]) {--mu-control:44px}
-  #maintenancePanel [data-maint-ui-v2] {padding:9px}
+  #maintenancePanel [data-maint-ui-v2] {--mu-control:44px;padding:8px}
   /* Prevent focus auto-zoom without disabling the device's pinch zoom. */
   #maintenancePanel [data-maint-ui-v2] :is(input:not([type=checkbox],[type=radio]),select,textarea) {font-size:16px}
   #maintenancePanel [data-maint-ui-v2="hours"] .maintenance-strategy-row {grid-template-columns:minmax(0,1fr);gap:4px}
@@ -311,7 +328,7 @@
 
 /* Detail, settings and confirmation surfaces for the same five workspaces. */
 #maintenancePanel [data-maint-ui-v2] :is(.mw-subhead,.mw-subhead-row) {font-weight:650;color:var(--ink)}
-#maintenancePanel [data-maint-ui-v2] .mw-subhead {font-size:15px;line-height:1.45;margin:0 0 7px}
+#maintenancePanel [data-maint-ui-v2] .mw-subhead {font-size:14px;line-height:1.45;margin:0 0 7px}
 #maintenancePanel [data-maint-ui-v2] .mw-subhead-row {
   display:flex;align-items:center;justify-content:space-between;gap:var(--mu-space);flex-wrap:wrap;
 }
@@ -320,7 +337,7 @@
   border-radius:var(--mu-radius);padding:10px 12px;margin-block:8px;background:var(--panel,#fff);overflow-wrap:anywhere;
 }
 #maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final)>fieldset {padding:0;margin:0;border:0}
-#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final) legend {font-size:15px;color:var(--ink);font-weight:650}
+#maintenancePanel [data-maint-ui-v2] :is(.mw-subform,.nr-work-final) legend {font-size:14px;color:var(--ink);font-weight:650}
 #maintenancePanel [data-maint-ui-v2] :is(.mw-subsection,[data-mw-disclosure^="preview-"],[data-mw-disclosure^="suggestion-"],.mw-standard-detail>details)>summary {
   min-height:var(--mu-control);align-content:center;color:var(--brand,#0f5f7a);font-weight:600;
   padding-block:3px;overflow-wrap:anywhere;
