@@ -7,13 +7,14 @@ const stateSource=app.slice(app.indexOf('const testRunReportStates='),app.indexO
 function setup(){
  const pending=[],listeners={},state={user:{id:'reviewer',personId:'r1',rbacPermissions:['maintenance.export'],dataScopes:[]}},panels=[];
  let queries=0;
- const document={querySelectorAll(selector){return selector==='[data-test-run-panel]'?panels:panels.map(row=>row.output);},addEventListener(event,fn){listeners[event]=fn;}};
+ const document={querySelectorAll(selector){return selector==='[data-test-run-panel]'?panels:selector==='[data-test-run-team]'?panels.filter(row=>row.dataset.testRunPanel==='manage').map(row=>row.team):panels.map(row=>row.output);},addEventListener(event,fn){listeners[event]=fn;}};
  const context=vm.createContext({state,document,hasRbac:()=>true,escapeHtml:String,URLSearchParams,
   apiRequest(url){queries++;return new Promise(resolve=>pending.push({url,resolve}));},handleAuthExpired(){}});
+ vm.runInContext(app.slice(app.indexOf('function maintenanceAttributionPolicyText(data={})'),app.indexOf('function maintenanceReportFilterOptions()')),context);
  vm.runInContext(stateSource,context);
  function panel(which='manage'){
-  const output={innerHTML:'',replaceChildren(){this.innerHTML='';}},input={value:'',closest:()=>instance,matches:()=>true};
-  const instance={dataset:{testRunPanel:which},output,input,querySelector(selector){return selector==='[data-test-run-output]'?output:input;}};
+  const output={innerHTML:'',replaceChildren(){this.innerHTML='';}},input={value:'',closest:()=>instance,matches:selector=>selector==='[data-test-run-month]'},team={value:'',innerHTML:'',disabled:true,closest:()=>instance,matches:selector=>selector==='[data-test-run-team]'};
+  const instance={dataset:{testRunPanel:which},output,input,team,querySelector(selector){return selector==='[data-test-run-output]'?output:selector==='[data-test-run-team]'?team:input;}};
   panels.splice(0,panels.length,instance);return instance;
  }
  return {context,state,pending,panel,listeners,queryCount:()=>queries};
@@ -94,4 +95,25 @@ test('personal trial totals expand one status at a time and follow month changes
  assert.match(h.pending[3].url,/dateTo=2027-02-28/);
  h.pending[3].resolve(data(1));await february;
  assert.equal(panel.input.value,'2027-02');
+});
+
+test('management statistical-team options are authorized month rows only; changing team is a fresh exact scoped query',async()=>{
+ const h=setup(),p=h.panel();
+ const all=h.context.fetchTestRunReport('manage','2027-01');assert.equal(p.team.disabled,true);assert.doesNotMatch(h.pending[0].url,/team=/);
+ h.pending[0].resolve({...data(2),rows:[{team:'一组',sorties:0.5,status:'CONFIRMED'},{team:'二组',sorties:1.5,status:'CONFIRMED'}]});await all;
+ assert.equal(p.team.disabled,false);assert.match(p.team.innerHTML,/一组/);assert.match(p.team.innerHTML,/二组/);
+ p.team.value='一组';const first=h.listeners.change({target:p.team});
+ p.team.value='二组';const latest=h.listeners.change({target:p.team});
+ assert.match(h.pending[1].url,/team=%E4%B8%80%E7%BB%84/);assert.match(h.pending[2].url,/team=%E4%BA%8C%E7%BB%84/);
+ h.pending[2].resolve({...data(1.5),rows:[{team:'二组'}]});await latest;h.pending[1].resolve({...data(0.5),rows:[{team:'一组'}]});await first;
+ assert.equal(p.team.value,'二组');assert.match(p.output.innerHTML,/已确认 <strong>1.5/);
+ assert.match(h.context.testRunReportParams('manage','2027-01','二组').toString(),/team=%E4%BA%8C%E7%BB%84/);
+ assert.doesNotMatch(h.context.testRunReportParams('own','2027-01','二组').toString(),/team=/);
+ p.team.value='无权组';h.listeners.change({target:p.team});assert.equal(h.queryCount(),3);
+ p.input.value='2027-02';h.listeners.change({target:p.input});assert.equal(p.team.disabled,true);assert.doesNotMatch(p.team.innerHTML,/一组|二组/);assert.equal(p.team.value,'');
+ const feb=h.context.fetchTestRunReport('manage','2027-02');assert.doesNotMatch(h.pending[3].url,/team=/);h.pending[3].resolve({...data(1),rows:[{team:'二组'}]});await feb;
+ assert.doesNotMatch(p.team.innerHTML,/一组/);assert.match(p.team.innerHTML,/二组/);
+ const delayed=h.context.fetchTestRunReport('manage','2027-02');h.state.user={...h.state.user,id:'other'};h.context.clearTestRunReportStates();
+ h.pending[4].resolve({...data(9),rows:[{team:'旧账号组'}]});await delayed;
+ assert.doesNotMatch(h.context.testRunReportPanel(true),/旧账号组|一组|二组/);assert.equal(p.team.disabled,true);
 });

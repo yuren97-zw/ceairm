@@ -48,3 +48,13 @@ test('incomplete receipts preserve editor; permission loss clears private data a
 test('disposed requests do not repaint a previous account panel',async t=>{
  let resolve;const deferred=await harness(t,()=>new Promise(r=>{resolve=r;}));const opening=deferred.click('data-hc-source','task');deferred.controller.destroy();const html=deferred.root.innerHTML;resolve({source});await opening;assert.equal(deferred.root.innerHTML,html);
 });
+
+test('settlement receipt separates business completion, actual months, unavailable period and unknown status',()=>{
+ const base={...record,state:'POSTED'};
+ const render=settlement=>renderCorrectionWorkbench({caps:{independent:true},record:{...base,settlement}},escape);
+ assert.match(render({status:'SYNCED',months:['2026-10','2026-11'],syncedAt:'2026-11-02',checkedAt:'2026-11-03'}),/已同步.*2026-10、2026-11.*2026-11-02.*2026-11-03/);
+ assert.match(render({status:'NO_OPEN_PERIOD'}),/无可用结算账期/);
+ assert.match(render({status:'PENDING_SYNC'}),/待同步/);
+ assert.match(render({status:'NO_ACCESS'}),/无权查看/);
+ assert.match(render(null),/待核对/);
+});

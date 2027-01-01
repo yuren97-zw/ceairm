@@ -167,6 +167,7 @@ const state = {
   maintenanceRuleGroupsOpen: loadMaintenanceRuleGroupsOpen(),
   maintenancePersonalStats: null,
   maintenanceDataView: "personal",
+  managementDashboard: {seq:0,identity:"",data:null,error:"",loading:false,team:"",department:"",location:"",sort:"name",order:"asc",search:"",role:"",page:1,detailSeq:0},
   maintenanceDataRange: "half",
   maintenanceCompositionPeriod: "day",
   maintenanceDataChartView: "composition",
@@ -341,6 +342,7 @@ async function navigate(path, options = {}) {
 }
 
 function showLoginPage(message = "") {
+  mgmtInvalidate(true);
   $("#maintenanceWorkNotice")?.remove();
   clearMaintenanceReportAccessState('',false,false);
   clearTimeout(state.maintenanceReportSearchTimer);state.maintenanceReportSearch='';state.maintenanceReportTeam='';state.maintenanceReportUserId='';state.maintenanceReportSearchComposing=false;
@@ -510,7 +512,10 @@ async function apiRequest(path, options = {}) {
     init.body = JSON.stringify(options.body);
     headers["Content-Type"] = "application/json";
   }
+  const maintenanceWrite=path.startsWith("/maintenance/")&&!["GET","HEAD"].includes(String(init.method||"GET").toUpperCase());
+  if(maintenanceWrite)markMaintenanceReadDirty();
   const response = await fetch(`${API_BASE_URL}${path}`, init);
+  if(maintenanceWrite)markMaintenanceReadDirty();
   const contentType = response.headers.get("content-type") || "";
   const data = contentType.includes("application/json") ? await response.json() : await response.blob();
   if (!response.ok) {
@@ -559,6 +564,7 @@ function positionOpenMenu(wrap) {
 }
 
 async function handleAuthExpired(message = "登录状态已失效，请重新登录。") {
+  mgmtInvalidate(true);
   clearMaintenanceReportAccessState('',false,false);
   invalidateMaintenanceList();
   state.user = emptyUser();
@@ -1236,7 +1242,93 @@ function maintenanceDispatchLoadLocations() {
   return !left.size || !right.size ? [] : [...new Set([...left,...right])];
 }
 
+function maintenanceCapabilityIdentity(){
+  const u=state.user||{};
+  return JSON.stringify([u.id,state.maintenanceTaskListSession,u.credentialVersion,u.rbacPermissions,u.rbacRoles,u.dataScopes,u.status,u.personId]);
+}
+function clearMaintenancePublicationCapability(){
+  state.maintenancePublicationEnabled=false;
+  state.maintenancePublicationCapsUser='';
+  state.maintenancePublicationController?.destroy();
+  state.maintenancePublicationController=null;
+  state.maintenancePublicationControllerUser=null;
+}
+async function loadMaintenancePublicationCapability(){
+  const key=maintenanceCapabilityIdentity();
+  if(!state.user?.id)return false;
+  if(state.maintenancePublicationCapsUser===key)return true;
+  clearMaintenancePublicationCapability();
+  // An explicit absence can skip the query; positive/unknown permission
+  // still requires the server's independent role/person/scope check.
+  if(Array.isArray(state.user.rbacPermissions)&&!hasRbac('maintenance.standard.publish')){
+    state.maintenancePublicationCapsUser=key;return true;
+  }
+  try{
+    const result=await apiRequest('/maintenance/standard-publication-capabilities');
+    if(key!==maintenanceCapabilityIdentity())return false;
+    state.maintenancePublicationEnabled=result.enabled===true;
+    state.maintenancePublicationCapsUser=key;
+  }catch(error){
+    if(key!==maintenanceCapabilityIdentity())return false;
+    if(error.status===401){await handleAuthExpired(error.message);return false;}
+    if(error.status===403)state.maintenancePublicationCapsUser=key;
+    // A transient error is not a conclusive permission decision. Retry next load.
+  }
+  return true;
+}
+
+// In-flight reads only: no persistent result cache or sharing across authorization epochs.
+function maintenanceRead(path){
+  const key=JSON.stringify([maintenanceCapabilityIdentity(),state.maintenanceReadGeneration||0,state.maintenanceSyncVersion||0,path]);
+  const pending=state.maintenanceReadPending||(state.maintenanceReadPending=new Map());
+  if(pending.has(key))return pending.get(key);
+  const task=apiRequest(path).finally(()=>{if(pending.get(key)===task)pending.delete(key);});
+  pending.set(key,task);return task;
+}
+function markMaintenanceReadDirty(){
+  state.maintenanceReadGeneration=(state.maintenanceReadGeneration||0)+1;
+}
+async function loadMaintenanceCapabilities(){
+  const key=maintenanceCapabilityIdentity(),current=()=>key===maintenanceCapabilityIdentity()&&!!state.user?.id;
+  if(state.maintenanceCapabilityBatch?.key===key)return state.maintenanceCapabilityBatch.promise;
+  const batch={key,promise:null};
+  const jobs=[
+    ['maintenanceReviewCapsUser','/maintenance/nonroutine-review-capabilities',hasRbac('maintenance.nonroutine.review.view'),{maintenanceReviewEnabled:false,maintenanceLibraryEnabled:false},v=>({maintenanceReviewEnabled:v.enabled===true,maintenanceLibraryEnabled:v.enabled===true&&v.libraryEnabled===true&&hasRbac('maintenance.nonroutine.review.finalize')})],
+    ['maintenancePeriodCapsUser','/maintenance/hour-period-capabilities',hasRbac('maintenance.hours.period.view'),{maintenancePeriodsEnabled:false,performanceAvailable:false},v=>({maintenancePeriodsEnabled:v.enabled===true,performanceAvailable:v.performance===true})],
+    ['maintenanceStandardCapsUser','/maintenance/standard-management-capabilities',['maintenance.standard.manage','maintenance.standard.approved_import'].some(hasRbac),{maintenanceStandardManagementEnabled:false,maintenanceStandardImportEnabled:false,maintenanceApprovedImportEnabled:false,maintenanceUnifiedReview:false,maintenanceStandardAircraftEnabled:false},v=>({maintenanceStandardManagementEnabled:v.enabled===true,maintenanceUnifiedReview:v.unifiedReview===true,maintenanceStandardAircraftEnabled:v.aircraftEnabled!==false,maintenanceStandardImportEnabled:v.importEnabled===true,maintenanceApprovedImportEnabled:v.approvedImportEnabled===true})],
+    ['maintenanceStandardReviewCapsUser','/maintenance/standard-review-capabilities',true,{maintenanceStandardReviewEnabled:false,maintenanceStandardNotificationsEnabled:false},v=>({maintenanceStandardReviewEnabled:v.enabled===true,maintenanceStandardNotificationsEnabled:v.notificationsEnabled===true})],
+    ['maintenanceCorrectionCapsUser','/maintenance/nonroutine-correction-capabilities',true,{maintenanceCorrectionsEnabled:false},v=>({maintenanceCorrectionsEnabled:v.enabled===true&&(v.approve===true||v.authorizePeriod===true)})],
+    ['maintenanceWorkflowCapsUser','/maintenance/workflow-capabilities',hasRbac('maintenance.workflow.view'),{maintenanceWorkflowEnabled:false},v=>({maintenanceWorkflowEnabled:v.enabled===true&&v.simulationEnabled===true&&v.view===true}),true]
+  ];
+  let expired=null;
+  const tasks=jobs.map(([field,path,allowed,defaults,apply,always])=>async()=>{
+    if(!current()||(!always&&state[field]===key))return;
+    Object.assign(state,defaults);state[field]='';
+    if(!allowed){state[field]=key;return;}
+    try{
+      const v=await apiRequest(path);
+      if(current()){Object.assign(state,apply(v));state[field]=key;}
+    }catch(error){
+      if(!current())return;
+      if(error.status===401)expired=error;
+      else if(error.status===403)state[field]=key;
+    }
+  });
+  tasks.splice(4,0,()=>loadMaintenancePublicationCapability());
+  batch.promise=(async()=>{
+    try{
+      for(let i=0;i<tasks.length&&current()&&!expired;i+=3)await Promise.allSettled(tasks.slice(i,i+3).map(run=>run()));
+      if(expired&&current()){await handleAuthExpired(expired.message);return false;}
+      return current();
+    }finally{if(state.maintenanceCapabilityBatch===batch)state.maintenanceCapabilityBatch=null;}
+  })();
+  state.maintenanceCapabilityBatch=batch;return batch.promise;
+}
+
 function invalidateMaintenanceList() {
+  clearMaintenancePublicationCapability();
+  markMaintenanceReadDirty();
+  if(state.managementDashboard)mgmtInvalidate();
   state.maintenanceTaskListSession++;
   state.maintenanceTaskListApplied = ++state.maintenanceTaskListRequest;
   state.maintenanceTaskListBase = state.maintenanceTaskListApplied;
@@ -1288,40 +1380,16 @@ const maintenanceService = {
       return;
     }
     state.maintenanceStats = null;
-    if(state.maintenanceReviewCapsUser!==state.user.id){
-      state.maintenanceReviewEnabled=false;state.maintenanceLibraryEnabled=false;
-      if(hasRbac('maintenance.nonroutine.review.view')){try{const caps=await apiRequest('/maintenance/nonroutine-review-capabilities');state.maintenanceReviewEnabled=caps.enabled===true;state.maintenanceLibraryEnabled=caps.enabled&&caps.libraryEnabled&&hasRbac('maintenance.nonroutine.review.finalize');}catch{}}
-      state.maintenanceReviewCapsUser=state.user.id;
-    }
-    if(state.maintenancePeriodCapsUser!==state.user.id){
-      state.maintenancePeriodsEnabled=false;
-      if(hasRbac('maintenance.hours.period.view')){try{const caps=await apiRequest('/maintenance/hour-period-capabilities');state.maintenancePeriodsEnabled=caps.enabled===true;state.performanceAvailable=caps.performance===true;}catch{}}
-      state.maintenancePeriodCapsUser=state.user.id;
-    }
-    if(state.maintenanceStandardCapsUser!==state.user.id){
-      state.maintenanceStandardManagementEnabled=false;state.maintenanceStandardImportEnabled=false;state.maintenanceApprovedImportEnabled=false;
-      if(['maintenance.standard.manage','maintenance.standard.approved_import'].some(hasRbac)){try{const caps=await apiRequest('/maintenance/standard-management-capabilities');state.maintenanceStandardManagementEnabled=caps.enabled===true;state.maintenanceUnifiedReview=caps.unifiedReview===true;state.maintenanceStandardAircraftEnabled=caps.aircraftEnabled!==false;state.maintenanceStandardImportEnabled=caps.importEnabled===true;state.maintenanceApprovedImportEnabled=caps.approvedImportEnabled===true;}catch{}}
-      state.maintenanceStandardCapsUser=state.user.id;
-    }
-    if(state.maintenanceStandardReviewCapsUser!==state.user.id){
-      state.maintenanceStandardReviewEnabled=false;state.maintenanceStandardNotificationsEnabled=false;
-      try{const caps=await apiRequest('/maintenance/standard-review-capabilities');state.maintenanceStandardReviewEnabled=caps.enabled===true;state.maintenanceStandardNotificationsEnabled=caps.notificationsEnabled===true;}catch{}
-      state.maintenanceStandardReviewCapsUser=state.user.id;
-    }
-    if(state.maintenancePublicationCapsUser!==state.user.id){
-      state.maintenancePublicationEnabled=false;
-      try{state.maintenancePublicationEnabled=(await apiRequest('/maintenance/standard-publication-capabilities')).enabled===true;}catch{}
-      state.maintenancePublicationCapsUser=state.user.id;
-    }
-    if(state.maintenanceCorrectionCapsUser!==state.user.id){
-      state.maintenanceCorrectionsEnabled=false;
-      try{const caps=await apiRequest('/maintenance/nonroutine-correction-capabilities');state.maintenanceCorrectionsEnabled=caps.enabled===true&&(caps.approve===true||caps.authorizePeriod===true);}catch{}
-      state.maintenanceCorrectionCapsUser=state.user.id;
-    }
-    state.maintenanceWorkflowEnabled=false;
-    if(hasRbac('maintenance.workflow.view')){try{const caps=await apiRequest('/maintenance/workflow-capabilities');state.maintenanceWorkflowEnabled=caps.enabled===true&&caps.simulationEnabled===true&&caps.view===true;}catch{}}
+    const identity=maintenanceCapabilityIdentity(),requestedTab=state.maintenanceTab;
+    if(!await loadMaintenanceCapabilities()||identity!==maintenanceCapabilityIdentity()||requestedTab!==state.maintenanceTab)return;
+    // The already-existing visible-tab fallback must run before the API query,
+    // otherwise a worker initially reads dispatch data and then renders execute.
+    const allowed=maintenanceAllowedTabs();
+    if(!allowed.some(([key])=>key===state.maintenanceTab))state.maintenanceTab=allowed[0]?.[0]||'data';
     if(['reviews','standardReviews','periods','standards','publications','corrections','workflows'].includes(state.maintenanceTab))return;
-    state.maintenanceLocations = (await apiRequest("/maintenance/locations")).locations || [];
+    const activeTab=state.maintenanceTab,locations=await maintenanceRead("/maintenance/locations");
+    if(identity!==maintenanceCapabilityIdentity()||activeTab!==state.maintenanceTab)return;
+    state.maintenanceLocations=locations.locations||[];
     if (state.maintenanceTab === "hours") {
       state.maintenanceFlights = [];
       state.maintenanceNextCursor = "";
@@ -1336,6 +1404,8 @@ const maintenanceService = {
     if (state.maintenanceTab === "data") {
       state.maintenanceFlights = [];
       state.maintenanceRules = [];state.maintenanceRuleVersion=null;
+      normalizeManagementView();
+      if(state.maintenanceDataView!=="personal"){await loadManagementDashboard();return;}
       const personalQuery = new URLSearchParams({
         month: state.maintenanceMonth || "",
         range: state.maintenanceDataRange || "half"
@@ -1357,8 +1427,8 @@ const maintenanceService = {
     const tab = state.maintenanceTab;
     const userId = state.user.id;
     try {
-      const tasksData = await apiRequest(`/maintenance/flights?${query}`);
-      if (state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
+      const tasksData = await maintenanceRead(`/maintenance/flights?${query}`);
+      if (identity!==maintenanceCapabilityIdentity()||state.maintenanceTab !== tab || !maintenanceAcceptTaskList(request, userId, query, this.taskListQuery().toString(), tasksData.version)) return;
       state.maintenanceTaskListBase = request;
       state.maintenanceDispatchCounts = tasksData.opportunityCounts || null;
       state.maintenanceFlights = tasksData.flights || [];
@@ -2351,10 +2421,11 @@ async function loadHomeActionTasks(){
  if(!isLoggedIn()){button.hidden=true;return true;}
  try{const value=await apiRequest('/action-tasks/count');if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=value.count===0;button.textContent=`待处理 ${value.count} ›`;return true;}catch(error){if(seq!==homeTaskSequence||identity!==state.user?.id)return true;button.hidden=true;if(error.status===401){stopActionTaskRealtime();await handleAuthExpired(error.message);}return false;}
 }
-let performanceInboxSeq=0, performanceInboxAccount=null, performanceRetry=null;
+let performanceInboxSeq=0, performanceInboxAccount=null, performanceRetry=null, performanceInboxPending=null;
 const performanceLabel='绩效管理 · 工时账期';
 function resetPerformanceInbox(){
   ++performanceInboxSeq;
+  performanceInboxPending=null;
   clearTimeout(performanceRetry);
   performanceInboxAccount=null;
   const button=document.querySelector('#homePerformance');
@@ -2370,40 +2441,51 @@ async function performanceHomeRequest(path){
   try{return await apiRequest(path,{signal:controller.signal});}
   finally{clearTimeout(timeout);}
 }
-async function refreshPerformanceInbox(retry=0){
+async function refreshPerformanceInbox(retry=0,passive=false){
   const button=document.querySelector('#homePerformance');
   if(!button)return;
-  const account=state.user?.id;
-  const allowed=()=>account && account===state.user?.id && hasRbac('maintenance.hours.period.view');
+  const account=state.user?.id, identity=maintenanceCapabilityIdentity();
+  const allowed=()=>account && identity===maintenanceCapabilityIdentity() && hasRbac('maintenance.hours.period.view');
   if(!allowed())return resetPerformanceInbox();
+  const key=JSON.stringify([identity,state.maintenanceReadGeneration||0,state.maintenanceSyncVersion||0]);
+  // A passive home repaint can share only the currently pending authorized read.
+  // SSE, an explicit action, and a retry still initiate their own fresh read.
+  if(passive===true&&performanceInboxPending?.key===key)return performanceInboxPending.promise;
   if(performanceInboxAccount!==account)resetPerformanceInbox();
   clearTimeout(performanceRetry);
   const seq=++performanceInboxSeq;
   const current=()=>seq===performanceInboxSeq && allowed();
-  try{
-    const caps=await performanceHomeRequest('/maintenance/hour-period-capabilities');
-    if(!current())return;
-    if(caps.performance!==true)return resetPerformanceInbox();
-    performanceInboxAccount=account;
-    button.onclick=async()=>{state.maintenanceTab='periods';await showPage('maintenancePage');renderMaintenance();};
-    if(button.hidden)button.textContent=performanceLabel+' ›';
-    button.hidden=false;
-    const result=await performanceHomeRequest('/maintenance/performance/inbox');
-    if(!current())return;
-    const count=result.notices.length;
-    button.textContent=performanceLabel+(count?'　'+count+' 条未读':'')+' ›';
-  }catch(error){
-    if(!current())return;
-    if([401,403,404].includes(error.status))return resetPerformanceInbox();
-    // Keep the authorized link on transient failures, without a stale unread count.
-    if(!button.hidden)button.textContent=performanceLabel+' ›';
-    if(retry<2)performanceRetry=setTimeout(()=>{
-      if(current()&&!document.hidden&&document.querySelector('#homePage.active'))void refreshPerformanceInbox(retry+1);
-    },retry===0?2000:5000);
-  }
+  const batch={key,promise:null};
+  performanceInboxPending=batch;
+  batch.promise=(async()=>{
+    try{
+      const caps=await performanceHomeRequest('/maintenance/hour-period-capabilities');
+      if(!current())return;
+      if(caps.performance!==true)return resetPerformanceInbox();
+      performanceInboxAccount=account;
+      button.onclick=async()=>{state.maintenanceTab='periods';await showPage('maintenancePage');renderMaintenance();};
+      if(button.hidden)button.textContent=performanceLabel+' ›';
+      button.hidden=false;
+      const result=await performanceHomeRequest('/maintenance/performance/inbox');
+      if(!current())return;
+      const count=result.notices.length;
+      button.textContent=performanceLabel+(count?'　'+count+' 条未读':'')+' ›';
+    }catch(error){
+      if(!current())return;
+      if([401,403,404].includes(error.status))return resetPerformanceInbox();
+      // Keep the authorized link on transient failures, without a stale unread count.
+      if(!button.hidden)button.textContent=performanceLabel+' ›';
+      if(retry<2)performanceRetry=setTimeout(()=>{
+        if(current()&&!document.hidden&&document.querySelector('#homePage.active'))void refreshPerformanceInbox(retry+1);
+      },retry===0?2000:5000);
+    }finally{
+      if(performanceInboxPending===batch)performanceInboxPending=null;
+    }
+  })();
+  return batch.promise;
 }
 function renderHome() {
-  void refreshPerformanceInbox();
+  void refreshPerformanceInbox(0,true);
   scheduleHomeRefresh();
   const userBar = $("#homeUserBar");
   if (!userBar) return;
@@ -4020,15 +4102,16 @@ function canManageMaintenance() {
 }
 
 function maintenanceAllowedTabs() {
+  const identity=maintenanceCapabilityIdentity();
   return maintenanceTabs.filter(([key]) => key === "dispatch" ? canManageMaintenance()
-    : key === 'workflows' ? state.maintenanceWorkflowEnabled && hasRbac('maintenance.workflow.view')
-    : key === 'reviews' ? state.maintenanceReviewEnabled && hasRbac('maintenance.nonroutine.review.view')
-    : key === 'corrections' ? state.maintenanceCorrectionsEnabled && ['maintenance.archive.modify','maintenance.hours.period.cross_period.authorize'].some(hasRbac)
-    : key === 'publications' ? state.maintenancePublicationEnabled
-    : key === 'standardReviews' ? state.maintenanceStandardReviewEnabled
-    : key === 'periods' ? state.maintenancePeriodsEnabled && hasRbac('maintenance.hours.period.view')
-    : key === 'standards' ? state.maintenanceLibraryEnabled || state.maintenanceStandardManagementEnabled || state.maintenanceApprovedImportEnabled
-    : ["execute", "data"].includes(key) ? hasRbac("maintenance.execute.view")
+    : key === 'workflows' ? state.maintenanceWorkflowEnabled && state.maintenanceWorkflowCapsUser===identity && hasRbac('maintenance.workflow.view')
+    : key === 'reviews' ? state.maintenanceReviewEnabled && state.maintenanceReviewCapsUser===identity && hasRbac('maintenance.nonroutine.review.view')
+    : key === 'corrections' ? state.maintenanceCorrectionsEnabled && state.maintenanceCorrectionCapsUser===identity && ['maintenance.archive.modify','maintenance.hours.period.cross_period.authorize'].some(hasRbac)
+    : key === 'publications' ? state.maintenancePublicationEnabled && state.maintenancePublicationCapsUser===identity
+    : key === 'standardReviews' ? state.maintenanceStandardReviewEnabled && state.maintenanceStandardReviewCapsUser===identity
+    : key === 'periods' ? state.maintenancePeriodsEnabled && state.maintenancePeriodCapsUser===identity && hasRbac('maintenance.hours.period.view')
+    : key === 'standards' ? (state.maintenanceLibraryEnabled&&state.maintenanceReviewCapsUser===identity)||((state.maintenanceStandardManagementEnabled||state.maintenanceApprovedImportEnabled)&&state.maintenanceStandardCapsUser===identity)
+    : key === "data" ? managementViews().length>0 : key === "execute" ? hasRbac("maintenance.execute.view")
       : key === "report" ? canManageMaintenance() || hasRbac("maintenance.stats.manage.view")
       : key === "hours" && ["maintenance.rules.view", "maintenance.rules.manage"].some(hasRbac));
 }
@@ -4876,12 +4959,98 @@ function monthlyProgressHtml(personal) {
   return `<section class="personal-month-progress"><strong>本月非例行工时进度</strong>${button('ALL')}<div>${button('ACTIVE')}${button('POSTED')}</div>${['ZERO','CANCELLED','VOID','CHECK','FINALIZED'].map(button).join('')}</section>`;
 }
 
+let managementDashboardUi;
+function managementViews(){
+ const t=Date.now(),types=(state.user?.dataScopes||[]).filter(s=>s.module==="maintenance"&&(!s.resource||s.resource==="hour_result")&&(!s.validFrom||Date.parse(s.validFrom)<=t)&&(!s.validTo||Date.parse(s.validTo)>=t)).map(s=>s.scopeType);
+ const broad=types.some(x=>["all","department","personnel_group","specified_groups"].includes(x)),manage=hasRbac("maintenance.stats.manage.view");
+ return [["personal","个人",hasRbac("maintenance.stats.self.view")],["team","班组",manage&&(broad||types.some(x=>["administrative_team","specified_teams"].includes(x)))],["group","车间",manage&&broad]].filter(x=>x[2]);
+}
+function normalizeManagementView(){const views=managementViews();if(!views.some(x=>x[0]===state.maintenanceDataView))state.maintenanceDataView=views[0]?.[0]||"personal";}
+function managementIdentity(){return JSON.stringify([state.user?.id,state.maintenanceTaskListSession,state.user?.rbacPermissions,state.user?.dataScopes]);}
+function mgmtQuery(extra={}){
+ const p=state.managementDashboard;
+ return new URLSearchParams({view:state.maintenanceDataView,month:state.maintenanceMonth||"",team:p.team,departmentId:p.department,locationId:p.location,sort:p.sort,order:p.order,search:p.search,role:p.role,page:String(p.page),pageSize:"20",...extra}).toString();
+}
+function mgmtInvalidate(reset=false){
+ const p=state.managementDashboard;if(!p)return;
+ p.seq++;p.identity="";p.data=null;p.error="";p.loading=false;p.detailSeq++;
+ if(reset){Object.assign(p,{team:"",department:"",location:"",sort:"name",order:"asc",search:"",role:"",page:1});state.maintenanceDataView="personal";}
+ const d=$("#maintenanceManagementDetail");if(d?.open)d.close();d?.remove();
+ document.querySelector(".mgmt-dashboard")?.remove();
+ if(reset)document.querySelector(".maintenance-data-dashboard")?.remove();
+}
+async function loadManagementDashboard(){
+ normalizeManagementView();if(state.maintenanceDataView==="personal")return;
+ const p=state.managementDashboard,id=managementIdentity(),seq=++p.seq,query=mgmtQuery(),view=state.maintenanceDataView;
+ const oldDetail=$("#maintenanceManagementDetail");if(oldDetail?.open)oldDetail.close();
+ p.data=null;p.identity=id;p.loading=true;p.error="";
+ const current=()=>seq===p.seq&&id===managementIdentity()&&view===state.maintenanceDataView&&query===mgmtQuery()&&state.maintenanceTab==="data";
+ if(state.activePage==="maintenancePage")renderMaintenance();
+ try{const [module,data]=await Promise.all([managementDashboardUi?Promise.resolve(managementDashboardUi):import("./maintenance-management-dashboard-ui.mjs?v=20270101-admin-attribution-v31"),apiRequest("/maintenance/stats/management?"+query)]);
+ if(!current())return;managementDashboardUi=module;p.data=data;p.team=data.team||"";p.department=data.departmentId||"";p.page=data.page;p.loading=false;
+ }catch(error){if(!current())return;p.data=null;p.error=error.status===403||error.status===404?"访问范围已变化，请重新选择授权班组。":error.message;p.loading=false;if(error.status===401)await handleAuthExpired();}
+}
+function mgmtDisplay(){
+ const p=state.managementDashboard;
+ if(p.identity!==managementIdentity())return '<div class="maintenance-data-placeholder">正在读取管理范围…</div>';
+ if(!managementDashboardUi)return '<div class="maintenance-data-placeholder" role="status">'+escapeHtml(p.error||"正在读取管理看板…")+(p.error?'<button type="button" data-mgmt-refresh>重试</button>':'')+'</div>';
+ return managementDashboardUi.renderManagementDashboard(p.data,p,state.maintenanceLocations||[]);
+}
+async function mgmtRefresh(){
+ const p=state.managementDashboard;p.detailSeq++;const d=$("#maintenanceManagementDetail");if(d?.open)d.close();
+ await loadManagementDashboard();if(state.activePage==="maintenancePage"&&state.maintenanceTab==="data")renderMaintenance();
+}
+async function mgmtDetail(metric,personId="",page=1){
+ const p=state.managementDashboard;if(!p.data||p.identity!==managementIdentity()||!managementDashboardUi)return;
+ const key=++p.detailSeq,id=p.identity,snapshot=p.data.snapshot;
+ let d=$("#maintenanceManagementDetail");
+ if(!d){document.body.insertAdjacentHTML("beforeend",'<dialog id="maintenanceManagementDetail" class="mgmt-detail-dialog"><div class="mgmt-detail-body"></div></dialog>');d=$("#maintenanceManagementDetail");d.addEventListener("close",()=>{p.detailSeq++;d.remove();});}
+ d.dataset.metric=metric;d.dataset.person=personId;
+ const body=d.querySelector(".mgmt-detail-body");body.innerHTML='<div class="mgmt-detail-title"><h2>数据明细</h2><button type="button" data-mgmt-close>×</button></div><p>正在读取…</p>';
+ if(!d.open)d.showModal();
+ const current=()=>key===p.detailSeq&&id===managementIdentity()&&p.data?.snapshot===snapshot&&state.maintenanceTab==="data"&&d.open&&d.isConnected;
+ try{const result=await apiRequest("/maintenance/stats/management?"+mgmtQuery({metric,personId,page:String(page),snapshot}));if(current())body.innerHTML=managementDashboardUi.renderManagementDetail(result);}
+ catch(error){if(!current())return;body.innerHTML='<div class="mgmt-detail-title"><h2>数据明细</h2><button type="button" data-mgmt-close>×</button></div><p class="status-line error">'+escapeHtml(error.message)+'</p>'+(error.status===409?'<button type="button" data-mgmt-refresh>刷新看板</button>':'');
+ if([401,403,404].includes(error.status)){mgmtInvalidate();p.error="管理统计访问资格变化，请重新读取。";p.identity=managementIdentity();renderMaintenance();if(error.status===401)await handleAuthExpired();}}
+}
+async function mgmtExport(){
+ const p=state.managementDashboard;if(!p.data||p.identity!==managementIdentity())return;const id=p.identity,snapshot=p.data.snapshot;
+ try{const blob=await apiRequest("/maintenance/stats/management/export.xlsx?"+mgmtQuery({snapshot}));if(id!==managementIdentity()||snapshot!==p.data?.snapshot)return;const url=URL.createObjectURL(blob),a=document.createElement("a");a.href=url;a.download="维修管理统计_"+p.data.month+".xlsx";a.click();setTimeout(()=>URL.revokeObjectURL(url),2000);}catch(error){if(id===managementIdentity())alert(error.message);}
+}
+document.addEventListener("click",async event=>{
+ const b=event.target.closest("[data-mgmt-sort],[data-mgmt-detail],[data-mgmt-team],[data-mgmt-page],[data-mgmt-search],[data-mgmt-export],[data-mgmt-refresh],[data-mgmt-detail-page],[data-mgmt-close]");if(!b||b.disabled)return;
+ const p=state.managementDashboard;
+ if(b.hasAttribute("data-mgmt-close")){$("#maintenanceManagementDetail")?.close();return;}
+ if(b.hasAttribute("data-mgmt-refresh")){await mgmtRefresh();return;}
+ if(b.hasAttribute("data-mgmt-export")){await mgmtExport();return;}
+ if(b.hasAttribute("data-mgmt-detail-page")){const d=$("#maintenanceManagementDetail");if(d)await mgmtDetail(d.dataset.metric,d.dataset.person,Number(b.dataset.mgmtDetailPage));return;}
+ if(b.hasAttribute("data-mgmt-detail")){await mgmtDetail(b.dataset.mgmtDetail,b.dataset.mgmtPerson||"");return;}
+ if(b.hasAttribute("data-mgmt-team")){Object.assign(p,{team:b.dataset.mgmtTeam,page:1,search:"",role:"",sort:"name",order:"asc"});await mgmtRefresh();return;}
+ if(b.hasAttribute("data-mgmt-sort")){const k=b.dataset.mgmtSort;p.order=p.sort===k&&p.order==="desc"?"asc":"desc";p.sort=k;p.page=1;}
+ else if(b.hasAttribute("data-mgmt-page"))p.page=Number(b.dataset.mgmtPage);
+ else{p.search=$("#mgmtSearch")?.value||"";p.page=1;}await mgmtRefresh();
+});
+document.addEventListener("change",async event=>{
+ const p=state.managementDashboard,key=event.target.id;if(!["mgmtTeam","mgmtDepartment","mgmtLocation","mgmtRole","mgmtSort"].includes(key))return;
+ if(key==="mgmtTeam"){p.team=event.target.value;p.role="";p.search="";}
+ if(key==="mgmtDepartment"){p.department=event.target.value;p.team="";p.role="";p.search="";}
+ if(key==="mgmtLocation")p.location=event.target.value;
+ if(key==="mgmtRole")p.role=event.target.value;
+ if(key==="mgmtSort"){p.sort=event.target.value;p.order="desc";}
+ p.page=1;await mgmtRefresh();
+});
+document.addEventListener("keydown",async event=>{
+ if(event.key==="Enter"&&event.target.id==="mgmtSearch"){event.preventDefault();state.managementDashboard.search=event.target.value;state.managementDashboard.page=1;await mgmtRefresh();}
+});
+
+
 function renderMaintenanceData() {
   const personal = state.maintenancePersonalStats || { metrics: {}, period: {}, trend: [], composition: {}, teamComparison: {}, departmentComparison: {}, groupComparison: {}, teamRanking: {} };
+  normalizeManagementView();
   const view = state.maintenanceDataView || "personal";
   const monthText = String(personal.period?.month || state.maintenanceMonth || "").replace("-", "年") + "月";
-  const toolbar = `<div class="maintenance-data-toolbar"><div class="maintenance-data-subtabs" role="tablist">${[["personal", "个人"], ["team", "班组"], ["group", "人员分组"]].map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-data-view="${key}">${label}</button>`).join("")}</div><label class="maintenance-data-month"><span>统计月份</span><input id="maintenanceDataMonth" type="month" value="${escapeHtml(state.maintenanceMonth || "")}"></label></div>`;
-  if (view !== "personal") return `<section class="maintenance-data-dashboard">${toolbar}<div class="maintenance-data-placeholder"><strong>${view === "team" ? "班组数据" : "人员分组数据"}</strong><span>页面结构已预留，后续继续设计。</span></div></section>`;
+  const toolbar = `<div class="maintenance-data-toolbar"><div class="maintenance-data-subtabs" role="tablist">${managementViews().map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-data-view="${key}">${label}</button>`).join("")}</div><label class="maintenance-data-month"><span>统计月份</span><input id="maintenanceDataMonth" type="month" value="${escapeHtml(state.maintenanceMonth || "")}"></label></div>`;
+  if (view !== "personal") return `<section class="maintenance-data-dashboard">${toolbar}${mgmtDisplay()}</section>`;
   const metrics = personal.metrics || {};
   const compositionPeriod = state.maintenanceCompositionPeriod === "month" ? "month" : "day";
   const chartView = state.maintenanceDataChartView === "trend" ? "trend" : "composition";
@@ -4906,6 +5075,33 @@ function renderMaintenanceData() {
   </section>`;
 }
 
+function maintenanceAttributionPolicyText(data={}){
+ const date=/^\d{4}-\d{2}-\d{2}$/.test(data.administrativeAttributionEffectiveDate||'')?data.administrativeAttributionEffectiveDate:'';
+ const basis=data.administrativeAttributionRangeBasis;
+ let policy='统计班组归属口径待核实。';
+ if(basis==='LEGACY')policy=date?'本期早于 '+date+' 的行政班组生效日，沿用历史原口径。':'行政班组新口径尚未启用，沿用历史原口径。';
+ else if(basis==='MIXED'&&date)policy='行政班组口径自 '+date+' 起生效；本期跨生效日，历史原口径与行政班组分列。';
+ else if(basis==='ADMINISTRATIVE'&&date)policy='行政班组口径自 '+date+' 起生效；本期按作业日行政班组统计。';
+ const legacy=Number(data.teamAttributionLegacyCount)||0,unresolved=Number(data.teamAttributionUnresolvedCount)||0;
+ if(Number.isSafeInteger(legacy)&&legacy>0)policy+=' 历史原口径 '+legacy+' 条，保留原记录。';
+ if(Number.isSafeInteger(unresolved)&&unresolved>0)policy+=' 行政归属待核实 '+unresolved+' 条，不推断班组。';
+ if(!legacy&&!unresolved&&Number(data.teamAttributionFallbackCount)>0)policy+=' 部分记录归属口径待核实。';
+ return policy;
+}
+function maintenanceAttributionRowText(row={},context={}){
+ if(row.teamAttributionBasis==='LEGACY')return '历史原口径 · 保留原记录';
+ if(row.teamAttributionBasis==='UNRESOLVED')return '行政归属待核实 · 不推断班组';
+ const notes=[];
+ if(Number(row.teamAttributionLegacyCount)>0)notes.push('历史原口径');
+ if(Number(row.teamAttributionUnresolvedCount)>0)notes.push('行政归属待核实');
+ if(notes.length)return notes.join(' / ');
+ if(row.teamAttributionFallback!==true&&!(Number(row.teamAttributionFallbackCount)>0))return '';
+ if(context.administrativeAttributionRangeBasis==='LEGACY')return '历史原口径';
+ if(context.administrativeAttributionRangeBasis==='ADMINISTRATIVE')return '行政归属待核实';
+ if(context.administrativeAttributionRangeBasis==='MIXED')return '含历史原口径/行政归属待核实';
+ return '归属口径待核实';
+}
+
 function maintenanceReportFilterOptions() {
   const options = state.maintenanceReportOptions || { people: [], teams: [] };
   const people = (options.people || []).filter(person => !state.maintenanceReportTeam || person.teams?.includes(state.maintenanceReportTeam));
@@ -4923,7 +5119,7 @@ function maintenanceReportFiltersHtml() {
   return `<div class="maintenance-report-filters">
     <label><span>开始日期</span><input type="date" data-maint-report-filter="dateFrom" value="${escapeHtml(state.maintenanceReportDateFrom || "")}"></label>
     <label><span>结束日期</span><input type="date" data-maint-report-filter="dateTo" value="${escapeHtml(state.maintenanceReportDateTo || "")}"></label>
-    <label><span>班组</span><select data-maint-report-filter="team">${option("", "全部班组", state.maintenanceReportTeam)}${teams.map(team => option(team, team, state.maintenanceReportTeam)).join("")}</select></label>
+    <label><span>统计班组</span><select data-maint-report-filter="team">${option("", "全部班组", state.maintenanceReportTeam)}${teams.map(team => option(team, team, state.maintenanceReportTeam)).join("")}</select></label>
     <label><span>人员</span><select data-maint-report-filter="userId">${option("", "全部人员", state.maintenanceReportUserId)}${people.map(person => option(person.personId, `${person.name} · ${person.employeeNo || person.personId}`, state.maintenanceReportUserId)).join("")}</select></label>
     <label><span>维修机会</span><select data-maint-report-filter="opportunity">${option("", "全部类别", state.maintenanceReportOpportunity)}${maintenanceOpportunityOptions.map(item => option(item, item, state.maintenanceReportOpportunity)).join("")}</select></label>
     ${state.maintenanceReportView === "nonroutine" ? `<label><span>非例行类别</span><select data-maint-report-filter="nonroutineCategory">${option("", "全部类别", state.maintenanceReportNonroutineCategory)}${subtaskCategories.map(item => option(item, item, state.maintenanceReportNonroutineCategory)).join("")}</select></label>` : `<label><span>工时类型</span><select data-maint-report-filter="workType">${option("all", "全部", state.maintenanceReportWorkType)}${option("routine", "例行", state.maintenanceReportWorkType)}${option("nonroutine", "非例行", state.maintenanceReportWorkType)}</select></label>`}
@@ -4940,7 +5136,7 @@ function maintenanceReportDashboard(data) {
   const status = summary.status || state.maintenanceReportStatus;
   return `<div class="maintenance-report-dashboard">
     <div class="maintenance-report-metrics">
-      ${[["例行工时", summary.routineHours, "小时"], ["非例行工时", summary.nonroutineHours, "小时"], ["总工时", summary.totalHours, "小时"], ["放行架次", summary.sorties, "架次"], ["维修机会", summary.opportunityCount, "项"]].map(([label, value, unit]) => `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(maintenanceHoursLabel(value || 0))}<small>${escapeHtml(unit)}</small></strong><em>${escapeHtml(status)}</em></article>`).join("")}
+      ${[["例行工时", summary.routineHours, "小时"], ["非例行工时", summary.nonroutineHours, "小时"], ["总工时", summary.totalHours, "小时"], ["放行架次", summary.sorties, "架次"], ["报工涉及维修机会", summary.opportunityCount, "项"]].map(([label, value, unit]) => `<article><span>${escapeHtml(label)}</span><strong>${escapeHtml(maintenanceHoursLabel(value || 0))}<small>${escapeHtml(unit)}</small></strong><em>${escapeHtml(status)}</em></article>`).join("")}
     </div>
     ${summary.signaturesAvailable ? `<div class="maintenance-report-signatures">${maintenanceReportSignatureBlock("例行签署", summary.routineSignature)}${maintenanceReportSignatureBlock("非例行签署", summary.nonroutineSignature)}</div>` : '<div class="maintenance-report-note">签署比例仅按已确认维修机会统计。</div>'}
   </div>`;
@@ -4949,8 +5145,8 @@ function maintenanceReportDashboard(data) {
 function maintenanceReportPeople(data) {
   const rows = data.rows || [];
   return `<div class="maintenance-report-list people">
-    <div class="maintenance-report-row head"><span>姓名 / 班组</span><span>例行</span><span>非例行</span><span>总工时</span><span>放行</span><span>维修机会</span></div>
-    ${rows.map(row => `<button class="maintenance-report-row" type="button" data-maint-report-person="${escapeHtml(row.userId)}" data-person-name="${escapeHtml(row.name)}"><span data-label="姓名 / 班组"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.team)}</small></span><span data-label="例行">${maintenanceHoursLabel(row.routineHours)}h</span><span data-label="非例行">${maintenanceHoursLabel(row.nonroutineHours)}h</span><span data-label="总工时"><b>${maintenanceHoursLabel(row.totalHours)}h</b></span><span data-label="放行">${escapeHtml(row.sorties)} 架次</span><span data-label="维修机会">${escapeHtml(row.opportunityCount)} 项</span></button>`).join("") || '<div class="maintenance-report-empty">没有符合条件的人员数据。</div>'}
+    <div class="maintenance-report-row head"><span>姓名 / 统计班组</span><span>例行</span><span>非例行</span><span>总工时</span><span>放行</span><span>参与维修机会</span></div>
+    ${rows.map(row => `<button class="maintenance-report-row" type="button" data-maint-report-person="${escapeHtml(row.userId)}" data-person-name="${escapeHtml(row.name)}"><span data-label="姓名 / 统计班组"><strong>${escapeHtml(row.name)}</strong><small>${escapeHtml(row.team)}${maintenanceAttributionRowText(row,data)?"（"+escapeHtml(maintenanceAttributionRowText(row,data))+"）":""}</small></span><span data-label="例行">${maintenanceHoursLabel(row.routineHours)}h</span><span data-label="非例行">${maintenanceHoursLabel(row.nonroutineHours)}h</span><span data-label="总工时"><b>${maintenanceHoursLabel(row.totalHours)}h</b></span><span data-label="放行">${escapeHtml(row.sorties)} 架次</span><span data-label="参与维修机会">${escapeHtml(row.opportunityCount)} 项</span></button>`).join("") || '<div class="maintenance-report-empty">没有符合条件的人员数据。</div>'}
   </div>${maintenanceReportPagination(data.pagination)}`;
 }
 
@@ -5037,13 +5233,14 @@ function testRunReportSessionKey(){
 function clearTestRunReportStates(){
  testRunReportStates.clear();
  for(const output of document.querySelectorAll('[data-test-run-output]'))output.replaceChildren();
+ for(const select of document.querySelectorAll('[data-test-run-team]')){select.innerHTML='<option value="">全部班组</option>';select.value='';select.disabled=true;}
 }
 function testRunReportState(which){
  const session=testRunReportSessionKey(),existing=testRunReportStates.get(which);
  if(existing?.session===session)return existing;
  const current=new Date(Date.now()+8*60*60*1000).toISOString().slice(0,7);
  const month=which==='own'&&/^\d{4}-\d{2}$/.test(state.maintenanceMonth||'')?state.maintenanceMonth:current;
- const initial={session,month,nonce:0,data:null,loading:false,error:'',notice:''};
+ const initial={session,month,nonce:0,data:null,loading:false,error:'',notice:'',...(which==='manage'?{team:'',teams:[]}: {})};
  testRunReportStates.set(which,initial);return initial;
 }
 function loadPersonalTestRuns() {
@@ -5086,7 +5283,10 @@ function testRunReportDataHtml(which,target){
  if(target.error)return `<p role="status">${escapeHtml(target.error)}</p>`;
  const data=target.data;
  if(!data)return '';
- return `<p>已确认 <strong>${Number(data.confirmedSorties)||0}</strong> 架次；待确认 <strong>${Number(data.pendingSorties)||0}</strong> 架次</p><div class="table-scroll"><table><thead><tr><th>试车人</th><th>班组</th><th>已确认</th><th>待确认</th></tr></thead><tbody>${data.people.map(row=>`<tr><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.team)}</td><td>${Number(row.confirmedSorties)}</td><td>${Number(row.pendingSorties)}</td></tr>`).join('')}</tbody></table></div><details><summary>试车架次明细（${data.rows.length} 条）</summary><div class="table-scroll"><table><thead><tr><th>日期</th><th>机号</th><th>工作</th><th>试车人</th><th>架次</th><th>状态</th></tr></thead><tbody>${data.rows.map(row=>`<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.aircraftNo)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.name)}</td><td>${Number(row.sorties)}</td><td>${row.status==='CONFIRMED'?'已确认':'待确认'} ${which==='manage'&&row.status==='CONFIRMED'&&hasRbac('maintenance.archive.modify')?`<button class="btn secondary" type="button" data-test-run-correct="${escapeHtml(row.subtaskId)}">更正 / 履历</button>`:''}</td></tr>`).join('')}</tbody></table></div></details><div data-test-run-correction>${target.notice?escapeHtml(target.notice):''}</div>`;
+ return `<p>已确认 <strong>${Number(data.confirmedSorties)||0}</strong> 架次；待确认 <strong>${Number(data.pendingSorties)||0}</strong> 架次</p><p class="status-line">${escapeHtml(maintenanceAttributionPolicyText(data))}</p><div class="table-scroll"><table><thead><tr><th>试车人</th><th>统计班组</th><th>已确认</th><th>待确认</th></tr></thead><tbody>${data.people.map(row=>`<tr><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.team)}${maintenanceAttributionRowText(row,data)?"（"+escapeHtml(maintenanceAttributionRowText(row,data))+"）":""}</td><td>${Number(row.confirmedSorties)}</td><td>${Number(row.pendingSorties)}</td></tr>`).join('')}</tbody></table></div><details><summary>试车架次明细（${data.rows.length} 条）</summary><div class="table-scroll"><table><thead><tr><th>日期</th><th>机号</th><th>工作</th><th>试车人</th><th>架次</th><th>状态</th></tr></thead><tbody>${data.rows.map(row=>`<tr><td>${escapeHtml(row.date)}</td><td>${escapeHtml(row.aircraftNo)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.name)}${row.team?`<br><small>${escapeHtml(row.team)}${maintenanceAttributionRowText(row,data)?"（"+escapeHtml(maintenanceAttributionRowText(row,data))+"）":""}</small>`:""}</td><td>${Number(row.sorties)}</td><td>${row.status==='CONFIRMED'?'已确认':'待确认'} ${which==='manage'&&row.status==='CONFIRMED'&&hasRbac('maintenance.archive.modify')?`<button class="btn secondary" type="button" data-test-run-correct="${escapeHtml(row.subtaskId)}">更正 / 履历</button>`:''}</td></tr>`).join('')}</tbody></table></div></details><div data-test-run-correction>${target.notice?escapeHtml(target.notice):''}</div>`;
+}
+function testRunReportTeamOptions(saved){
+ return '<option value="">全部班组</option>'+ (saved.teams||[]).map(team=>'<option value="'+escapeHtml(team)+'" '+(team===saved.team?'selected':'')+'>'+escapeHtml(team)+'</option>').join('');
 }
 function testRunReportPanel(manage=false){
  const which=manage?'manage':'own';
@@ -5102,12 +5302,14 @@ function testRunReportPanel(manage=false){
       <p>正式架次只统计已确认的试车记录。试车架次单独统计，不计入放行架次、工时或 V3 工时账。</p>
     </details>
   </section>`;
- return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(saved.month)}"></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite">${testRunReportDataHtml(which,saved)}</div></section>`;
+ return `<section class="maintenance-report-empty" data-test-run-panel="${which}"><h3>${manage?'试车架次专项统计':'个人试车架次'}</h3><div class="maintenance-picker-tools"><label>统计月份 <input type="month" data-test-run-month value="${escapeHtml(saved.month)}"></label><label>统计班组 <select data-test-run-team ${saved.teams?.length?"":"disabled"}>${testRunReportTeamOptions(saved)}</select></label><button class="btn secondary" type="button" data-test-run-load>查询</button>${manage?'<button class="btn secondary" type="button" data-test-run-export>导出试车架次</button>':''}</div><p class="status-line">按实际作业日期统计。待确认不计入正式架次；不计入放行、工时或 V3 工时账。</p><div data-test-run-output aria-live="polite">${testRunReportDataHtml(which,saved)}</div></section>`;
 }
-function testRunReportParams(which,month){
+function testRunReportParams(which,month,team=''){
  if(!/^\d{4}-(?:0[1-9]|1[0-2])$/.test(month))throw Error('请选择有效统计月份');
  const [y,m]=month.split('-').map(Number),days=new Date(Date.UTC(y,m,0)).getUTCDate();
- return new URLSearchParams({scope:which,dateFrom:month+'-01',dateTo:month+'-'+days});
+ const params=new URLSearchParams({scope:which,dateFrom:month+'-01',dateTo:month+'-'+days});
+ if(which==='manage'&&team)params.set('team',team);
+ return params;
 }
 function paintTestRunReport(which,saved){
  if(testRunReportStates.get(which)!==saved||saved.session!==testRunReportSessionKey())return;
@@ -5115,6 +5317,7 @@ function paintTestRunReport(which,saved){
   if(panel.dataset.testRunPanel!==which)continue;
   const input=panel.querySelector('[data-test-run-month]');
   if(input&&input.value!==saved.month)input.value=saved.month;
+  if(which==='manage'){const select=panel.querySelector('[data-test-run-team]');if(select){const html=testRunReportTeamOptions(saved);if(select.innerHTML!==html)select.innerHTML=html;select.value=saved.team||'';select.disabled=!saved.teams?.length;}}
   const output=panel.querySelector('[data-test-run-output]');
   if(output)output.innerHTML=testRunReportDataHtml(which,saved);
  }
@@ -5122,28 +5325,38 @@ function paintTestRunReport(which,saved){
 async function fetchTestRunReport(which,month,{notice=''}={}){
  const saved=testRunReportState(which),nonce=++saved.nonce;
  if(!saved.session)return;
+ if(which==='manage'&&saved.month!==month){saved.team='';saved.teams=[];}
+ const team=which==='manage'?saved.team||'':'';
  saved.month=month;saved.data=null;saved.loading=true;saved.error='';saved.notice='';
  paintTestRunReport(which,saved);
  const current=()=>testRunReportStates.get(which)===saved&&saved.session===testRunReportSessionKey()&&saved.nonce===nonce;
  try{
-  const data=await apiRequest('/maintenance/test-run-sorties?'+testRunReportParams(which,month));
+  const data=await apiRequest('/maintenance/test-run-sorties?'+testRunReportParams(which,month,team));
   if(!current())return;
+  if(which==='manage'&&!team)saved.teams=[...new Set((data.rows||[]).map(row=>row.team).filter(value=>typeof value==='string'&&value))].sort((a,b)=>a.localeCompare(b,'zh-CN'));
   saved.data=data;saved.notice=notice;
  }catch(error){
   if(!current())return;
   saved.error=error.message||'试车架次查询未完成';
+  if(which==='manage'&&[401,403,404].includes(error.status)){saved.team='';saved.teams=[];}
   if(error.status===401){clearTestRunReportStates();await handleAuthExpired();return;}
  }finally{
   if(current()){saved.loading=false;paintTestRunReport(which,saved);}
  }
 }
 document.addEventListener('change',event=>{
- const input=event.target;if(!input?.matches?.('[data-test-run-month]'))return;
+ const input=event.target;
+ const choosingTeam=input?.matches?.('[data-test-run-team]');
+ if(!choosingTeam&&!input?.matches?.('[data-test-run-month]'))return;
  const panel=input.closest('[data-test-run-panel]');if(!panel)return;
  const which=panel.dataset.testRunPanel,saved=testRunReportState(which);
+ if(choosingTeam){
+   if(which!=='manage'||saved.team===input.value||(input.value&&!saved.teams.includes(input.value)))return;
+   saved.team=input.value;return fetchTestRunReport(which,saved.month);
+ }
  if(saved.month===input.value)return;
  if(which==='own')return fetchTestRunReport(which,input.value);
- saved.month=input.value;saved.nonce++;saved.loading=false;saved.data=null;saved.error='';saved.notice='';
+ saved.month=input.value;saved.team='';saved.teams=[];saved.nonce++;saved.loading=false;saved.data=null;saved.error='';saved.notice='';
  paintTestRunReport(which,saved);
 });
 document.addEventListener("click", event => {
@@ -5189,7 +5402,7 @@ document.addEventListener('click',event=>{
  if(btn.hasAttribute('data-test-run-load'))fetchTestRunReport(which,month);
  if(btn.hasAttribute('data-test-run-correct'))openTestRunCorrection(panel,btn.dataset.testRunCorrect);
  if(btn.hasAttribute('data-test-run-export')){
-  try{window.location.assign('/api/maintenance/test-run-sorties/export.xlsx?'+testRunReportParams(which,month));}catch(error){panel.querySelector('[data-test-run-output]').textContent=error.message;}
+  try{const saved=testRunReportState(which);window.location.assign('/api/maintenance/test-run-sorties/export.xlsx?'+testRunReportParams(which,month,saved.month===month?saved.team:''));}catch(error){panel.querySelector('[data-test-run-output]').textContent=error.message;}
  }
 });
 
@@ -5200,6 +5413,7 @@ function renderMaintenanceReport() {
   return `<section class="maintenance-report-panel">
     <div class="maintenance-report-head"><div class="maintenance-report-views" role="tablist">${[["dashboard", "看板"], ["people", "人员清单"], ["opportunities", "维修机会清单"], ["nonroutine", "非例行清单"]].map(([key, label]) => `<button type="button" role="tab" aria-selected="${view === key}" class="${view === key ? "active" : ""}" data-maint-report-view="${key}">${label}</button>`).join("")}</div><button class="btn secondary" type="button" data-maint-report-export ${!state.maintenanceReport||state.maintenanceReportLoading?"disabled":""}>导出报表</button></div>
     ${maintenanceReportFiltersHtml()}
+    ${state.maintenanceReport?`<p class="maintenance-report-note">${escapeHtml(maintenanceAttributionPolicyText(data))}</p>`:""}
     <div class="maintenance-report-content">${body}</div>
     ${testRunReportPanel(true)}
   </section>`;
@@ -5349,7 +5563,7 @@ function openMaintenanceReportExportDialog() {
   if(!state.maintenanceReport||state.maintenanceReportLoading)return;
   if ($("#maintenanceReportExportDialog")) return;
   const defaultSections = state.maintenanceReportView === "nonroutine" ? new Set(["nonroutine"]) : state.maintenanceReportView === "opportunities" ? new Set(["opportunities"]) : new Set(["people", "hours", "signatures", "sorties", "teams"]);
-  document.body.insertAdjacentHTML("beforeend", `<dialog id="maintenanceReportExportDialog" class="maintenance-report-export-dialog"><form class="dialog-body"><div class="dialog-head"><h2>导出综合报表</h2><button class="icon-btn" data-close="maintenanceReportExportDialog" type="button">×</button></div><p class="maintenance-report-export-range">${escapeHtml(state.maintenanceReportDateFrom)} 至 ${escapeHtml(state.maintenanceReportDateTo)}</p><div class="maintenance-report-export-options">${[["people", "人员汇总"], ["hours", "工时明细"], ["signatures", "签署明细"], ["sorties", "放行明细"], ["teams", "班组汇总"], ["opportunities", "维修机会核对"], ["nonroutine", "非例行核对"]].map(([key, label]) => `<label><input type="checkbox" name="section" value="${key}" ${defaultSections.has(key) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div><div class="status-line error" role="alert"></div><div class="actions"><button class="btn secondary" type="button" data-close="maintenanceReportExportDialog">取消</button><button class="btn" type="submit">导出 Excel</button></div></form></dialog>`);
+  document.body.insertAdjacentHTML("beforeend", `<dialog id="maintenanceReportExportDialog" class="maintenance-report-export-dialog"><form class="dialog-body"><div class="dialog-head"><h2>导出综合报表</h2><button class="icon-btn" data-close="maintenanceReportExportDialog" type="button">×</button></div><p class="maintenance-report-export-range">${escapeHtml(state.maintenanceReportDateFrom)} 至 ${escapeHtml(state.maintenanceReportDateTo)}</p><div class="maintenance-report-export-options">${[["people", "人员汇总"], ["hours", "工时明细"], ["signatures", "签署明细"], ["sorties", "放行明细"], ["teams", "统计班组汇总"], ["opportunities", "维修机会核对"], ["nonroutine", "非例行核对"]].map(([key, label]) => `<label><input type="checkbox" name="section" value="${key}" ${defaultSections.has(key) ? "checked" : ""}><span>${label}</span></label>`).join("")}</div><div class="status-line error" role="alert"></div><div class="actions"><button class="btn secondary" type="button" data-close="maintenanceReportExportDialog">取消</button><button class="btn" type="submit">导出 Excel</button></div></form></dialog>`);
   const dialog = $("#maintenanceReportExportDialog");
   dialog.addEventListener("close", () => dialog.remove());
   dialog.querySelector("form").addEventListener("submit", event => {
@@ -5596,7 +5810,7 @@ async function openStandardReview(id){
   // Verify access before leaving the management form; failed navigation retains its inputs.
   await apiRequest(`/maintenance/standard-reviews/${encodeURIComponent(id)}`);
   if(state.user.id!==accountId)throw new Error('账户已切换，请重新打开标准评议');
-  state.maintenanceStandardReviewEnabled=true;state.maintenanceStandardNotificationsEnabled=capability.notificationsEnabled===true;state.maintenanceStandardReviewCapsUser=accountId;
+  state.maintenanceStandardReviewEnabled=true;state.maintenanceStandardNotificationsEnabled=capability.notificationsEnabled===true;state.maintenanceStandardReviewCapsUser=maintenanceCapabilityIdentity();
   state.maintenanceStandardReviewInitialId=id;state.maintenanceTab='standardReviews';
   await refreshMaintenance();
 }
@@ -5709,7 +5923,7 @@ function renderMaintenance() {
   }
   if(state.maintenanceTab==='corrections'){
     const root=panel.querySelector('[data-correction-workbench]'),accountId=state.user.id;state.maintenanceCorrectionControllerUser=accountId;
-    import('./nonroutine-correction-workbench.mjs?v=20261222-category-display').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
+    import('./nonroutine-correction-workbench.mjs?v=20261231-settlement-status').then(module=>{if(root.isConnected&&state.maintenanceTab==='corrections'&&state.user.id===accountId)state.maintenanceCorrectionController=module.createCorrectionWorkbench({root,api:apiRequest,escapeHtml});}).catch(error=>{if(root.isConnected&&state.user.id===accountId)root.textContent=error.message;});
   }
   if(state.maintenanceTab==='publications'){
     const root=panel.querySelector('[data-publication-workbench]'),accountId=state.user.id;state.maintenancePublicationControllerUser=accountId;
@@ -7567,7 +7781,7 @@ function maintenanceSubtaskRowsFromRows(rows) {
     title: indexOf(["工作标题", "工卡名称", "标题"]),
     category: indexOf(["非例行类别", "工作类别", "类别"]),
     standardHours: indexOf(["标准工时"]),
-    reportExplanation: indexOf(["工作描述", "工作范围", "报工说明", "内容"]),
+    reportExplanation: indexOf(["工作描述", "工作内容及范围", "工作范围", "报工说明", "内容"]),
     priority: indexOf(["优先级"]),
     remark: indexOf(["备注"])
   };
@@ -7825,6 +8039,7 @@ async function refreshMaintenanceAfterTabSwitch() {
 
 async function refreshMaintenanceFromSync(version = 0, retry = 0) {
   const nextVersion = Number(version || 0);
+  if(typeof markMaintenanceReadDirty==="function"&&(!nextVersion||nextVersion>Number(state.maintenanceSyncVersion||0)))markMaintenanceReadDirty();
   // Home has its own snapshot version; loading the execution list must not consume its update.
   if ((state.activePage === "homePage" || state.homeMaintenanceState)
     && (!nextVersion || nextVersion > homeDataService.maintenanceVersion || state.homeMaintenanceState === "error")) {
@@ -7912,10 +8127,12 @@ function startMaintenanceSync() {
   if (state.maintenanceEventSource) return;
   const source = new EventSource(`${API_BASE_URL}/maintenance/events`);
   source.onopen = () => {
+    if(state.maintenanceEventSource!==source)return;
     state.maintenanceSseConnected = true;
     stopMaintenancePolling();
   };
   source.addEventListener("maintenance", event => {
+    if(state.maintenanceEventSource!==source)return;
     try {
       const data = JSON.parse(event.data || "{}");
       state.maintenanceSseConnected = true;
@@ -7924,7 +8141,13 @@ function startMaintenanceSync() {
       refreshMaintenanceFromSync(data.version).catch(() => {});
     } catch {}
   });
+  source.addEventListener("access-revoked",()=>{
+    if(state.maintenanceEventSource!==source)return;
+    stopMaintenanceSync();
+    handleAuthExpired("维修访问权限或登录状态已变化。");
+  });
   source.onerror = () => {
+    if(state.maintenanceEventSource!==source)return;
     source.close();
     if (state.maintenanceEventSource === source) state.maintenanceEventSource = null;
     state.maintenanceSseConnected = false;
@@ -10273,8 +10496,10 @@ document.addEventListener("click", async event => {
   }
   const maintenanceDataView = event.target.closest("[data-maint-data-view]");
   if (maintenanceDataView) {
+    mgmtInvalidate(true);
     state.maintenanceDataView = maintenanceDataView.dataset.maintDataView || "personal";
-    renderMaintenance();
+    normalizeManagementView();
+    await refreshMaintenance();
     return;
   }
   const maintenanceDataRange = event.target.closest("[data-maint-data-range]");
@@ -10918,6 +11143,7 @@ document.addEventListener("click", event => {
 
 async function performLogout() {
   if(!canLeaveCorrectionWorkbench())return;
+  mgmtInvalidate(true);
   state.maintenanceWorkflowController?.destroy();state.maintenanceWorkflowController=null;state.maintenanceWorkflowControllerUser=null;
   document.querySelector('[data-workflow-workbench]')?.remove();
   state.maintenanceCorrectionController?.destroy();state.maintenanceCorrectionController=null;state.maintenanceCorrectionControllerUser=null;

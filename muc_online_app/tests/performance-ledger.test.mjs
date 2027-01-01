@@ -15,7 +15,7 @@ function fixture(){
     create table maintenance_subtasks(id,title);
     create table maintenance_nonroutine_assessments(subtask_id,review_case_id,report_batch_id);
     create table maintenance_nonroutine_corrections(id,flight_id,subtask_id,state,handling_month,reason);
-    create table maintenance_nonroutine_correction_deltas(id,correction_id);
+    create table maintenance_nonroutine_correction_deltas(id,correction_id,person_id,role,team,hours);
     create table maintenance_nonroutine_review_cases(id,flight_id,state,subtask_id);
     create table maintenance_nonroutine_review_channels(case_id,state);
     create table maintenance_nonroutine_posting_receipts(case_id,handling_month);
@@ -131,4 +131,35 @@ test('audit-only schema evolution and explicit zero do not create settlement eve
   assert.equal(view('2025-11').rows.length,0);
   assert.equal(view('2025-11').notices.length,1);
   db.close();
+});
+
+test('correction settlement status reuses exact ledger attribution, waits for open period, and never writes',()=>{
+ const {db,ledger,view,change,advance}=fixture();
+ const row={id:'c',subtask_id:'s',flight_id:'F',work_month:'2025-10',state:'POSTED',posted_at:'2025-10-03'};
+ db.exec(`insert into maintenance_subtasks values('s','工作');
+ insert into maintenance_nonroutine_corrections values('c','F','s','POSTED','2025-10','测试');
+ insert into maintenance_nonroutine_correction_deltas values('d1','c','a','主做','原班组',-1),('d2','c','b','辅助','二班组',1);
+ delete from maintenance_effective_hour_results;
+ `);
+ const status=()=>ledger.correctionStatuses([row]).get('c');
+ assert.equal(status().status,'DISABLED');
+ change('2025-10','activate');
+ for(const month of ['2025-10','2025-11','2025-12'])change(month,'close');
+ db.exec(`insert into maintenance_effective_hour_results values
+ ('d1','F','subtask','s','已确认','a','甲','主做','原班组',-1,null),
+ ('d2','F','subtask','s','已确认','b','乙','辅助','二班组',1,null)`);
+ const dump=()=>JSON.stringify([db.prepare('select * from performance_lines').all(),db.prepare('select * from performance_events').all()]);
+ const before=dump();
+ assert.equal(status().status,'NO_OPEN_PERIOD');assert.equal(dump(),before);
+ advance('2026-01');assert.equal(status().status,'PENDING_SYNC');assert.equal(dump(),before);
+ assert.equal(ledger.reconcile(),2);
+ assert.deepEqual(status(),{status:'SYNCED',months:['2026-01'],syncedAt:'2026-01-12'});
+ const after=dump();assert.equal(ledger.correctionStatus(row,{id:'reader'}).status,'SYNCED');assert.equal(dump(),after);
+ db.exec("update maintenance_effective_hour_results set person_id='x' where id='d1'");
+ assert.equal(status().status,'UNVERIFIED');assert.equal(dump(),after);
+ db.exec("update maintenance_effective_hour_results set person_id='a' where id='d1'; delete from performance_lines where source_id='d1'");
+ assert.equal(status().status,'PENDING_SYNC');
+ assert.equal(ledger.correctionStatuses([{...row,id:'missing'}]).get('missing').status,'UNVERIFIED');
+ assert.equal(ledger.correctionStatuses([{...row,state:'APPROVED_PENDING_PERIOD'}]).get('c').status,'NOT_POSTED');
+ db.close();
 });

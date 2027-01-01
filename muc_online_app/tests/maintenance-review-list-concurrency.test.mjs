@@ -6,7 +6,7 @@ const source=readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
 function build(review=true) {
   const state={user:{id:'a'},maintenanceRightStatusUser:'',maintenanceTaskListRequest:0,maintenanceTaskListSession:0,maintenanceTaskListApplied:0,maintenanceSyncVersion:0};
   const context=vm.createContext({state,clearTimeout,hasRbac:code=>review&&code==='maintenance.review.view'});
-  vm.runInContext(source.slice(source.indexOf('function invalidateMaintenanceList()'),source.indexOf('const maintenanceService = {')),context);
+  vm.runInContext(source.slice(source.indexOf('function maintenanceCapabilityIdentity(){'),source.indexOf('const maintenanceService = {')),context);
   return {state,...context};
 }
 test('review default is scoped and respects manual status filters',()=>{
