@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {createAdministrativeAttribution,administrativeAttributionSummary} from './maintenance-administrative-attribution.mjs';
 
 // Read-only management projection. No allocation, report or settlement writes.
 const fail=(message,status=400)=>{throw Object.assign(new Error(message),{status});};
@@ -73,13 +74,6 @@ function planStamp(f){
  }
  return null;
 }
-// A confirmed handover is authoritative when present. Otherwise only a unique
-// frozen assignment team is usable; an unassigned or ambiguous opportunity stays unallocated.
-export function opportunityResponsibility(assigned,accepted){
- if(accepted)return teamName(accepted);
- const names=[...new Set(assigned.map(x=>text(x.team)).filter(Boolean))];
- return names.length===1?names[0]:'归属待核实';
-}
 export function createManagementDashboard({db,hasRbac,scopePredicate,correctionStatuses=null,clock=Date.now,defaultLocationId='maintenance-location-qingdao'}){
  const all=(s,...v)=>db.prepare(s).all(...v);
  const one=(s,...v)=>db.prepare(s).get(...v);
@@ -108,6 +102,7 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
     +'left join capability_current_states c on c.person_id=p.id left join organization_units wt on wt.id=c.working_team_id '
     +'where '+scope.sql+' order by p.id',...scope.params);
   const peopleMap=new Map(personRows.map(p=>[p.id,p])),own=peopleMap.get(user.personId);
+  const attribution=createAdministrativeAttribution({db,personIds:[...peopleMap.keys()],dateFrom:first,dateTo:cutoff});
   // Work result rows are filtered in SQL by action-bound personnel scope and month
   // before aggregation; frozen contribution names are retained, not replaced with present-day team.
   const locationWhere=location?' and coalesce(nullif(f.location_id,\'\'),?)=?':'';
@@ -115,12 +110,12 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
   const where='f.date>=? and f.date<=?'+locationWhere;
   const cols='f.date,f.flight_no,f.departure_flight_no,f.aircraft_no,f.work_kind,f.work_type,f.location_id,f.location_name_snapshot';
   const resultRows=all("select h.id,h.person_id,h.user_name,h.team,h.owner_type,h.owner_id,h.flight_id,h.role,h.hours,h.adjusted_hours,h.status,"+cols+",s.title from maintenance_effective_hour_results h join maintenance_flights f on f.id=h.flight_id join personnel p on p.id=h.person_id left join maintenance_subtasks s on h.owner_type='subtask' and s.id=h.owner_id where "+where+" and h.status in ('已确认','待复核') and ("+scope.sql+") order by h.id",first,cutoff,...locArgs,...scope.params);
-  const rowsFor=(r,kind)=>({id:r.id,personId:r.person_id,name:r.user_name||peopleMap.get(r.person_id)?.name||'未命名',team:teamName(r.team),date:r.date,flightId:r.flight_id,flightNo:[r.flight_no,r.departure_flight_no].filter(Boolean).join('/'),aircraftNo:r.aircraft_no||'',title:r.title||r.work_kind||r.work_type||kind,role:r.role||'',status:r.status,type:kind,amount:kind==='release'?num(r.sorties)||1:round(r.adjusted_hours??r.hours)});
+  const rowsFor=(r,kind)=>({id:r.id,personId:r.person_id,name:r.user_name||peopleMap.get(r.person_id)?.name||'未命名',...attribution.forResult(r.person_id,r.date,r.team),originalWorkTeam:teamName(r.team),date:r.date,flightId:r.flight_id,flightNo:[r.flight_no,r.departure_flight_no].filter(Boolean).join('/'),aircraftNo:r.aircraft_no||'',title:r.title||r.work_kind||r.work_type||kind,role:r.role||'',status:r.status,type:kind,amount:kind==='release'?num(r.sorties)||1:round(r.adjusted_hours??r.hours)});
   const hours=resultRows.map(r=>rowsFor(r,r.owner_type==='subtask'?'nonroutine':'routine'));
   const releases=all("select s.id,s.person_id,s.user_name,s.team,s.flight_id,s.status,s.sorties,"+cols+" from maintenance_sortie_results s join maintenance_flights f on f.id=s.flight_id join personnel p on p.id=s.person_id where "+where+" and s.status='已确认' and ("+scope.sql+") order by s.id",first,cutoff,...locArgs,...scope.params).map(r=>rowsFor(r,'release'));
   const trials=all("select t.subtask_id,t.flight_id,t.work_date as date,t.status,tp.person_id,tp.user_name,tp.team,tp.half_units,f.flight_no,f.departure_flight_no,f.aircraft_no,s.title from maintenance_test_run_sorties t join maintenance_test_run_sortie_people tp on tp.subtask_id=t.subtask_id join maintenance_flights f on f.id=t.flight_id join personnel p on p.id=tp.person_id left join maintenance_subtasks s on s.id=t.subtask_id where t.work_date>=? and t.work_date<=?"+locationWhere+" and t.status='CONFIRMED' and ("+scope.sql+") order by t.subtask_id,tp.person_id",first,cutoff,...locArgs,...scope.params).map(r=>({...rowsFor({...r,id:r.subtask_id+':'+r.person_id,status:'已确认'},'trial'),amount:num(r.half_units)/2}));
   const roster=personRows.filter(p=>p.data_status==='active'&&Number(p.maintenance_eligible)===1&&!['离职','停职'].includes(p.employment_status));
-  const rosterTeam=p=>teamName(p.working_team||p.admin_team);
+  const rosterTeam=p=>attribution.labelForTeam(p.administrative_team_id,p.admin_team);
   const teams=[...new Set([...roster.map(rosterTeam),...hours.map(r=>r.team),...releases.map(r=>r.team),...trials.map(r=>r.team)])].sort(byTeam);
   const requested=text(params.team);
   if(requested&&!teams.includes(requested))fail('所选班组不存在或超出权限',404);
@@ -145,7 +140,7 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
   if(canAttend){
     for(const a of all("select p.id from personnel p where ("+scope.sql+") and ("+attendanceScope.sql+")",...scope.params,...attendanceScope.params))attAllowed.add(a.id);
     for(const a of all("select d.person_id,d.work_date,d.input_json,d.result_json,rf.verified_at,rf.generation,rf.verified_generation,rf.error from attendance_days d join personnel p on p.id=d.person_id join attendance_refresh rf on rf.person_id=d.person_id and rf.work_date=d.work_date where d.work_date>=? and d.work_date<=? and ("+scope.sql+") and ("+attendanceScope.sql+") order by d.person_id,d.work_date",first,cutoff,...scope.params,...attendanceScope.params))attendanceBy.set(a.person_id+'\\u0000'+a.work_date,a);
-    for(const a of all("select h.person_id,h.changed_at,o.name as team from personnel_organization_history h join personnel p on p.id=h.person_id left join organization_units o on o.id=h.administrative_team_id where h.changed_at<=? and ("+scope.sql+") and ("+attendanceScope.sql+") order by h.person_id,h.changed_at,h.id",new Date(Date.parse(cutoff+'T23:59:59+08:00')).toISOString(),...scope.params,...attendanceScope.params)){
+    for(const a of all("select h.person_id,h.changed_at,h.administrative_team_id,o.name as team from personnel_organization_history h join personnel p on p.id=h.person_id left join organization_units o on o.id=h.administrative_team_id where h.changed_at<=? and ("+scope.sql+") and ("+attendanceScope.sql+") order by h.person_id,h.changed_at,h.id",new Date(Date.parse(cutoff+'T23:59:59+08:00')).toISOString(),...scope.params,...attendanceScope.params)){
       if(!historyBy.has(a.person_id))historyBy.set(a.person_id,[]);historyBy.get(a.person_id).push(a);
     }
   }
@@ -162,7 +157,9 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
       if(!prior||!prior.team)return {};
       // Do not attribute a partial day across a team change.
       if(hist.some(x=>Date.parse(x.changed_at)>at&&Date.parse(x.changed_at)<end))return {};
-      if(prior.team!==member.team)continue;
+      const attributed=attribution.forResult(member.personId,d,prior.team);
+      if(attributed.teamAttributionBasis==='UNRESOLVED'||attributed.teamAttributionBasis==='ADMINISTRATIVE'&&attributed.administrativeTeamId!==prior.administrative_team_id)return {};
+      if(attributed.team!==member.team)continue;
       const row=attendanceBy.get(member.personId+'\\u0000'+d);
       if(!row||row.error||Number(row.generation)!==Number(row.verified_generation)||!row.verified_at)return {};
       const input=parsed(row.input_json),result=parsed(row.result_json);
@@ -190,36 +187,33 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
     if(!shifts)return {};
     return {effectiveShifts:shifts,rate:round(rows.reduce((n,x)=>n+cents(x.confirmed),0)/100/shifts),coverage:100};
   }
-  const personRowsOut=[...pGroups.values()].map(p=>({...p,...summarize(h.filter(x=>x.personId===p.personId&&x.team===p.team),r.filter(x=>x.personId===p.personId&&x.team===p.team),t.filter(x=>x.personId===p.personId&&x.team===p.team)),...rateFor(p,h.filter(x=>x.personId===p.personId&&x.team===p.team)),attention:'按同岗位与实际参与核实'}));
+  const resultByPerson=member=>[...h,...r,...t].filter(x=>x.personId===member.personId&&x.team===member.team);
+  const personRowsOut=[...pGroups.values()].map(p=>({...p,...summarize(h.filter(x=>x.personId===p.personId&&x.team===p.team),r.filter(x=>x.personId===p.personId&&x.team===p.team),t.filter(x=>x.personId===p.personId&&x.team===p.team)),teamAttributionFallbackCount:resultByPerson(p).filter(x=>x.teamAttributionFallback).length,...rateFor(p,h.filter(x=>x.personId===p.personId&&x.team===p.team)),attention:'按同岗位与实际参与核实'}));
   // Opportunities: query visible IDs in scoped time range (assignment, result, creator).
   // An ambiguous responsible team never causes a duplicate count; unassigned stays separately visible to workshop.
   const win=shiftWindow(clock()),dateMin=view==='team'?win.date:first,dateMax=view==='team'?shiftDay(win.date,1):cutoff;
   const scopedExists="(exists(select 1 from maintenance_assignments a join personnel p on p.id=a.person_id where a.flight_id=f.id and ("+scope.sql+")) or exists(select 1 from users u join personnel p on p.id=u.person_id where u.id=f.created_by and ("+scope.sql+")) or exists(select 1 from maintenance_effective_hour_results h join personnel p on p.id=h.person_id where h.flight_id=f.id and ("+scope.sql+")))";
   const visibleFlights=all("select f.id,f.date,f.flight_no,f.departure_flight_no,f.aircraft_no,f.work_kind,f.work_type,f.status,f.planned_arrival,f.planned_departure from maintenance_flights f where f.date>=? and f.date<=?"+locationWhere+" and "+scopedExists+" order by f.id",dateMin,dateMax,...locArgs,...scope.params,...scope.params,...scope.params);
   const ownFlightIds=new Set(visibleFlights.map(f=>f.id));
-  const asg=all('select distinct a.flight_id,a.team,a.person_id from maintenance_assignments a join maintenance_flights f on f.id=a.flight_id where f.date>=? and f.date<=?'+locationWhere+' and '+scopedExists+' order by a.flight_id,a.team,a.person_id',dateMin,dateMax,...locArgs,...scope.params,...scope.params,...scope.params).filter(a=>ownFlightIds.has(a.flight_id));
-  const asgBy=new Map();
-  for(const a of asg){if(!asgBy.has(a.flight_id))asgBy.set(a.flight_id,[]);asgBy.get(a.flight_id).push(a);}
-  const handovers=hasRbac(user,'handover.view')?all("select h.id,h.from_team_name,h.to_team_name,h.status,h.confirmed_at,h.submitted_at,o.maintenance_flight_id as flight_id from handover h join handover_opportunity o on o.handover_id=h.id join maintenance_flights f on f.id=o.maintenance_flight_id where f.date>=? and f.date<=?"+locationWhere+" and coalesce(o.removed_at,'')='' and h.status in ('pending','accepted')"+(hasRbac(user,'handover.history.all')?'':" and (h.created_by=? or exists(select 1 from handover_recipient rr where rr.handover_id=h.id and rr.user_id=?))")+" order by h.confirmed_at desc,h.id",dateMin,dateMax,...locArgs,...(hasRbac(user,'handover.history.all')?[]:[user.id,user.id])).filter(x=>ownFlightIds.has(x.flight_id)):[];
-  const accepted=new Map();for(const x of handovers)if(x.status==='accepted'&&x.to_team_name&&!accepted.has(x.flight_id)&&(view==='team'||Date.parse(x.confirmed_at)<=Date.parse(cutoff+'T23:59:59+08:00')))accepted.set(x.flight_id,x.to_team_name);
-  const opp=visibleFlights.map(f=>{
-    const name=opportunityResponsibility(asgBy.get(f.id)||[],accepted.get(f.id)),stamp=planStamp(f);
-    const permittedTeam=teams.includes(name)||name==='归属待核实';
-    return {id:f.id,date:f.date,flightId:f.id,flightNo:[f.flight_no,f.departure_flight_no].filter(Boolean).join('/'),aircraftNo:f.aircraft_no||'',title:f.work_kind||f.work_type||'其他',status:f.status,team:permittedTeam?name:'归属待核实',statusKey:statusMap[f.status]||'other',typeKey:typeMap[f.work_kind||f.work_type]||'other',inShift:stamp!==null&&stamp>=win.start&&stamp<win.end,unknownTime:stamp===null,amount:1};
-  });
-  const oppSelected=opp.filter(selected);
-  const running=view==='team'?oppSelected.filter(x=>x.inShift):oppSelected;
-  const shiftUnknown=view==='team'?oppSelected.filter(x=>x.unknownTime):[];
-  const outstanding=oppSelected.filter(x=>x.status!=='已确认');
-  const unassignedDetails=opp.filter(x=>x.team==='归属待核实'&&(view==='group'||x.inShift||x.unknownTime));
-  const handoverDetails=[...new Map(handovers.filter(x=>x.status==='pending'&&(!team||x.from_team_name===team||x.to_team_name===team)).map(x=>[x.id,{id:x.id,date:x.submitted_at||'',title:'跨班组交接 '+(teams.includes(x.from_team_name)?x.from_team_name:'其他班组')+' → '+(teams.includes(x.to_team_name)?x.to_team_name:'其他班组'),team:teams.includes(x.from_team_name)?x.from_team_name:'其他班组',status:'待接收',amount:1}])).values()].sort(sorted);
-  // Cross-team support is only asserted where the opportunity has a verified single
-  // responsible team and a scoped frozen participant belongs to another team.
-  const supportMap=new Map();for(const o of opp){if(o.team==='归属待核实')continue;for(const a of asgBy.get(o.id)||[]){if(!peopleMap.has(a.person_id)||!a.team||a.team===o.team||(team&&o.team!==team&&a.team!==team))continue;const key=o.id+':'+a.person_id;
-   supportMap.set(key,{id:key,date:o.date,flightId:o.id,aircraftNo:o.aircraftNo,flightNo:o.flightNo,team:teamName(a.team),name:peopleMap.get(a.person_id)?.name||'',title:'支援 '+o.team+' · '+o.title,status:'参与记录',amount:1});}}
-  const support=[...supportMap.values()].sort(sorted);
+  const handovers=hasRbac(user,'handover.view')?all("select h.id,h.from_team_id,h.to_team_id,h.from_team_name,h.to_team_name,h.status,h.confirmed_at,h.submitted_at,o.maintenance_flight_id as flight_id from handover h join handover_opportunity o on o.handover_id=h.id join maintenance_flights f on f.id=o.maintenance_flight_id where f.date>=? and f.date<=?"+locationWhere+" and coalesce(o.removed_at,'')='' and h.status in ('pending','accepted')"+(hasRbac(user,'handover.history.all')?'':" and (h.created_by=? or exists(select 1 from handover_recipient rr where rr.handover_id=h.id and rr.user_id=?))")+" order by h.confirmed_at desc,h.id",dateMin,dateMax,...locArgs,...(hasRbac(user,'handover.history.all')?[]:[user.id,user.id])).filter(x=>ownFlightIds.has(x.flight_id)):[];
+  // Work opportunities have no statistical team owner. Only the unfiltered
+  // workshop view presents the authorized distinct opportunity population.
+  const showOpportunities=view==='group'&&!team;
+  const opp=showOpportunities?visibleFlights.map(f=>{
+    const stamp=planStamp(f);
+    return {id:f.id,date:f.date,flightId:f.id,flightNo:[f.flight_no,f.departure_flight_no].filter(Boolean).join('/'),aircraftNo:f.aircraft_no||'',title:f.work_kind||f.work_type||'其他',status:f.status,statusKey:statusMap[f.status]||'other',typeKey:typeMap[f.work_kind||f.work_type]||'other',inShift:stamp!==null&&stamp>=win.start&&stamp<win.end,unknownTime:stamp===null,amount:1};
+  }):[];
+  const running=opp;
+  const outstanding=opp.filter(x=>x.status!=='已确认');
+  const shiftUnknown=[];
+  const showWorkingTeam=(id,name)=>teams.some(k=>attribution.workingTeamMatches(k,id,name))?name:'其他班组';
+  const handoverDetails=[...new Map(handovers.filter(x=>x.status==='pending'&&(!team||attribution.workingTeamMatches(team,x.from_team_id,x.from_team_name)||attribution.workingTeamMatches(team,x.to_team_id,x.to_team_name))).map(x=>[x.id,{id:x.id,date:x.submitted_at||'',title:'跨班组交接 '+showWorkingTeam(x.from_team_id,x.from_team_name)+' → '+showWorkingTeam(x.to_team_id,x.to_team_name),team:showWorkingTeam(x.from_team_id,x.from_team_name),status:'待接收',amount:1}])).values()].sort(sorted);
   const reviewRows=all("select distinct c.id,c.flight_id,c.subtask_id,c.state,f.date,f.aircraft_no,f.flight_no,s.title from maintenance_nonroutine_review_cases c join maintenance_flights f on f.id=c.flight_id join maintenance_subtasks s on s.id=c.subtask_id where "+where+" and c.state in ('PENDING_ACCEPTANCE','IN_REVIEW','SEALED') and (exists(select 1 from maintenance_assignments a join personnel p on p.id=a.person_id where a.owner_type='subtask' and a.owner_id=c.subtask_id and ("+scope.sql+")) or exists(select 1 from users u join personnel p on p.id=u.person_id where u.id=c.applicant_account_id and ("+scope.sql+"))) order by c.id",first,cutoff,...locArgs,...scope.params,...scope.params);
-  const teamHasSubtask=id=>!team||Boolean(one("select 1 from maintenance_assignments a join personnel p on p.id=a.person_id where a.owner_type='subtask' and a.owner_id=? and a.team=? and ("+scope.sql+") limit 1",id,team,...scope.params));
+  const subtaskTeams=new Map();
+  if(team)for(const a of all("select a.owner_id,a.person_id,a.team,f.date from maintenance_assignments a join maintenance_flights f on f.id=a.flight_id join personnel p on p.id=a.person_id where "+where+" and a.owner_type='subtask' and ("+scope.sql+")",first,cutoff,...locArgs,...scope.params)){
+    const names=subtaskTeams.get(a.owner_id)||new Set();names.add(attribution.forResult(a.person_id,a.date,a.team).team);subtaskTeams.set(a.owner_id,names);
+  }
+  const teamHasSubtask=id=>!team||Boolean(subtaskTeams.get(id)?.has(team));
   const reviewDetails=reviewRows.filter(x=>teamHasSubtask(x.subtask_id)).map(x=>({id:x.id,date:x.date,flightId:x.flight_id,flightNo:x.flight_no,aircraftNo:x.aircraft_no,title:x.title,status:({PENDING_ACCEPTANCE:'待受理',IN_REVIEW:'评议中',SEALED:'待终审'})[x.state],amount:1}));
   const correctionRows=all("select distinct c.id,c.state,c.work_month,c.flight_id,c.subtask_id,c.posted_at,f.date,f.aircraft_no,f.flight_no,s.title from maintenance_nonroutine_corrections c join maintenance_flights f on f.id=c.flight_id join maintenance_subtasks s on s.id=c.subtask_id where "+where+" and exists(select 1 from maintenance_assignments a join personnel p on p.id=a.person_id where a.owner_type='subtask' and a.owner_id=c.subtask_id and ("+scope.sql+")) order by c.id",first,cutoff,...locArgs,...scope.params);
   const scopedCorrections=correctionRows.filter(x=>teamHasSubtask(x.subtask_id));
@@ -227,12 +221,12 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
   const statusText={NOT_POSTED:'更正待入账期',DISABLED:'已办理 / 绩效未启用',PENDING_SYNC:'已办理 / 绩效待同步',NO_OPEN_PERIOD:'已办理 / 无可用结算账期',UNVERIFIED:'已办理 / 绩效待核对'};
   const correctionDetails=scopedCorrections.map(x=>({row:x,status:settlement.get(x.id)?.status||(x.state==='POSTED'?'UNVERIFIED':'NOT_POSTED')})).filter(x=>x.status!=='SYNCED').map(({row:x,status})=>({id:x.id,date:x.date,flightId:x.flight_id,flightNo:x.flight_no,aircraftNo:x.aircraft_no,title:x.title,status:statusText[status]||statusText.UNVERIFIED,amount:1}));
   const summary={...summarize(h,r,t),...weighted(personRowsOut)};
-  const groupRows=teams.filter(k=>!team||k===team).map(k=>({id:k,name:k,team:k,...summarize(h.filter(x=>x.team===k),r.filter(x=>x.team===k),t.filter(x=>x.team===k)),...weighted(personRowsOut.filter(x=>x.team===k)),outstanding:outstanding.filter(x=>x.team===k).length}));
+  const groupRows=teams.filter(k=>!team||k===team).map(k=>({id:k,name:k,team:k,...summarize(h.filter(x=>x.team===k),r.filter(x=>x.team===k),t.filter(x=>x.team===k)),teamAttributionFallbackCount:[...h,...r,...t].filter(x=>x.team===k&&x.teamAttributionFallback).length,...weighted(personRowsOut.filter(x=>x.team===k))}));
   const details={
     confirmed:h.filter(x=>x.status==='已确认'),routine:h.filter(x=>x.status==='已确认'&&x.type==='routine'),nonroutine:h.filter(x=>x.status==='已确认'&&x.type==='nonroutine'),pending:h.filter(x=>x.status==='待复核'),release:r,trial:t,rate:personRowsOut.filter(x=>x.rate!=null).map(x=>({id:x.id,personId:x.personId,name:x.name,team:x.team,title:'有效人班 '+x.effectiveShifts+' · 确认 '+x.confirmed+'h',amount:x.rate,status:'源数据已核验'})),
     opportunities:running,dispatch:running.filter(x=>x.statusKey==='dispatch'),executing:running.filter(x=>x.statusKey==='executing'),reviewing:running.filter(x=>x.statusKey==='reviewing'),completed:running.filter(x=>x.statusKey==='completed'),
     preflight:running.filter(x=>x.typeKey==='preflight'),turnaround:running.filter(x=>x.typeKey==='turnaround'),postflight:running.filter(x=>x.typeKey==='postflight'),other:running.filter(x=>x.typeKey==='other'||x.statusKey==='other'),
-    outstanding,unassigned:unassignedDetails,shiftUnknown,handover:handoverDetails,reviews:reviewDetails,corrections:correctionDetails,support,person:[...h,...r,...t]
+    outstanding,unassigned:[],shiftUnknown,handover:handoverDetails,reviews:reviewDetails,corrections:correctionDetails,support:[],person:[...h,...r,...t]
   };
   const snapshot=createHash('sha256').update(JSON.stringify({user:user.id,view,month,cutoff,location,departmentId,team,win:view==='team'?win.date+win.day:null,details,rates:coverageReason,personRowsOut})).digest('hex');
   if(params.snapshot&&params.snapshot!==snapshot)fail('统计已更新，请刷新看板后再查看明细',409);
@@ -259,10 +253,10 @@ export function createManagementDashboard({db,hasRbac,scopePredicate,correctionS
     return {metric,month,team,location,snapshot,total,page,pageSize,sum,items:items.slice((page-1)*pageSize,page*pageSize),note:metric==='rate'?coverageReason:''};
   }
   const period=one('select state from maintenance_hour_periods where month=?',month);
-  return {access,view,month,cutoff,team,teams,location,departmentId,departments,snapshot,summary,coverageReason,periodState:period?.state==='CLOSED'?'已封账':period?.state==='OPEN'?'未封账':'账期状态待核实',
+  return {access,view,month,cutoff,team,teams,location,departmentId,departments,snapshot,summary,...administrativeAttributionSummary(attribution,[...h,...r,...t]),coverageReason,periodState:period?.state==='CLOSED'?'已封账':period?.state==='OPEN'?'未封账':'账期状态待核实',
     shift:{...win,counts:Object.fromEntries(['opportunities','dispatch','executing','reviewing','completed','preflight','turnaround','postflight','other','shiftUnknown'].map(k=>[k,details[k].length]))},
-    pending:{opportunities:outstanding.length,reviews:reviewDetails.length,corrections:correctionDetails.length,handover:hasRbac(user,'handover.view')?handoverDetails.length:null,support:support.length,unassigned:details.unassigned.length},
-    groups:groupRows.map(({id,name,team,confirmed,routine,nonroutine,rate,release,trial,pending,outstanding})=>({id,name,team,confirmed,routine,nonroutine,rate,release,trial,pending,outstanding})),
+    pending:{opportunities:showOpportunities?outstanding.length:null,reviews:reviewDetails.length,corrections:correctionDetails.length,handover:hasRbac(user,'handover.view')?handoverDetails.length:null,support:0,unassigned:0},
+    groups:groupRows.map(({id,name,team,confirmed,routine,nonroutine,rate,release,trial,pending,teamAttributionFallbackCount})=>({id,name,team,confirmed,routine,nonroutine,rate,release,trial,pending,teamAttributionFallbackCount})),
     rows:page.rows,total:page.total,page:page.page,pageSize:page.pageSize,exportAllowed:hasRbac(user,'maintenance.export')};
  }
  return {read};

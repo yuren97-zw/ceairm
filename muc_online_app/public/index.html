@@ -1163,6 +1163,7 @@
     .maintenance-report-signature strong{color:#0F6B7D;font-size:22px}
     .maintenance-report-signature small{color:#64748B;font-size:10px;white-space:nowrap}
     .maintenance-report-note,.maintenance-report-empty{padding:20px;text-align:center;color:#718096;font-size:12px}
+    .maintenance-report-panel>.maintenance-report-note{padding:0;margin:0;text-align:left;line-height:1.45}
     .maintenance-report-list{display:grid;min-width:0;border:1px solid #DCE5ED;border-radius:11px;overflow:hidden}
     .maintenance-report-row{display:grid;align-items:center;gap:8px;min-width:0;padding:10px 11px;border:0;border-top:1px solid #E5ECF2;background:#fff;color:#26394F;text-align:left;font:inherit;font-size:11px}
     button.maintenance-report-row{width:100%;cursor:pointer}
@@ -2338,6 +2339,7 @@
     .mgmt-card .mgmt-number strong{font-size:29px;font-weight:700;overflow-wrap:anywhere}
     .mgmt-card .mgmt-number small{font-size:12px}
     .mgmt-operation{display:grid;grid-template-columns:minmax(0,1.45fr) minmax(0,1fr);gap:12px;min-width:0}
+    .mgmt-team .mgmt-operation{grid-template-columns:minmax(0,1fr)}
     .mgmt-box h3,.mgmt-shift h3{font-size:16px;line-height:1.35;margin:0 0 10px}
     .mgmt-shift-head,.mgmt-shift-total,.mgmt-shift-foot,.mgmt-kv,.mgmt-composition-legend{display:flex;align-items:center;justify-content:space-between;gap:8px}
     .mgmt-shift-head h3{margin:0}.mgmt-shift-total{margin:4px 0 8px;color:var(--mgmt-muted)}
@@ -2395,10 +2397,6 @@
      .mgmt-card .mgmt-number strong{font-size:25px}
      .mgmt-card small{font-size:11px;overflow-wrap:anywhere}
      .mgmt-operation{grid-template-columns:1fr;gap:10px}
-     .mgmt-team .mgmt-operation{display:contents}
-     .mgmt-team .mgmt-shift{grid-row:1}
-     .mgmt-team .mgmt-kpis{grid-row:2}
-     .mgmt-team .mgmt-operation>.mgmt-box{grid-row:3}
      .mgmt-box,.mgmt-shift{padding:10px}
      .mgmt-shift-head{align-items:flex-start}
      .mgmt-shift-grid>div{padding:6px;text-align:center}

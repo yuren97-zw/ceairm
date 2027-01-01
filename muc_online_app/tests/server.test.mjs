@@ -3777,6 +3777,8 @@ test("maintenance report separates data grains, signatures and selective export"
   const exportResponse = await requestRaw(`${base.replace("/report?", "/report/export.xlsx?")}&sections=people,signatures,sorties`, { cookie });
   assert.equal(exportResponse.statusCode, 200);
   assert.equal(exportResponse.body.subarray(0, 2).toString(), "PK");
+  assert.match(exportResponse.body.toString(),/历史原口径及行政归属待核实记录数/);
+  assert.match(exportResponse.body.toString(),/历史原口径\/行政归属待核实/);
   try {
     for (const [kind,incoming,outgoing,expected] of [
       ['航前','','QA-DEPART','QA-DEPART'],
@@ -8050,7 +8052,7 @@ test('试车双轨：同维修机会两条工作、独立架次、按实际日�
     assert.equal(results.confirmedSorties,2);
     assert.equal((await call(route+'?scope=manage&dateFrom=2026-09-01&dateTo=2026-09-30')).confirmedSorties,0);
     const exports=await requestRaw(route+'/export.xlsx?'+range,{cookie:rootCookie});
-    assert.equal(exports.statusCode,200);assert.match(exports.body.toString(),/个人试车架次/);
+    assert.equal(exports.statusCode,200);assert.match(exports.body.toString(),/个人试车架次/);assert.match(exports.body.toString(),/历史原口径及行政归属待核实记录数/);
     const hours=()=>db.prepare("select person_id,role,hours,status from maintenance_effective_hour_results where flight_id=? order by person_id,hours").all(flight.id);
     const original=hours();assert.equal(original.length,4);assert.equal(original.reduce((sum,row)=>sum+Number(row.hours),0),4.8);assert.ok(original.every(row=>!['试车人','主做'].includes(row.role)));
     const row=count()[0],corr=route+'/'+row.subtask_id+'/corrections';
@@ -8189,7 +8191,7 @@ test('management dashboard scoped summary, detail, sorting, independent trial, a
  const rootView=await request(url+'?month='+month+'&view=group',{cookie:root});assert.equal(rootView.res.statusCode,200,JSON.stringify(rootView.payload));
  assert.ok(rootView.payload.summary.confirmed>=11);assert.ok(rootView.payload.summary.trial>=1);
  assert.equal((await requestRaw(url+'/export.xlsx?'+q,{cookie:cookieA})).statusCode,403);
- const workbook=await requestRaw(url+'/export.xlsx?'+q,{cookie:root});assert.equal(workbook.statusCode,200);assert.match(workbook.body.toString(),/管理统计/);
+ const workbook=await requestRaw(url+'/export.xlsx?'+q,{cookie:root});assert.equal(workbook.statusCode,200);assert.match(workbook.body.toString(),/管理统计/);assert.match(workbook.body.toString(),/历史原口径及行政归属待核实记录数/);
  db.prepare("update maintenance_hour_results set adjusted_hours=2.5 where id='mgmt-h-a'").run();
  assert.equal((await request(url+'?'+q+'&metric=confirmed&snapshot='+d.snapshot,{cookie:cookieA})).res.statusCode,409);
  const newD=await request(url+'?'+q,{cookie:cookieA});assert.equal(newD.payload.summary.confirmed,6.5);assert.equal(newD.payload.summary.release,1);assert.equal(newD.payload.summary.trial,0.5);
@@ -8208,7 +8210,7 @@ test('management dashboard scoped summary, detail, sorting, independent trial, a
 });
 
 
-test('management dashboard four-team 12-day reconciliation and non-duplicated support load',async()=>{
+test('management dashboard four-team 12-day reconciliation and all-workshop opportunity load',async()=>{
  const {createManagementDashboard}=await import('../maintenance-management-dashboard.mjs');
  const stamp=new Date().toISOString(),month='2026-06',teamCodes=['TEAM-LINE-1','TEAM-LINE-2','TEAM-LINE-3','TEAM-LINE-4'];
  const teams=teamCodes.map(code=>db.prepare("select id,name,parent_id from organization_units where code=?").get(code));
@@ -8244,11 +8246,340 @@ test('management dashboard four-team 12-day reconciliation and non-duplicated su
  const service=createManagementDashboard({db,hasRbac:(_,p)=>p!=='attendance.stats.read',scopePredicate:scope,clock:()=>Date.parse('2026-06-12T15:00:00+08:00')});
  const q={view:'group',month,sort:'confirmed',order:'desc'},start=performance.now(),overview=service.read(q,user),elapsed=performance.now()-start;
  assert.equal(overview.summary.confirmed,expectedHours);assert.equal(overview.summary.pending,pending);assert.equal(overview.summary.release,release);assert.equal(overview.summary.trial,trials);assert.equal(overview.summary.rate,null);
- assert.equal(overview.pending.unassigned,unassigned);assert.equal(overview.pending.support,support);assert.equal(overview.pending.opportunities,outstanding);assert.equal(overview.groups.length,4);
+ assert.equal(overview.pending.unassigned,0);assert.equal(overview.pending.support,0);assert.equal(overview.pending.opportunities,outstanding);assert.equal(overview.shift.counts.opportunities,840);assert.equal(overview.groups.length,4);
  for(const k of ['confirmed','routine','nonroutine','release','trial','pending'])assert.equal(overview.groups.reduce((n,g)=>n+g[k],0),overview.summary[k],k);
- for(const [metric,sum,total] of [['confirmed',expectedHours,release*2],['release',release,release],['trial',trials,trials*2],['outstanding',outstanding,outstanding],['unassigned',unassigned,unassigned],['support',support,support]]){
+ for(const [metric,sum,total] of [['confirmed',expectedHours,release*2],['release',release,release],['trial',trials,trials*2],['outstanding',outstanding,outstanding],['opportunities',840,840]]){
   const result=service.read({...q,metric,snapshot:overview.snapshot,pageSize:20},user);assert.equal(result.sum,sum,metric);assert.equal(result.total,total,metric);assert.equal(result.items.length,20,metric);
  }
- const t=service.read({view:'team',month,team:teams[0].name},user);assert.ok(t.total>=21);assert.equal(t.summary.rate,null);
- console.log('[management-load] 840 opportunities,84 accounts,12 days; confirmed '+expectedHours+'h,release '+release+',trial '+trials+',support '+support+', initial '+elapsed.toFixed(1)+'ms');
+ const t=service.read({view:'team',month,team:teams[0].name},user);assert.ok(t.total>=21);assert.equal(t.summary.rate,null);assert.equal(t.pending.opportunities,null);assert.equal(t.shift.counts.opportunities,0);
+ console.log('[management-load] 840 opportunities,84 accounts,12 days; confirmed '+expectedHours+'h,release '+release+',trial '+trials+',opportunity ownership disabled; initial '+elapsed.toFixed(1)+'ms');
+});
+
+test('maintenance summary projection preserves location, review, data range and current permissions',async()=>{
+ const date='2044-08-19', stamp=date+'T00:00:00Z';
+ const template=db.prepare("select * from users where id='54002010'").get();
+ const teamA=db.prepare("select id,name,parent_id from organization_units where code='TEAM-LINE-1'").get();
+ const teamB=db.prepare("select id,name,parent_id from organization_units where code='TEAM-LINE-2'").get();
+ const actor=createMaintenanceTestAccount(template,{id:'summary-scope-actor',name:'合成看板人'});
+ const own=createMaintenanceTestAccount(template,{id:'summary-scope-own',name:'合成本组人'});
+ const other=createMaintenanceTestAccount(template,{id:'summary-scope-other',name:'合成外组人'});
+ for(const [p,t] of [[actor,teamA],[own,teamA],[other,teamB]])db.prepare('update personnel set administrative_team_id=?,personnel_group_id=? where id=?').run(t.id,t.parent_id,p.personId);
+ const dispatcher=db.prepare("select id from rbac_roles where code='dispatcher'").get();
+ db.prepare("insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)").run(actor.id,dispatcher.id,stamp);
+ // SQLite initialization must build the flight-key indexes; PG retains its
+ // existing migrations 001/002 indexes (this change adds no PG migration).
+ if(db.kind==='sqlite'){
+   for(const [table,idx] of [['maintenance_assignments','idx_maintenance_assignments_flight'],['maintenance_subtasks','idx_maintenance_subtasks_flight'],['maintenance_report_entries','idx_maintenance_report_entries_flight_batch']])
+     assert.ok(db.prepare('pragma index_list('+table+')').all().some(x=>x.name===idx),idx);
+ }
+ const create=async u=>{const out=await request('/api/login',{method:'POST',body:{username:u.username,password:'muc2026'}});assert.equal(out.res.statusCode,200);return String(out.res.headers['Set-Cookie']).split(';')[0];};
+ const adminCookie=await create(template),actorCookie=await create(actor);
+ const f=db.prepare("insert into maintenance_flights(id,date,flight_no,aircraft_no,aircraft_type,planned_arrival,planned_departure,work_kind,work_type,status,created_by,created_at,updated_at,location_id,location_name_snapshot) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+ const a=db.prepare("insert into maintenance_assignments(id,owner_type,owner_id,flight_id,person_id,user_name,team,role,status,assigned_by,assigned_at) values(?,?,?,?,?,?,?,?,?,?,?)");
+ const sub=db.prepare("insert into maintenance_subtasks(id,flight_id,title,category,standard_hours,status,created_at,updated_at) values(?,?,?,?,?,?,?,?)");
+ const batch=db.prepare("insert into maintenance_report_batches(id,flight_id,report_type,status,created_at,updated_at) values(?,?,?,?,?,?)");
+ const assess=db.prepare("insert into maintenance_nonroutine_assessments(subtask_id,flight_id,report_batch_id,source_kind,source_fingerprint,application_json,participants_json,policy_json,standard_json,review_case_id,effective_hours,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?)");
+ const review=db.prepare("insert into maintenance_nonroutine_review_cases(id,flight_id,subtask_id,report_batch_id,application_revision,application_json,participants_json,policy_json,applicant_account_id,state,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,?)");
+ const channel=db.prepare("insert into maintenance_nonroutine_review_channels(id,case_id,subtask_id,state,created_at,updated_at) values(?,?,?,?,?,?)");
+ const final=db.prepare("insert into maintenance_nonroutine_review_finals(id,case_id,approved_revision,input_digest,decision_json,participants_json,policy_json,opinion_versions_json,statistics_json,reason,role_verification_reason,admission_decision,finalized_by,created_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
+ const event=db.prepare("insert into maintenance_nonroutine_review_events(id,case_id,actor_id,event_type,detail_json,created_at) values(?,?,?,?,?,?)");
+ const attempt=db.prepare("insert into maintenance_nonroutine_review_sync_attempts(id,channel_id,actor_id,outcome,detail_json,created_at) values(?,?,?,?,?,?)");
+ db.prepare("insert into maintenance_work_locations(id,name,status,created_at,updated_at) values('summary-test-loc','合成当前地点','active',?,?)").run(stamp,stamp);
+ const ids=[],modes=['STANDARD','SETTLED','NO_FINAL','WAITING','SYNC','VOID'];
+ for(let i=0;i<modes.length;i++){
+   const id='summary-projection-'+i;ids.push(id);
+   const kind=modes[i],isPending=['WAITING','SYNC','VOID'].includes(kind),isReview=kind!=='STANDARD',amount=isPending?null:2.4;
+   f.run(id,date,'SUMMARY-'+i,'BSUM'+i,'A320','08:00','09:00','短停','短停','待复核',actor.id,stamp,stamp,['summary-test-loc','summary-missing',''][i%3],'合成历史地点');
+   a.run(id+'-own','flight',id,id,own.personId,own.name,teamA.name,'接机','待复核',actor.id,stamp);
+   a.run(id+'-outside','flight',id,id,other.personId,other.name,teamB.name,'送机','待复核',actor.id,stamp);
+   const sid=id+'-item',cid=sid+'-case',bid=id+'-batch';
+   sub.run(sid,id,'合成'+kind,'拖机',amount,'待复核',stamp,stamp);batch.run(bid,id,'nonroutine','待复核',stamp,stamp);
+   a.run(sid+'-as','subtask',sid,id,other.personId,other.name,teamB.name,'主做','待复核',actor.id,stamp);
+   const application=JSON.stringify({category:'拖机',allocationRole:'主做',requestedHours:2.4}),participants=JSON.stringify([{assignmentId:sid+'-as',personId:other.personId,role:'主做',assignedAt:stamp}]),policy=JSON.stringify({strategy:'EQUAL',allowedRoles:['主做']});
+   if(isReview){
+     review.run(cid,id,sid,bid,1,application,participants,policy,actor.id,kind==='VOID'?'CANCELLED':kind==='WAITING'?'IN_REVIEW':'FINALIZED',stamp,stamp);
+     if(isPending)channel.run(cid+'-ch',cid,sid,kind==='VOID'?'CANCELLED_CLOSED':kind==='SYNC'?'APPROVED_PENDING_SYNC':'WAITING_REVIEW',stamp,stamp);
+     if(kind==='SETTLED'||kind==='SYNC')final.run(cid+'-fin',cid,1,'digest-'+cid,'{"workAccepted":true,"recognizedHours":2.4}',participants,policy,'[]','{}','合成','合成','EXCLUDE',actor.id,stamp);
+     if(kind==='VOID')event.run(cid+'-void',cid,actor.id,'VOID_REPORT','{"reason":"合成作废"}',stamp);
+     if(kind==='SYNC')attempt.run(cid+'-attempt',cid+'-ch',actor.id,'PENDING','{"code":"PERIOD_STATUS_UNKNOWN"}',stamp);
+   }
+   assess.run(sid,id,bid,isReview?'REVIEW':'STANDARD','summary-'+sid,application,participants,policy,isReview?null:'{"allocationRole":"主做"}',isReview?cid:null,amount,stamp);
+ }
+ const path='/api/maintenance/flights?scope=dispatch&view=summary&dateFrom='+date+'&dateTo='+date+'&limit=100&search=SUMMARY-';
+ const get=async(url,cookie)=>{const out=await request(url,{cookie});assert.equal(out.res.statusCode,200,JSON.stringify(out.payload));return out.payload;};
+ const baseline=await get(path,adminCookie);assert.equal(baseline.flights.length,modes.length);
+ for(const [i,id] of ids.entries()){
+   const row=baseline.flights.find(x=>x.id===id),detail=(await get('/api/maintenance/flights/'+id,adminCookie)).flight;
+   assert.equal(row.locationName,detail.locationName);
+   assert.equal(row.locationName,['合成当前地点','合成历史地点','青岛'][i%3]);
+   assert.deepEqual(row.subtasks[0].hourAssessment,detail.subtasks[0].hourAssessment,modes[i]);
+   const assessment=row.subtasks[0].hourAssessment;
+   if(modes[i]==='WAITING')assert.equal(assessment.reviewPending,true);
+   if(modes[i]==='SYNC'){assert.equal(assessment.syncPending,true);assert.equal(assessment.settlementReason,'作业账期尚未确认开放');}
+   if(modes[i]==='VOID'){assert.equal(assessment.cancelled,true);assert.equal(assessment.voidInfo.reason,'合成作废');}
+   if(modes[i]==='NO_FINAL')assert.equal(Object.hasOwn(assessment,'recognized'),false);
+ }
+ // An old final row with an empty primary-key string is still a row, not a
+ // missing LEFT JOIN. The ordinary detail and batch projection must agree.
+ const oldCase=ids[2]+'-item-case';
+ final.run('',oldCase,1,'digest-empty','{"workAccepted":true,"recognizedHours":2.4}','[]','{}','[]','{}','合成','合成','EXCLUDE',actor.id,stamp);
+ const emptyFinal=(await get(path,adminCookie)).flights.find(r=>r.id===ids[2]).subtasks[0].hourAssessment;
+ assert.equal(emptyFinal.recognized.recognizedHours,2.4);
+ assert.deepEqual(emptyFinal,(await get('/api/maintenance/flights/'+ids[2],adminCookie)).flight.subtasks[0].hourAssessment);
+ db.prepare("delete from maintenance_nonroutine_review_finals where id='' and case_id=?").run(oldCase);
+ const scoped=await get(path,actorCookie);
+ assert.equal(scoped.flights.length,ids.length);
+ for(const row of scoped.flights){assert.deepEqual(row.assignments.map(x=>x.personId),[own.personId]);assert.equal(row.subtasks[0].assignments.length,0);}
+ db.prepare('update personnel set administrative_team_id=?,personnel_group_id=? where id=?').run(teamB.id,teamB.parent_id,actor.personId);
+ const changed=await get(path,actorCookie);
+ for(const row of changed.flights){assert.deepEqual(row.assignments.map(x=>x.personId),[other.personId]);assert.equal(row.subtasks[0].assignments[0].personId,other.personId);}
+ db.prepare("update rbac_user_scopes set valid_to='2020-01-01' where user_id=? and module='maintenance'").run(actor.id);
+ const expired=await get(path,actorCookie);
+ for(const row of expired.flights){assert.equal(row.assignments.length,0);assert.equal(row.subtasks[0].assignments.length,0);}
+ db.prepare("update rbac_user_scopes set valid_to='' where user_id=? and module='maintenance'").run(actor.id);
+ db.prepare('update personnel set administrative_team_id=?,personnel_group_id=? where id=?').run(teamA.id,teamA.parent_id,actor.personId);
+ assert.deepEqual(await get(path,actorCookie),scoped);
+ db.prepare("update maintenance_work_locations set name='合成新地点' where id='summary-test-loc'").run();
+ assert.equal((await get(path,adminCookie)).flights.find(x=>x.id===ids[0]).locationName,'合成新地点');
+ assert.equal(Number(db.prepare("select count(*) n from maintenance_hour_results where flight_id like 'summary-projection-%'").get().n),0);
+});
+
+test('administrative attribution real PostgreSQL organization lock capture preserves later transfer', {skip:db.kind!=='postgres'},async()=>{
+ const {fork}=await import('node:child_process');
+ const {once}=await import('node:events');
+ const {fileURLToPath}=await import('node:url');
+ const {createAdministrativeAttribution}=await import('../maintenance-administrative-attribution.mjs');
+ const template=db.prepare("select * from users where id='54002010'").get();
+ const a=createMaintenanceTestAccount(template,{id:'adminattr-concurrency',name:'PG LOCK QA'});
+ const old=db.prepare('select department_id,personnel_group_id,administrative_team_id from personnel where id=?').get(a.personId);
+ const next=db.prepare("select t.id,t.parent_id,g.parent_id as department_id from organization_units t join organization_units g on g.id=t.parent_id where t.code in ('TEAM-LINE-1','TEAM-LINE-2') and t.id<>? order by t.id limit 1").get(old.administrative_team_id);
+ assert.ok(next?.id);
+ const login=await request('/api/login',{method:'POST',body:{username:template.username,password:'muc2026'}});
+ const cookie=String(login.res.headers['Set-Cookie']).split(';')[0];assert.equal(login.res.statusCode,200);
+ assert.equal(db.prepare('select * from maintenance_admin_attribution_policy').all().length,0);
+ const child=fork(fileURLToPath(new URL('./fixtures/administrative-attribution-concurrency.mjs',import.meta.url)),[],{stdio:['ignore','ignore','inherit','ipc']});
+ const events=[];child.on('message',m=>events.push(m));
+ try{
+  const [ready]=await once(child,'message');assert.equal(ready.ready,true);
+  const exit=once(child,'exit');
+  const r=await request('/api/personnel/'+a.personId,{method:'PUT',cookie,body:{departmentId:next.department_id,personnelGroupId:next.parent_id,administrativeTeamId:next.id,reason:'isolated locked transfer'}});
+  assert.equal(r.res.statusCode,200,JSON.stringify(r.payload).slice(0,300));
+  const [exitCode]=await exit;assert.equal(exitCode,0);
+  const capture=events.find(m=>m.waiterObserved);assert.ok(capture);
+  const bas=db.prepare('select administrative_team_id from maintenance_admin_attribution_baseline where person_id=?').get(a.personId);assert.equal(bas.administrative_team_id,old.administrative_team_id);
+  const history=db.prepare('select administrative_team_id,changed_at from personnel_organization_history where person_id=? order by changed_at desc limit 1').get(a.personId);assert.equal(history.administrative_team_id,next.id);
+  const result=createAdministrativeAttribution({db,personIds:[a.personId],dateFrom:'2199-01-01',dateTo:'2199-01-01'}).forResult(a.personId,'2199-01-01','旧工作组');
+  console.log('[organization-lock-proof]',JSON.stringify({waiterObserved:true,eventAfterCapture:Date.parse(history.changed_at)>=Date.parse(capture.capture),old:bas.administrative_team_id,new:next.id,actual:result.administrativeTeamId}));
+  assert.ok(Date.parse(history.changed_at)>=Date.parse(capture.capture),'event timestamp predates baseline capture while real transfer waited');
+  assert.equal(result.administrativeTeamId,next.id);
+ }finally{
+  if(child.exitCode===null)child.kill();
+  // Test harness always creates a disposable DB; undo ONLY this test's baseline
+  // so the separately run month fixture starts with the required empty policy.
+  db.prepare("delete from maintenance_admin_attribution_baseline").run();
+  db.prepare("delete from maintenance_admin_attribution_policy where id=1 and captured_by='isolated-pg-qa'").run();
+ }
+});
+test('administrative attribution forward-only activation, monthly support, transfer and report reconciliation',async()=>{
+ const {initializeAdministrativeAttribution,previewAdministrativeAttribution,createAdministrativeAttribution}=await import('../maintenance-administrative-attribution.mjs');
+ const template=db.prepare("select * from users where id='54002010'").get(),stamp='2190-08-30T00:00:00Z',month='2190-09';
+ const teams=['TEAM-LINE-1','TEAM-LINE-2','TEAM-LINE-3','TEAM-LINE-4'].map(code=>db.prepare('select id,name,parent_id from organization_units where code=?').get(code));
+ const people=[];
+ function person(i){const a=createMaintenanceTestAccount(template,{id:'adminattribution-'+String(i).padStart(3,'0'),name:'GROUPQA'+String(i).padStart(3,'0')}),t=teams[i%4];db.prepare('update personnel set administrative_team_id=?,personnel_group_id=? where id=?').run(t.id,t.parent_id,a.personId);people.push(a);return a;}
+ for(let i=0;i<117;i++)person(i);
+ const scopedManager=people[4];
+ const dispatcher=db.prepare("select id from rbac_roles where code='dispatcher'").get();
+ db.prepare("insert into rbac_user_roles(user_id,role_id,created_at) values(?,?,?)").run(scopedManager.id,dispatcher.id,stamp);
+ // No real or synthetic baseline is generated automatically on application startup.
+ assert.equal(db.prepare('select * from maintenance_admin_attribution_policy').all().length,0);
+ assert.throws(()=>initializeAdministrativeAttribution({db,effectiveDate:'2190-08-29',actor:'QA',reason:'拒绝历史回填',clock:()=>Date.parse(stamp)}),/未来作业日/);
+ db.prepare("insert into maintenance_hour_periods(month,responsible_account_id,responsible_person_id,state,revision,updated_at) values(?,?,?,'CLOSED',1,?)").run(month,template.id,template.person_id||'',stamp);
+ assert.throws(()=>initializeAdministrativeAttribution({db,effectiveDate:month+'-01',actor:'QA',reason:'拒绝重分封账',clock:()=>Date.parse(stamp)}),/已有正式结果或封账期/);
+ db.prepare('delete from maintenance_hour_periods where month=?').run(month);
+ const preview=previewAdministrativeAttribution({db,effectiveDate:month+'-01',clock:()=>Date.parse(stamp)});
+ assert.equal(preview.blockers.length,0);assert.equal(db.prepare('select * from maintenance_admin_attribution_baseline').all().length,0);
+ assert.throws(()=>initializeAdministrativeAttribution({db,effectiveDate:month+'-01',actor:'QA',reason:'拒绝过期预检',expectedPreviewSha256:'0'.repeat(64),clock:()=>Date.parse(stamp)}),/重新预检/);
+ const capture=initializeAdministrativeAttribution({db,effectiveDate:month+'-01',actor:'QA',reason:'隔离合成验证',expectedPreviewSha256:preview.sha256,clock:()=>Date.parse(stamp)});
+ assert.ok(capture.known>=117);assert.equal(capture.effectiveDate,month+'-01');
+ assert.throws(()=>initializeAdministrativeAttribution({db,effectiveDate:month+'-02',actor:'QA',reason:'拒绝覆盖',clock:()=>Date.parse(stamp)}),/不允许覆盖/);
+ // A person added without creation history has no valid baseline and may not
+ // inherit the current roster. A real creation event permits subsequent dates.
+ const missing=person(117),history=db.prepare('insert into personnel_organization_history(id,person_id,department_id,personnel_group_id,administrative_team_id,changed_at) values(?,?,?,?,?,?)');
+ const event=(id,p,t,at)=>{db.prepare('update personnel set administrative_team_id=?,personnel_group_id=? where id=?').run(t.id,t.parent_id,p.personId);history.run(id,p.personId,t.parent_id,t.parent_id,t.id,at);};
+ event('adminattr-before',people[0],teams[1],'2190-08-31T05:00:00Z');
+ event('adminattr-midday',people[1],teams[2],'2190-09-15T04:00:00Z');
+ event('adminattr-new-person',missing,teams[1],'2190-09-20T04:00:00Z');
+ const model=createAdministrativeAttribution({db,personIds:people.map(p=>p.personId)});
+ assert.equal(model.forResult(people[0].personId,'2190-08-31',teams[3].name).team,'历史原口径｜'+teams[3].name);
+ assert.equal(model.forResult(people[0].personId,month+'-01',teams[3].name).team,teams[1].name);
+ assert.equal(model.forResult(people[1].personId,month+'-14',teams[0].name).team,teams[1].name);
+ assert.equal(model.forResult(people[1].personId,month+'-15',teams[0].name).teamAttributionBasis,'UNRESOLVED');
+ assert.equal(model.forResult(people[1].personId,month+'-16',teams[0].name).administrativeTeamId,teams[2].id);
+ assert.equal(model.forResult(missing.personId,month+'-19',teams[0].name).teamAttributionBasis,'UNRESOLVED');
+ assert.equal(model.forResult(missing.personId,month+'-21',teams[0].name).administrativeTeamId,teams[1].id);
+ // Temporary cross-team support changes the working state, not administrative history.
+ db.prepare("insert into capability_current_states(person_id,status,working_group,workspace,administrative_group,sort_index,updated_at,working_team_id,administrative_team_id) values(?,'ON_DUTY','二组','QA','三组',0,?,?,?) on conflict(person_id) do update set working_team_id=excluded.working_team_id").run(people[2].personId,stamp,teams[1].id,teams[2].id);
+ const verifyLogin=async u=>{const l=await request('/api/login',{method:'POST',body:{username:u.username,password:'muc2026'}});assert.equal(l.res.statusCode,200,JSON.stringify(l.payload));return String(l.res.headers['Set-Cookie']).split(';')[0];};
+ const admin=await verifyLogin(template),manager=await verifyLogin(scopedManager),own=await verifyLogin(people[2]);
+ const f=db.prepare("insert into maintenance_flights(id,date,flight_no,departure_flight_no,aircraft_no,aircraft_type,planned_arrival,planned_departure,work_kind,work_type,status,created_by,created_at,updated_at,location_id,location_name_snapshot) values(?,?,?,?,?,?,?,?,?,?,'已确认',?,?,?,?,?)");
+ const sub=db.prepare("insert into maintenance_subtasks(id,flight_id,title,category,standard_hours,status,created_at,updated_at) values(?,?,?,'拖机',1.3,'已确认',?,?)");
+ const assign=db.prepare("insert into maintenance_assignments(id,owner_type,owner_id,flight_id,person_id,user_name,team,role,status,assigned_by,assigned_at) values(?,?,?,?,?,?,?,?,'已确认',?,?)");
+ const hour=db.prepare("insert into maintenance_hour_results(id,owner_type,owner_id,flight_id,assignment_id,person_id,user_name,team,role,source,hours,status,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,'QA',?,'已确认',?,?)");
+ const release=db.prepare("insert into maintenance_sortie_results(id,owner_type,owner_id,flight_id,assignment_id,person_id,user_name,team,role,source,sorties,status,created_at,updated_at) values(?,'flight',?,?,?,?,?,?, '放行','QA',1,'已确认',?,?)");
+ const trial=db.prepare("insert into maintenance_test_run_sorties(subtask_id,flight_id,work_date,status,revision,updated_at) values(?,?,?,'CONFIRMED',1,?)");
+ const tp=db.prepare('insert into maintenance_test_run_sortie_people(subtask_id,person_id,user_name,team,half_units) values(?,?,?,?,?)');
+ const perPerson=new Map(people.map(p=>[p.personId,{routine:0,nonroutine:0,release:0,trial:0}]));
+ const perTeam=new Map([...teams.map(t=>t.name),'归属待核实'].map(name=>[name,{routine:0,nonroutine:0,release:0,trial:0}]));
+ const expectedTeam=(i,day)=>i===0?teams[1].name:i===1?(day<15?teams[1].name:day===15?'归属待核实':teams[2].name):i===117?(day<=20?'归属待核实':teams[1].name):teams[i%4].name;
+ const credit=(i,day,kind,amount)=>{perPerson.get(people[i].personId)[kind]+=amount;perTeam.get(expectedTeam(i,day))[kind]+=amount;};
+ function insertFlight(i,day,date,monthBatch=true){
+   const id='adminattr-flight-'+i,kind=i%60<15?'航前':i%60<30?'航后':'短停',p=i<0?2:i%118,w=i<0?2:(i+7)%118,workTeam=teams[(p+1)%4].name,sid=id+'-sub';
+   f.run(id,date,'GROUPIN'+i,'GROUPOUT'+i,'BGR'+i,['A320','B737','A330'][Math.abs(i)%3],'08:00','09:00',kind,kind,people[p].id,stamp,stamp,'maintenance-location-qingdao','青岛');
+   sub.run(sid,id,'GROUPTASK'+i,stamp,stamp);
+   for(const [aid,type,owner,j,role] of [[id+'-a','flight',id,p,'接机'],[id+'-r','flight',id,p,'放行'],[sid+'-a','subtask',sid,w,'主做']]){
+     assign.run(aid,type,owner,id,people[j].personId,people[j].name,workTeam,role,people[p].id,stamp);
+   }
+   hour.run(id+'-h','flight',id,id,id+'-a',people[p].personId,people[p].name,workTeam,'接机',0.7,stamp,stamp);
+   hour.run(sid+'-h','subtask',sid,id,sid+'-a',people[w].personId,people[w].name,workTeam,'主做',1.3,stamp,stamp);
+   release.run(id+'-release',id,id,id+'-r',people[p].personId,people[p].name,workTeam,stamp,stamp);
+   if(monthBatch){credit(p,day,'routine',70);credit(w,day,'nonroutine',130);credit(p,day,'release',1);}
+   if(i%3===0){
+     trial.run(sid+'-trial',id,date,stamp);tp.run(sid+'-trial',people[p].personId,people[p].name,workTeam,1);tp.run(sid+'-trial',people[w].personId,people[w].name,workTeam,1);
+     if(monthBatch){credit(p,day,'trial',1);credit(w,day,'trial',1);}
+   }
+ }
+ db.exec('begin immediate');
+ try{
+   // Older record remains original work team even after an administrative change.
+   insertFlight(-1,31,'2190-08-31',false);
+   for(let i=0;i<1800;i++){const day=Math.floor(i/60)+1;insertFlight(i,day,month+'-'+String(day).padStart(2,'0'));}
+   db.exec('commit');
+ }catch(e){db.exec('rollback');throw e;}
+ // Confirmed source and all amounts must be bit-identical following read projections.
+ const source=()=>JSON.stringify(['maintenance_hour_results','maintenance_sortie_results','maintenance_test_run_sortie_people'].map(name=>db.prepare("select * from "+name+" where person_id like 'person-adminattribution-%' order by person_id,"+(name==='maintenance_test_run_sortie_people'?'subtask_id':'id')).all()));
+ const before=source();
+ const get=async(path,cookie=admin)=>{const r=await request(path,{cookie});assert.equal(r.res.statusCode,200,JSON.stringify(r.payload).slice(0,200));return r.payload;};
+ const dash='/api/maintenance/stats/management?month='+month+'&view=group';
+ const all=await get(dash);
+ assert.equal(all.shift.counts.opportunities,1800);assert.equal(all.pending.opportunities,0);assert.equal(all.pending.support,0);assert.equal(all.pending.unassigned,0);
+ assert.equal(all.summary.confirmed,3600);assert.equal(all.summary.routine,1260);assert.equal(all.summary.nonroutine,2340);assert.equal(all.summary.release,1800);assert.equal(all.summary.trial,600);
+ for(const [team,x] of perTeam){const g=all.groups.find(r=>r.team===team);assert.ok(g,team);assert.equal(g.routine,x.routine/100,team);assert.equal(g.nonroutine,x.nonroutine/100,team);assert.equal(g.release,x.release,team);assert.equal(g.trial,x.trial/2,team);}
+ const old=await get('/api/maintenance/stats/management?month=2190-08&view=group&metric=confirmed');
+ assert.ok(old.items.some(r=>r.personId===people[2].personId&&r.team===teams[3].name&&r.teamAttributionBasis==='LEGACY'));
+ const report='/api/maintenance/report?dateFrom='+month+'-01&dateTo='+month+'-30&status='+encodeURIComponent('已确认');
+ const peopleRows=[...(await get(report+'&view=people&pageSize=100')).rows,...(await get(report+'&view=people&pageSize=100&page=2')).rows];
+ assert.equal(peopleRows.length,118);
+ for(const row of peopleRows){const e=perPerson.get(row.personId);assert.equal(row.routineHours,e.routine/100);assert.equal(row.nonroutineHours,e.nonroutine/100);assert.equal(row.sorties,e.release);}
+ const tr='/api/maintenance/test-run-sorties?scope=manage&dateFrom='+month+'-01&dateTo='+month+'-30';
+ const trialRows=await get(tr);assert.equal(trialRows.confirmedSorties,600);
+ for(const row of trialRows.people)assert.equal(row.confirmedSorties,perPerson.get(row.personId).trial/2);
+ for(const [team,x] of perTeam){
+   const q='&team='+encodeURIComponent(team),r=await get(report+'&view=dashboard'+q),t=await get(tr+q);
+   assert.equal(r.summary.routineHours,x.routine/100);assert.equal(r.summary.nonroutineHours,x.nonroutine/100);assert.equal(r.summary.sorties,x.release);assert.equal(t.confirmedSorties,x.trial/2);
+ }
+ const oneTeam=await get(dash+'&team='+encodeURIComponent(teams[0].name));assert.equal(oneTeam.pending.opportunities,null);assert.equal(oneTeam.shift.counts.opportunities,0);
+ const unauthorized=await request(dash,{cookie:manager});assert.equal(unauthorized.res.statusCode,403);
+ const managerTeam=await get('/api/maintenance/stats/management?month='+month+'&view=team&team='+encodeURIComponent(teams[0].name),manager);
+ // Only current authorization scope; no historical transfer expands Object visibility.
+ assert.ok(managerTeam.rows.filter(r=>r.confirmed||r.release||r.trial).every(r=>people.findIndex(p=>p.personId===r.personId)%4===0&&r.personId!==people[0].personId));assert.ok(managerTeam.rows.every(r=>r.personId!==people[0].personId));
+ const nrFilter=await get(report+'&view=nonroutine&pageSize=20&team='+encodeURIComponent(teams[0].name));
+ if(process.env.ADMIN_ATTRIBUTION_BENCH){const samples=[];for(let n=0;n<8;n++){const start=performance.now(),beforeCount=db.queryStats().count;await get(report+'&view=nonroutine&pageSize=20&team='+encodeURIComponent(teams[0].name));samples.push({ms:Math.round((performance.now()-start)*100)/100,queries:db.queryStats().count-beforeCount});}console.log('[nr-filter-bench]',JSON.stringify(samples));}
+ const secondNR=await get(report+'&view=nonroutine&pageSize=20&page=2&team='+encodeURIComponent(teams[0].name));
+ const allNR=await get(report+'&view=nonroutine&pageSize=100&team='+encodeURIComponent(teams[0].name));
+ assert.deepEqual([...nrFilter.rows,...secondNR.rows],allNR.rows.slice(0,40));
+ assert.equal(nrFilter.pagination.total,Array.from({length:1800},(_,i)=>i).filter(i=>expectedTeam((i+7)%118,Math.floor(i/60)+1)===teams[0].name).length);
+ for(const row of nrFilter.rows)assert.ok(row.people.some(p=>model.forResult(p.personId,row.date,p.team).team===teams[0].name));
+ const ownTrial=await get(tr.replace('scope=manage','scope=own'),own);
+ assert.ok(ownTrial.rows.every(r=>r.personId===people[2].personId&&r.team===db.prepare('select team from maintenance_test_run_sortie_people where subtask_id=? and person_id=?').get(r.subtaskId,r.personId).team));
+ assert.equal(ownTrial.confirmedSorties,perPerson.get(people[2].personId).trial/2);
+ // Same deterministic source, real report-download routes. ZIP stores XML uncompressed.
+ const wb=await requestRaw(report.replace('/report?','/report/export.xlsx?')+'&sections=people,teams,hours,sorties',{cookie:admin});
+ assert.equal(wb.statusCode,200);assert.match(wb.body.toString(),/统计班组/);
+ const twb=await requestRaw(tr.replace('test-run-sorties?','test-run-sorties/export.xlsx?'),{cookie:admin});
+ assert.equal(twb.statusCode,200);assert.match(twb.body.toString(),/统计班组/);
+ const dwb=await requestRaw(dash.replace('management?','management/export.xlsx?'),{cookie:admin});
+ assert.equal(dwb.statusCode,200);assert.doesNotMatch(dwb.body.toString(),/待处理机会/);
+ // Original sources, and history even when viewing a closed month, stay unchanged.
+ db.prepare("insert into maintenance_hour_periods(month,responsible_account_id,responsible_person_id,state,revision,updated_at) values(?,?,?,'CLOSED',1,?)").run(month,template.id,template.person_id||'',stamp);
+ assert.equal((await get(dash)).summary.confirmed,3600);
+ assert.equal(source(),before);
+ // Later posted signed correction retains original month and original administrative
+ // team (the participant changed administration after the work date).
+ const cf='adminattr-flight-112',cs=cf+'-sub',oldWorkTeam=db.prepare('select team from maintenance_hour_results where id=?').get(cs+'-h').team;
+ const corrected=people[(112+7)%118],corrAt='2190-10-05T00:00:00Z';
+ db.prepare("insert into maintenance_nonroutine_corrections(id,subtask_id,flight_id,correction_number,source_kind,source_id,source_version,source_digest,source_snapshot_json,before_json,target_json,policy_json,target_hours,work_month,handling_month,statistical_month,approved_by,approval_qualification_json,reason,client_id,request_hash,state,created_at,posted_at) values(?,?,?,1,'STANDARD',?,?,?,?,?,?,?,1,?,?,?,?,'{}','合成更正',?,?, 'POSTED',?,?)").run('adminattr-corr',cs,cf,cs,'1','digest','{}','{}','{}','{}',month,'2190-10',month,template.id,'adminattr-client','hash',corrAt,corrAt);
+ db.prepare("insert into maintenance_nonroutine_correction_deltas(id,correction_id,assignment_id,person_id,user_name,team,role,hours,before_hours,target_hours,correction_of_json,created_at) values(?,?,?,?,?,?,'主做',-0.3,1.3,1,?,?)").run('adminattr-delta','adminattr-corr',cs+'-a',corrected.personId,corrected.name,oldWorkTeam,JSON.stringify([cs+'-h']),corrAt);
+ const withDelta=await get(dash);assert.equal(withDelta.summary.confirmed,3599.7);
+ assert.equal(withDelta.groups.find(g=>g.team===teams[1].name).nonroutine,(perTeam.get(teams[1].name).nonroutine-30)/100);
+ assert.equal(withDelta.groups.find(g=>g.team===teams[2].name).nonroutine,perTeam.get(teams[2].name).nonroutine/100);
+ const deltaReport=await get(report+'&view=dashboard&team='+encodeURIComponent(teams[1].name));assert.equal(deltaReport.summary.totalHours,(perTeam.get(teams[1].name).routine+perTeam.get(teams[1].name).nonroutine-30)/100);
+ const afterCorrection=source();
+ // Rename is a label update on same stable ID, never a team transfer.
+ db.prepare('update organization_units set name=? where id=?').run('合成改名行政组',teams[1].id);
+ const renamed=createAdministrativeAttribution({db,personIds:[people[0].personId]}).forResult(people[0].personId,month+'-01',teams[3].name);
+ assert.equal(renamed.administrativeTeamId,teams[1].id);assert.equal(renamed.team,'合成改名行政组');
+ db.prepare('update organization_units set name=? where id=?').run(teams[1].name,teams[1].id);
+ assert.equal(source(),afterCorrection);
+ // Transitional month: original historical team names remain independent from
+ // identical new team names in mixed report/trial options, rows, filters, and export.
+ const oldFlight='adminattr-flight--1',oldTask=oldFlight+'-sub';
+ trial.run(oldTask+'-trial',oldFlight,'2190-08-31',stamp);tp.run(oldTask+'-trial',people[2].personId,people[2].name,teams[3].name,2);
+ const mixed=report.replace(month+'-01','2190-08-31'),mixedTr=tr.replace(month+'-01','2190-08-31'),legacyName='历史原口径｜'+teams[3].name;
+ const options=await get(mixed.replace('/report?','/report/options?'));
+ assert.ok(options.teams.includes(legacyName));assert.ok(options.teams.includes(teams[3].name));
+ const mh=await get(mixed+'&view=dashboard&team='+encodeURIComponent(legacyName));
+ const ma=await get(mixed+'&view=dashboard&team='+encodeURIComponent(teams[3].name));
+ assert.equal(mh.administrativeAttributionRangeBasis,'MIXED');assert.equal(mh.summary.totalHours,2);assert.equal(mh.summary.sorties,1);assert.equal(mh.teamAttributionLegacyCount,3);assert.equal(mh.teamAttributionUnresolvedCount,0);
+ assert.equal(ma.summary.totalHours,(perTeam.get(teams[3].name).routine+perTeam.get(teams[3].name).nonroutine)/100);assert.equal(ma.teamAttributionLegacyCount,0);
+ const ml=await get(mixed+'&view=nonroutine&team='+encodeURIComponent(legacyName));
+ assert.equal(ml.pagination.total,1);assert.equal(ml.rows[0].id,oldTask);
+ assert.equal((await get(mixedTr+'&team='+encodeURIComponent(legacyName))).confirmedSorties,1);
+ assert.equal((await get(mixedTr+'&team='+encodeURIComponent(teams[3].name))).confirmedSorties,perTeam.get(teams[3].name).trial/2);
+ const oldOnly=await get(mixed.replace(month+'-30','2190-08-31')+'&view=dashboard&team='+encodeURIComponent(teams[3].name));assert.equal(oldOnly.summary.totalHours,2);assert.equal(oldOnly.administrativeAttributionRangeBasis,'LEGACY');
+ const oldBook=await requestRaw(mixed.replace('/report?','/report/export.xlsx?')+'&sections=teams,hours,sorties',{cookie:admin});assert.equal(oldBook.statusCode,200);assert.match(oldBook.body.toString(),/历史原口径｜/);
+ // Synthetic policy date adjusted inside fixture only to verify same-calendar-
+ // month transition; never an application operation or a real DB change.
+ db.prepare("update maintenance_admin_attribution_policy set effective_date=? where id=1").run(month+'-02');
+ const transition=await get(dash);assert.equal(transition.summary.confirmed,3599.7);assert.equal(transition.administrativeAttributionRangeBasis,'MIXED');
+ assert.ok(transition.groups.some(r=>r.team.startsWith('历史原口径｜')&&r.confirmed>0));assert.ok(transition.groups.some(r=>r.team===teams[3].name&&r.confirmed>0));
+ assert.equal(transition.teamAttributionLegacyCount+transition.teamAttributionUnresolvedCount,transition.teamAttributionFallbackCount);
+ db.prepare("update maintenance_admin_attribution_policy set effective_date=? where id=1").run(month+'-01');
+ // Two administrative teams with the same name, parent name, and even same
+ // complete textual path resolve to distinct stable IDs, independent of scope.
+ const insertUnit=db.prepare("insert into organization_units(id,code,name,unit_type,parent_id,status,maintenance_eligible,created_at,updated_at) values(?,?,?,?,?,'active',?,?,?)");
+ const collision=[];
+ for(let i=0;i<2;i++){
+  const d='adminattr-dupe-dept-'+i,g='adminattr-dupe-parent-'+i,t='adminattr-dupe-team-'+i;
+  insertUnit.run(d,d,'同名部门','department','',0,stamp,stamp);insertUnit.run(g,g,'同名父级','personnel_group',d,1,stamp,stamp);insertUnit.run(t,t,'同名班组','administrative_team',g,0,stamp,stamp);
+  collision.push({id:t,name:'同名班组',parent_id:g,dep:d});
+  const p=people[116+i];db.prepare('update personnel set department_id=?,personnel_group_id=?,administrative_team_id=? where id=?').run(d,g,t,p.personId);history.run('adminattr-collision-'+i,p.personId,d,g,t,'2190-09-30T01:00:00Z');
+  insertFlight(1914+i*2,1,'2190-10-01',false);
+ }
+ const collisionModel=createAdministrativeAttribution({db,personIds:[people[116].personId,people[117].personId],dateFrom:'2190-10-01',dateTo:'2190-10-31'});
+ const labels=collision.map((g,i)=>collisionModel.forResult(people[116+i].personId,'2190-10-01','原工作班组'));
+ assert.equal(new Set(labels.map(x=>x.team)).size,2);assert.ok(labels.every((x,i)=>x.administrativeTeamId===collision[i].id&&x.team.includes(collision[i].id)));
+ for(let i=0;i<2;i++)assert.equal(createAdministrativeAttribution({db,personIds:[people[116+i].personId],dateFrom:'2190-10-01',dateTo:'2190-10-31'}).forResult(people[116+i].personId,'2190-10-01','原工作班组').team,labels[i].team);
+ // Use a direct identical-source sample for every metric; clear generator's
+ // incidental non-collision rows and then set the actual participating person.
+ for(let i=0;i<2;i++){
+   const id='adminattr-flight-'+(1914+i*2),sid=id+'-sub',p=people[116+i];
+   for(const table of ['maintenance_assignments','maintenance_hour_results','maintenance_sortie_results'])db.prepare("update "+table+" set person_id=?,user_name=?,team=? where flight_id=?").run(p.personId,p.name,'同名班组',id);
+   if(db.prepare('select 1 from maintenance_test_run_sorties where subtask_id=?').get(sid+'-trial'))db.prepare('delete from maintenance_test_run_sortie_people where subtask_id=?').run(sid+'-trial');else trial.run(sid+'-trial',id,'2190-10-01',stamp);
+   tp.run(sid+'-trial',p.personId,p.name,'同名班组',2);
+ }
+ const oct=report.replaceAll(month,'2190-10').replace('2190-10-30','2190-10-31'),octTr=tr.replaceAll(month,'2190-10').replace('2190-10-30','2190-10-31');
+ const octOpts=await get(oct.replace('/report?','/report/options?'));assert.deepEqual(octOpts.teams.slice().sort(),labels.map(x=>x.team).sort());
+ for(let i=0;i<2;i++){
+  const q='&team='+encodeURIComponent(labels[i].team),selected=await get(oct+'&view=dashboard'+q);
+  assert.equal(selected.summary.totalHours,2);assert.equal(selected.summary.sorties,1);
+  assert.equal((await get(octTr+q)).confirmedSorties,1);
+  assert.equal((await get(oct+'&view=nonroutine'+q)).pagination.total,1);
+  const d=await get('/api/maintenance/stats/management?month=2190-10&view=group&departmentId='+collision[i].dep);
+  assert.equal(d.summary.confirmed,2);assert.equal(d.summary.release,1);assert.equal(d.summary.trial,1);assert.ok(!d.teams.includes(labels[1-i].team));
+ }
+ const collisionExport=await requestRaw(oct.replace('/report?','/report/export.xlsx?')+'&sections=teams',{cookie:admin});assert.equal(collisionExport.statusCode,200);
+ for(const label of labels)assert.ok(collisionExport.body.toString().includes(label.team));
+ const split=await get(oct+'&view=people');assert.equal(split.rows.length,2);assert.equal(split.summary.totalHours,4);
+ if(process.env.ADMIN_ATTRIBUTION_EVIDENCE){await fs.writeFile(path.join(process.env.ADMIN_ATTRIBUTION_EVIDENCE,'people-teams.json'),JSON.stringify({people:peopleRows,expected:[...perPerson],groups:all.groups,expectedTeams:[...perTeam],trial:trialRows.people},null,2));await fs.writeFile(path.join(process.env.ADMIN_ATTRIBUTION_EVIDENCE,'report.xlsx'),wb.body);await fs.writeFile(path.join(process.env.ADMIN_ATTRIBUTION_EVIDENCE,'trial.xlsx'),twb.body);await fs.writeFile(path.join(process.env.ADMIN_ATTRIBUTION_EVIDENCE,'workshop.xlsx'),dwb.body);}
+ console.log('[administrative-attribution] 30 days, 1800 opportunities,118 persons,3600h,1800 release,600 trial; each person and administrative group exact');
 });
